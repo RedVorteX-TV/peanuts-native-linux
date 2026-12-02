@@ -98,12 +98,15 @@ static pid_t spawn_helper(int *via_armada) {
     else snprintf(log, sizeof log, "/tmp/peanuts-bottom-%u.log", (unsigned)getuid());
     int armada = !env_on("PNL_BOTTOM_DIRECT", 0) && access(ARMADA_RUN_BOTTOM, X_OK) == 0;
     *via_armada = armada;
+    static int starts; starts++;   // counted in this process (the child's copy only reads it)
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         setsid();
-        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        // every start of the window in one log (the first truncates it, the next ones add to it): a window that closes and comes back keeps its reason
+        int fd = open(log, O_WRONLY | O_CREAT | (starts > 1 ? O_APPEND : O_TRUNC), 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+        { time_t t = time(NULL); char ts[32]; strftime(ts, sizeof ts, "%H:%M:%S", localtime(&t)); fprintf(stderr, "---- start %d at %s%s ----\n", starts, ts, armada ? " (armada-run-bottom)" : ""); fflush(stderr); }
         unsetenv("LD_PRELOAD");
         if (armada) {
             setenv("PNL_BOTTOM_ARMADA", "1", 1);
@@ -160,7 +163,7 @@ static void *companion_thread(void *arg) {
                 child = -1;
                 if (code == PNB_EXIT_NO_SCREEN) { NOTE("no second screen here (see the peanuts-bottom log)"); break; }
                 if (code == 0 && via_armada) { g_helper = -2; adopt_until = now + 8000; }   /* armada-run-bottom may hand the window off and return */
-                else { g_helper = -3; NOTE("bottom screen window closed (%d)", code); }
+                else { g_helper = -3; if (WIFSIGNALED(ws)) NOTE("bottom screen window closed by signal %d", WTERMSIG(ws)); else NOTE("bottom screen window closed (%d)%s", code, via_armada ? " (armada-run-bottom's exit code)" : ""); }
             }
         }
         if (g_helper == -2) {   /* waiting for the handed-off window to say who it is */
