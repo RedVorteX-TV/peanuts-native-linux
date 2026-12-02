@@ -555,11 +555,14 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // Mesa 26.3's Turnip draws some games' scenery wrong from pipelines linked out of graphics pipeline libraries (Mystery Dungeon DX: the world broken, the
     // Pokémon fine; DM_VK_GPL=0 fixed it on the Thor). Whole pipelines instead, on Linux by default; "DM_VK_GPL=1" in a game's extra environment turns them back on
     env.push_back("DM_VK_GPL=0");
+    // The game's GPU pools in uncached memory, every game: on the Thor (Turnip, mainline msm) the "coherent" CPU-cached memory type is not coherent, and what
+    // the GPU and the game write reached the other one stale (Mystery Dungeon DX: spikes and torn text; Kirby's Return to Dream Land Deluxe: its shader programs'
+    // control sections read as garbage, then a crash). "DM_VK_GUEST_UNCACHED=0" in a game's extra environment goes back
+    env.push_back("DM_VK_GUEST_UNCACHED=1");
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
     static const std::pair<const char *, const char *> game_env[] = {
         {"01003D200BAA2000", "DM_VK_POOL_FB=0"},   // Mystery Dungeon DX: menu art, the "!" emote and the sky scrambled with the texture pool reads on
         {"01003D200BAA2000", "DM_VK_CS_ASYNC=0"},  // Mystery Dungeon DX: models burst into spikes now and then with compute work (skinning) run beside the draws
-        {"01003D200BAA2000", "DM_VK_GUEST_UNCACHED=1"}, // Mystery Dungeon DX: posed models (spikes) and text torn with the GPU reading the game's pools through CPU-cached memory on the Thor
     };
     for (auto &ge : game_env) if (g.tid == ge.first) env.push_back(ge.second);
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
