@@ -1,5 +1,6 @@
 // Peanuts Native for Linux — the launcher: setup, the library, builds and play, made for the AYN Thor's top screen and its controller (touch and mouse work too).
 #include "core.hpp"
+#include "extras.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "backends/imgui_impl_sdl3.h"
@@ -95,7 +96,7 @@ static bool big_button(const char *label, float w, bool primary = false, bool en
 }
 
 // ---------- state ----------
-enum class Screen { Prepare, Setup, Library, Game, Build, Settings, GameSettings, Browser, Log };
+enum class Screen { Prepare, Setup, Library, Game, Build, Settings, GameSettings, Browser, Log, Miis, MiiEdit, Amiibo, AmiiboAdd };
 static std::vector<Screen> g_stack;
 static Screen cur() { return g_stack.empty() ? Screen::Library : g_stack.back(); }
 static void go(Screen s) { g_stack.push_back(s); }
@@ -110,6 +111,7 @@ static std::function<void()> g_steam_run;   // waiting for Steam to close (a job
 static pid_t g_play_pid = -1; static std::string g_play_log; static double g_play_start = 0; static std::string g_play_name;
 static SDL_Window *W;
 static bool g_focus_first = true;          // put the controller's cursor on the first item of a new screen
+static std::vector<Mii> g_miis; static int g_mii_at = -1; static bool g_miis_loaded = false; static std::string g_mii_section = "Profile";
 
 static std::string g_confirm_label; static std::function<void()> g_confirm;   // a second button on the message box
 static void message(const std::string &title, const std::string &text) { g_message_title = title; g_message = text; g_message_open = true; g_confirm = nullptr; }
@@ -683,6 +685,8 @@ static void screen_settings() {
     { std::string v = C.get("display", "0");
       if (choice_row("Screen", "Which display games open on (the Thor's top screen is the first)", {{"0", "First"}, {"1", "Second"}}, v, w)) C.set("display", v); }
     if (toggle_row("Play in a window", "For Desktop Mode; F11 switches while playing", C.on("windowed", false), w)) C.set("windowed", C.on("windowed", false) ? "0" : "1");
+    section("Miis");
+    link_row("Your Miis", "Make Miis that games list as the console's own (Mario Kart, Tomodachi Life, ...)", w, [] { g_miis_loaded = false; go(Screen::Miis); g_focus_first = true; });
     section("Steam");
     link_row("Add all built games to Steam", steam_users().empty() ? "Steam is not set up on this handheld" : "Shortcuts with artwork, so they can be played from Game Mode", w, [] {
         std::vector<Game> ready; for (auto &g : LIB.snapshot()) if (g.state == GameState::Ready) ready.push_back(g);
@@ -707,6 +711,245 @@ static void screen_settings() {
     hints({{"A", "Change"}, {"B", "Back"}});
 }
 
+// ---------- Miis (Settings › Miis): the player's own, which games list as the console's (DM_MII_DB) ----------
+static void miis_save() { if (!mii_save(g_miis)) message("Not saved", "The Miis could not be written to " + P.data + "/mii."); }
+static ImU32 rgb_col(uint32_t c, int a = 255) { return IM_COL32(c >> 16 & 255, c >> 8 & 255, c & 255, a); }
+
+// A drawing of a Mii from its numbers (not the console's model): the face in its skin colour, hair, eyes, eyebrows, nose, mouth, facial hair, glasses and mole
+static void draw_mii(ImDrawList *dl, ImVec2 c, float r, const Mii &m) {
+    ImU32 skin = rgb_col(mii_color_rgb("faceline_color", m.get("faceline_color"))), hair = rgb_col(mii_color_rgb("hair_color", m.get("hair_color")));
+    ImU32 eyec = rgb_col(mii_color_rgb("eye_color", m.get("eye_color"))), brow = rgb_col(mii_color_rgb("eyebrow_color", m.get("eyebrow_color")));
+    ImU32 mouth = rgb_col(mii_color_rgb("mouth_color", m.get("mouth_color"))), beard = rgb_col(mii_color_rgb("beard_color", m.get("beard_color")));
+    ImU32 fav = rgb_col(mii_color_rgb("favorite_color", m.get("favorite_color"))), glass = rgb_col(mii_color_rgb("glass_color", m.get("glass_color")));
+    float wide = 0.85f + m.get("build") / 127.f * 0.3f, tall = 0.9f + m.get("height") / 127.f * 0.2f;
+    // shirt in the favourite colour
+    dl->AddRectFilled(ImVec2(c.x - r * 0.95f * wide, c.y + r * 0.95f), ImVec2(c.x + r * 0.95f * wide, c.y + r * 1.6f), fav, r * 0.4f, ImDrawFlags_RoundCornersTop);
+    // hair behind, face
+    int ht = m.get("hair_type");
+    if (ht != 30 && ht != 31) dl->AddEllipseFilled(ImVec2(c.x, c.y - r * 0.12f), ImVec2(r * 0.98f * wide, r * 0.98f * tall), hair, 0, 48);
+    float fw = r * (0.78f + (m.get("faceline_type") % 4) * 0.03f) * wide, fh = r * 0.86f * tall;
+    dl->AddEllipseFilled(ImVec2(c.x, c.y + r * 0.08f), ImVec2(fw, fh), skin, 0, 48);
+    // fringe
+    if (ht != 30 && ht != 31) {
+        float side = m.get("hair_flip") ? -1.f : 1.f;
+        dl->PathArcTo(ImVec2(c.x, c.y - r * 0.12f), r * 0.86f * wide, 3.14159f * 1.05f, 3.14159f * 1.95f, 32);
+        dl->PathLineTo(ImVec2(c.x + side * r * 0.55f * wide, c.y - r * 0.30f)); dl->PathLineTo(ImVec2(c.x - side * r * 0.30f * wide, c.y - r * 0.42f));
+        dl->PathFillConvex(hair);
+    }
+    // eyes and eyebrows
+    float ex = r * (0.18f + m.get("eye_x") * 0.022f), ey = c.y + r * (-0.05f + (m.get("eye_y") - 12) * 0.03f), es = r * (0.06f + m.get("eye_scale") * 0.012f);
+    for (int sgn : {-1, 1}) {
+        ImVec2 e(c.x + sgn * ex, ey);
+        dl->AddEllipseFilled(e, ImVec2(es * 1.1f, es * (1.1f + (m.get("eye_aspect") - 3) * 0.12f)), IM_COL32(255, 255, 255, 255), 0, 20);
+        dl->AddCircleFilled(e, es * 0.62f, eyec, 16); dl->AddCircleFilled(e, es * 0.28f, IM_COL32(15, 15, 15, 255), 12);
+        float bx = r * (0.18f + m.get("eyebrow_x") * 0.022f), by = c.y + r * (-0.05f + (m.get("eyebrow_y") - 10) * 0.03f) - es * 1.9f, bw = r * (0.12f + m.get("eyebrow_scale") * 0.01f);
+        float tilt = (m.get("eyebrow_rotate") - 6) * 0.012f * r;
+        dl->AddLine(ImVec2(c.x + sgn * (bx - bw), by + tilt), ImVec2(c.x + sgn * (bx + bw), by - tilt), brow, r * 0.05f);
+    }
+    // nose, mouth
+    float ny = c.y + r * (0.18f + (m.get("nose_y") - 9) * 0.025f), ns = r * (0.04f + m.get("nose_scale") * 0.008f);
+    dl->AddCircleFilled(ImVec2(c.x, ny), ns, IM_COL32(0, 0, 0, 40), 16);
+    float my = c.y + r * (0.45f + (m.get("mouth_y") - 13) * 0.025f), mw = r * (0.12f + m.get("mouth_scale") * 0.015f), mh = r * (0.03f + m.get("mouth_aspect") * 0.01f);
+    dl->AddEllipseFilled(ImVec2(c.x, my), ImVec2(mw, mh), mouth, 0, 24);
+    // beard, mustache
+    if (m.get("beard_type")) dl->AddEllipseFilled(ImVec2(c.x, c.y + r * 0.62f), ImVec2(fw * 0.75f, r * 0.28f), beard, 0, 32);
+    if (m.get("beard_type")) dl->AddEllipseFilled(ImVec2(c.x, my), ImVec2(mw * 1.1f, mh * 1.4f), mouth, 0, 24);
+    if (m.get("mustache_type")) { float yy = my - mh - r * 0.05f - (m.get("mustache_y") - 10) * r * 0.01f, ww = r * (0.12f + m.get("mustache_scale") * 0.015f);
+        dl->AddEllipseFilled(ImVec2(c.x - ww * 0.5f, yy), ImVec2(ww * 0.55f, r * 0.05f), beard, 0, 16); dl->AddEllipseFilled(ImVec2(c.x + ww * 0.5f, yy), ImVec2(ww * 0.55f, r * 0.05f), beard, 0, 16); }
+    // glasses, mole
+    if (m.get("glass_type")) { float gs = es * (1.9f + m.get("glass_scale") * 0.15f), gy = ey + (m.get("glass_y") - 10) * r * 0.012f;
+        for (int sgn : {-1, 1}) dl->AddCircle(ImVec2(c.x + sgn * ex, gy), gs, glass, 24, r * 0.035f);
+        dl->AddLine(ImVec2(c.x - ex + gs, gy), ImVec2(c.x + ex - gs, gy), glass, r * 0.03f); }
+    if (m.get("mole_type")) dl->AddCircleFilled(ImVec2(c.x + (m.get("mole_x") - 8) * r * 0.06f, c.y + (m.get("mole_y") - 10) * r * 0.035f), r * (0.02f + m.get("mole_scale") * 0.004f), IM_COL32(40, 25, 20, 255), 12);
+}
+
+// A number row: Left / Right (or A) step through the console's range; a colour field shows its colour
+static bool num_row(const MiiField &f, Mii &m, float w) {
+    ImGui::PushID(f.key);
+    ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(70);
+    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
+    if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
+    text_at(dl, F_SEMI, 24, ImVec2(p.x + px(22), p.y + px(20)), C_TEXT, f.label);
+    int v = m.get(f.key); std::string k = f.key; bool colour = k.find("color") != std::string::npos;
+    std::string shown = k == "gender" ? (v ? "Female" : "Male") : (k == "hair_flip" || k == "mole_type") ? (v ? "Yes" : "No")
+                      : std::to_string(v - f.min + 1) + " / " + std::to_string(f.max - f.min + 1);
+    shown = "<  " + shown + "  >";
+    ImVec2 ts = text_size(F_SEMI, 23, shown.c_str()); float tx = p.x + w - ts.x - px(24);
+    text_at(dl, F_SEMI, 23, ImVec2(tx, p.y + (h - ts.y) / 2), C_ACCENT_SOFT, shown.c_str());
+    if (colour) dl->AddRectFilled(ImVec2(tx - px(52), p.y + px(17)), ImVec2(tx - px(16), p.y + h - px(17)), rgb_col(mii_color_rgb(k, v)), px(8));
+    int d = 0;
+    if (pressed || (ImGui::IsItemFocused() && (pad_pressed(ImGuiKey_GamepadDpadRight) || pad_pressed(ImGuiKey_RightArrow)))) d = 1;
+    if (ImGui::IsItemFocused() && (pad_pressed(ImGuiKey_GamepadDpadLeft) || pad_pressed(ImGuiKey_LeftArrow))) d = -1;
+    if (ImGui::IsItemFocused() && pad_pressed(ImGuiKey_GamepadR1)) d = 10;
+    if (ImGui::IsItemFocused() && pad_pressed(ImGuiKey_GamepadL1)) d = -10;
+    if (d) { int n = f.max - f.min + 1; int x = ((v - f.min + d) % n + n) % n + f.min; m.set(f.key, x); }
+    ImGui::PopID();
+    return d != 0;
+}
+
+static void screen_miis() {
+    if (!g_miis_loaded) { g_miis = mii_load(); g_miis_loaded = true; }
+    topbar("Miis");
+    ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
+    ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
+    ImGui::BeginChild("miis", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    w -= px(4);
+    ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::PushTextWrapPos(w);
+    ImGui::TextUnformatted("Your own Miis. Games that ask for a Mii (Mario Kart 8 Deluxe, Tomodachi Life, Miitopia and others) list them as the console's own, before the six "
+                           "default Miis, and the first one is the owner of your amiibo. Up to 100.");
+    ImGui::PopTextWrapPos(); ImGui::PopStyleColor(); ImGui::PopFont(); ImGui::Dummy(ImVec2(0, px(8)));
+    if (g_miis.size() < 100) {
+        link_row("New Mii", "Starts from one of the console's default Miis", w, [] { g_miis.push_back(mii_default((int)(g_miis.size() % 6), "Mii " + std::to_string(g_miis.size() + 1))); miis_save(); g_mii_at = (int)g_miis.size() - 1; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; });
+        focus_here();
+        link_row("Random Mii", "A surprise face to start from", w, [] { g_miis.push_back(mii_random("Mii " + std::to_string(g_miis.size() + 1))); miis_save(); g_mii_at = (int)g_miis.size() - 1; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; });
+    }
+    if (!g_miis.empty()) section("Your Miis");
+    for (int i = 0; i < (int)g_miis.size(); i++) {
+        ImGui::PushID(i);
+        ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(110);
+        bool pressed = ImGui::InvisibleButton("mii", ImVec2(w, h));
+        bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
+        if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
+        dl->PushClipRect(p, ImVec2(p.x + w, p.y + h), true); draw_mii(dl, ImVec2(p.x + px(70), p.y + px(52)), px(40), g_miis[i]); dl->PopClipRect();
+        text_at(dl, F_SEMI, 27, ImVec2(p.x + px(140), p.y + px(22)), C_TEXT, g_miis[i].name.c_str());
+        text_at(dl, F_REG, 20, ImVec2(p.x + px(140), p.y + px(62)), C_DIM, i == 0 ? "First: your amiibo's owner. A: edit" : "A: edit");
+        if (pressed) { g_mii_at = i; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; }
+        ImGui::PopID();
+    }
+    ImGui::Dummy(ImVec2(0, px(40)));
+    ImGui::EndChild();
+    if (back_pressed()) back();
+    hints({{"A", "Open"}, {"B", "Back"}});
+}
+
+static void screen_mii_edit() {
+    if (g_mii_at < 0 || g_mii_at >= (int)g_miis.size()) { back(); return; }
+    Mii &m = g_miis[g_mii_at];
+    topbar(("Mii · " + m.name).c_str());
+    ImVec2 ds = ImGui::GetIO().DisplaySize; float W2 = std::min(ds.x - px(112), px(1500));
+    float left = (ds.x - W2) / 2, pw = px(420), w = W2 - pw - px(30);
+    // the picture and the sections
+    ImDrawList *bg = ImGui::GetWindowDrawList();
+    ImVec2 pa(left, px(124)), pb(left + pw, px(124) + px(420));
+    bg->AddRectFilled(pa, pb, C_PANEL, px(18));
+    draw_mii(bg, ImVec2(left + pw / 2, px(124) + px(180)), px(120), m);
+    text_at(bg, F_REG, 17, ImVec2(left + px(18), px(124) + px(392)), C_FAINT, "A sketch from its numbers (not the game's 3D look)");
+    static const char *const sections[] = {"Profile", "Face", "Hair", "Eyes", "Eyebrows", "Nose", "Mouth", "Facial hair", "Glasses", "Mole"};
+    ImGui::SetCursorPos(ImVec2(left, px(124) + px(440)));
+    ImGui::BeginChild("msec", ImVec2(pw, ds.y - px(124) - px(440) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    for (int si = 0; si < 10; si++) {
+        const char *sct = sections[si]; bool on = g_mii_section == sct;
+        ImGui::PushStyleColor(ImGuiCol_Button, v4(on ? C_ACCENT : C_CARD)); ImGui::PushStyleColor(ImGuiCol_Text, v4(on ? IM_COL32(13, 15, 20, 255) : C_TEXT));
+        ImGui::PushFont(F_SEMI, px(22));
+        if (ImGui::Button(sct, ImVec2(pw / 2 - px(6), px(52)))) { g_mii_section = sct; }
+        ImGui::PopFont(); ImGui::PopStyleColor(2);
+        if (si % 2 == 0) ImGui::SameLine();
+    }
+    ImGui::EndChild();
+    // the fields of the section
+    ImGui::SetCursorPos(ImVec2(left + pw + px(30), px(124)));
+    ImGui::BeginChild("mfields", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    w -= px(4);
+    bool changed = false;
+    if (g_mii_section == "Profile") {
+        ImGui::PushFont(F_SEMI, px(24)); static char nb[64]; static int nb_for = -1;
+        if (nb_for != g_mii_at) { snprintf(nb, sizeof nb, "%s", m.name.c_str()); nb_for = g_mii_at; }
+        ImGui::SetNextItemWidth(w);
+        if (ImGui::InputTextWithHint("##name", "Name (10 characters)", nb, sizeof nb)) { m.name = mii_clean_name(nb); changed = true; }
+        ImGui::PopFont();
+        focus_here();
+    }
+    for (auto &f : mii_fields()) if (g_mii_section == f.section) { if (num_row(f, m, w)) changed = true; focus_here(); }
+    if (g_mii_section == "Profile") {
+        section("This Mii");
+        int at = g_mii_at;
+        if (at > 0) link_row("Make it the first", "The first Mii owns your amiibo and comes first in games", w, [at] { std::swap(g_miis[0], g_miis[at]); g_mii_at = 0; miis_save(); });
+        if (g_miis.size() < 100) link_row("Duplicate", "A copy to change", w, [at] { Mii c = g_miis[at]; Mii n = mii_default(0, c.name + " 2"); n.v = c.v; g_miis.push_back(n); miis_save(); g_mii_at = (int)g_miis.size() - 1; });
+        link_row("Delete", "Removes it from your Miis", w, [at] { confirm("Delete " + g_miis[at].name + "?", "Games will no longer list it.", "Delete", [at] { g_miis.erase(g_miis.begin() + at); miis_save(); g_mii_at = -1; back(); }); });
+    }
+    ImGui::Dummy(ImVec2(0, px(40)));
+    ImGui::EndChild();
+    if (changed) miis_save();
+    bool typing = ImGui::GetIO().WantTextInput;
+    if (!typing && (pad_pressed(ImGuiKey_GamepadL2) || pad_pressed(ImGuiKey_PageUp))) { for (int i = 0; i < 10; i++) if (g_mii_section == sections[i]) { g_mii_section = sections[(i + 9) % 10]; break; } g_focus_first = true; }
+    else if (!typing && (pad_pressed(ImGuiKey_GamepadR2) || pad_pressed(ImGuiKey_PageDown))) { for (int i = 0; i < 10; i++) if (g_mii_section == sections[i]) { g_mii_section = sections[(i + 1) % 10]; break; } g_focus_first = true; }
+    if (!typing && back_pressed()) back();
+    hints({{"L2", "Part"}, {"R2", "Part"}, {"<>", "Change"}, {"B", "Done"}});
+}
+
+// ---------- amiibo (a game's settings › amiibo): the player's own, added from the list or from .bin dumps ----------
+static std::string g_amiibo_tid;
+static void screen_amiibo() {
+    Game g; if (!find_game(g_amiibo_tid, g)) { back(); return; }
+    topbar(("amiibo · " + g.name).c_str());
+    ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
+    ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
+    ImGui::BeginChild("amb", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    w -= px(4);
+    std::string tid = g.tid; bool on = amiibo_on(tid);
+    if (toggle_row("amiibo for this game", "Peanuts' stand takes the game's amiibo reader; place one from the in-game menu (Start + Select)", on, w)) C.set(tid + ".amiibo", on ? "0" : "1");
+    focus_here();
+    link_row("Add an amiibo", "From the list of every amiibo (the ones that work in this game first)", w, [] { go(Screen::AmiiboAdd); g_focus_first = true; });
+    link_row("Import amiibo dumps", "A .bin file or a folder of them (only the figure's ID and UID are read)", w, [] {
+        browse("Choose an amiibo .bin or a folder", home() + "/Downloads", false, {".bin", "/"}, [](const std::string &p) {
+            std::string why; int n = amiibo_import(p, why);
+            if (n) message("amiibo added", std::to_string(n) + (n == 1 ? " amiibo is" : " amiibo are") + " now yours, for every game."); else message("Nothing added", why); }); });
+    auto own = amiibo_own();
+    section(own.empty() ? "You have no amiibo yet" : "Your amiibo (for every game)");
+    for (auto &o : own) {
+        std::string uses = amiibo_uses(tid, o.id);
+        std::string d = (uses.empty() ? std::string("Not listed for this game") : "In this game: " + uses) + (o.areas ? " · keeps game data" : "");
+        std::string key = o.key, nm = amiibo_title(o.name);
+        ImGui::PushID(key.c_str());
+        link_row(nm.c_str(), amiibo_series_of(o.id) + " series · " + d, w, [key, nm] { confirm("Remove " + nm + "?", "It is taken out of your amiibo, with the data games kept on it.", "Remove", [key] { amiibo_remove(key); }); });
+        ImGui::PopID();
+    }
+    ImGui::Dummy(ImVec2(0, px(40)));
+    ImGui::EndChild();
+    if (back_pressed()) back();
+    hints({{"A", "Select"}, {"B", "Back"}});
+}
+static void screen_amiibo_add() {
+    Game g; if (!find_game(g_amiibo_tid, g)) { back(); return; }
+    topbar("Add an amiibo");
+    ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
+    ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
+    ImGui::BeginChild("amba", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    w -= px(4);
+    static char q[64] = "";
+    ImGui::PushFont(F_SEMI, px(24)); ImGui::SetNextItemWidth(w); ImGui::InputTextWithHint("##q", "Search every amiibo by name", q, sizeof q); ImGui::PopFont();
+    std::string ql = lower(trim(q));
+    auto add = [](const AmiiboInfo &a) {
+        std::string nm = amiibo_title(a.name);
+        if (amiibo_add_listed(a.id).empty()) message("Not added", "It could not be saved in " + amiibo_dir() + ".");
+        else message("amiibo added", nm + " is yours now: place it from the in-game menu (Start + Select, then amiibo).");
+    };
+    int shown = 0;
+    if (ql.empty()) {
+        auto fit = amiibo_fitting(g.tid);
+        section(fit.empty() ? "AmiiboAPI lists no amiibo for this game: search above" : "amiibo that work in this game");
+        for (auto &a : fit) { ImGui::PushID(a.id.c_str()); std::string u = amiibo_series_of(a.id) + " series · " + amiibo_uses(g.tid, a.id);
+                              link_row(amiibo_title(a.name).c_str(), u, w, [a, add] { add(a); }); ImGui::PopID(); if (!shown++) focus_here(); if (shown > 300) break; }
+    } else {
+        section("Found");
+        for (auto &a : amiibo_db().all) {
+            if (lower(a.name).find(ql) == std::string::npos) continue;
+            std::string u = amiibo_uses(g.tid, a.id); ImGui::PushID(a.id.c_str());
+            link_row(amiibo_title(a.name).c_str(), amiibo_series_of(a.id) + " series · " + (u.empty() ? "not listed for this game" : "in this game: " + u), w, [a, add] { add(a); });
+            ImGui::PopID();
+            if (++shown >= 80) break;
+        }
+        if (!shown) { ImGui::PushFont(F_REG, px(21)); ImGui::TextUnformatted("No amiibo by that name."); ImGui::PopFont(); }
+    }
+    ImGui::Dummy(ImVec2(0, px(40)));
+    ImGui::EndChild();
+    if (!ImGui::GetIO().WantTextInput && back_pressed()) back();
+    hints({{"A", "Add"}, {"B", "Back"}});
+}
+
 static void screen_game_settings() {
     Game g; if (!find_game(g_sel_tid, g)) { back(); return; }
     topbar(("Settings · " + g.name).c_str());
@@ -718,6 +961,10 @@ static void screen_game_settings() {
     auto key = [&](const char *k) { return g.tid + "." + k; };
     auto gv = [&](const char *k, const char *def) { return C.game(g.tid, k, def); };
     { std::string v = gv("layout", "switch"); if (choice_row("Button layout", nullptr, {{"switch", "Switch"}, {"xbox", "Labels"}}, v, w)) C.set(key("layout"), v); focus_here(); }
+    { std::string v = gv("upscaler", "sgsr");
+      if (choice_row("Upscaler", "How the picture is scaled up to the screen (and what replaces a game's own upscaler)", {{"sgsr", "SGSR 1"}, {"fsr", "FSR 1"}, {"bilinear", "Bilinear"}, {"nearest", "Nearest"}, {"native", "Game's own"}}, v, w)) C.set(key("upscaler"), v); }
+    if (gv("upscaler", "sgsr") == "fsr") { std::string v = gv("upscaler_sharp", "0.25");
+      if (choice_row("FSR sharpness", nullptr, {{"-1", "Off"}, {"1", "Softer"}, {"0.5", "Soft"}, {"0.25", "Default"}, {"0", "Max"}}, v, w)) C.set(key("upscaler_sharp"), v); }
     { std::string v = gv("console_mode", "auto"); if (choice_row("Console mode", "Docked games render at a higher resolution; handheld runs lighter", {{"auto", "Game default"}, {"handheld", "Handheld"}, {"docked", "Docked"}}, v, w)) C.set(key("console_mode"), v); }
     if (toggle_row("Max clocks while playing", nullptr, gv("max_clocks", "1") == "1", w)) C.set(key("max_clocks"), gv("max_clocks", "1") == "1" ? "0" : "1");
     { std::string lab = companion_label(g.tid);
@@ -730,6 +977,8 @@ static void screen_game_settings() {
               if (got.empty()) message("Not imported", why);
               else if (got != tid) message("Imported for another game", "That package is for title " + got + ", not this game. It is kept and used when you play that game.");
               else message("Companion imported", companion_label(tid) + " is used on the bottom screen from the next time you play."); }); }); }
+    { std::string tid = g.tid; bool fits = !amiibo_fitting(tid).empty();
+      link_row("amiibo", std::string(amiibo_on(tid) ? "On" : "Off") + (fits ? " · this game uses amiibo" : "") + " · your amiibo and the stand", w, [tid] { g_amiibo_tid = tid; go(Screen::Amiibo); g_focus_first = true; }); }
     if (toggle_row("Background shader builds", nullptr, gv("pso_async", "1") == "1", w)) C.set(key("pso_async"), gv("pso_async", "1") == "1" ? "0" : "1");
     if (toggle_row("RAM saver", "Keeps big texture pools in a file instead of memory (for the largest games)", gv("ram_saver", "0") == "1", w)) C.set(key("ram_saver"), gv("ram_saver", "0") == "1" ? "0" : "1");
     if (toggle_row("Motion controls", nullptr, gv("gyro", "1") == "1", w)) C.set(key("gyro"), gv("gyro", "1") == "1" ? "0" : "1");
@@ -759,12 +1008,13 @@ static void screen_game_settings() {
               confirm("Remove " + nm + "?", "The mod's files are deleted from Peanuts Native's mods folder. Your original download is not touched.", "Remove", [tid, nm] {
                   mod_remove(tid, nm); LIB.refresh_builds(); }); });
       }
-      link_row("Add a mod", "A mod folder or .zip (romfs / exefs / atmosphere/contents/" + g.tid + "/...)", w, [tid] {
-          browse("Choose a mod folder or .zip", home() + "/Downloads", false, {".zip", "/"}, [tid](const std::string &p) {
-              std::string why; std::string got = mod_import(tid, p, why);
+      std::string gnup = !g.nup.empty() ? g.nup : g.is_nup ? g.base : std::string();
+      link_row("Add a mod", "A mod folder or .zip (romfs / exefs / atmosphere/contents/" + g.tid + "/...). CTGP Deluxe: add the download as it is", w, [tid, gnup] {
+          browse("Choose a mod folder or .zip", home() + "/Downloads", false, {".zip", "/"}, [tid, gnup](const std::string &p) {
+              std::string why, note; std::string got = mod_import(tid, p, why, gnup, &note);
               if (got.empty()) message("Not added", why);
               else { bool code = false; for (auto &m : mods_of(tid)) if (m.name == got) code = m.code;
-                     message("Mod added", got + (code ? " changes the game's code, so the game needs to be built again (the game's page offers it)." : " is used from the next time you play."));
+                     message("Mod added", got + (code ? " changes the game's code, so the game needs to be built again (the game's page offers it)." : " is used from the next time you play.") + (note.empty() ? "" : "\n" + note));
                      LIB.refresh_builds(); } }); }); }
     section("Advanced: extra environment (one KEY=value per line, the host's DM_* switches)");
     static char buf[4096]; static std::string loaded_for;
@@ -896,6 +1146,11 @@ int main(int argc, char **argv) {
         if (sc && !strcmp(sc, "settings")) go(Screen::Settings);
         if (sc && !strcmp(sc, "gsettings")) { g_sel_tid = LIB.games[0].tid; go(Screen::GameSettings); }
         if (sc && !strcmp(sc, "setup")) { g_stack.clear(); go(Screen::Setup); }
+        if (sc && !strcmp(sc, "miis")) go(Screen::Miis);
+        if (sc && !strcmp(sc, "miiedit")) { g_miis = mii_load(); g_miis_loaded = true; if (g_miis.empty()) { g_miis.push_back(mii_default(0, "Christian")); g_miis.push_back(mii_random("Rex")); } g_mii_at = 0;
+                                            if (getenv("PNL_DEMO_SECTION")) g_mii_section = getenv("PNL_DEMO_SECTION"); go(Screen::MiiEdit); }
+        if (sc && !strcmp(sc, "amiibo")) { g_amiibo_tid = "01006B601380E000"; for (auto &gg : LIB.games) if (gg.tid == "01006B601380E000") g_amiibo_tid = gg.tid; LIB.games[0].tid = g_amiibo_tid; go(Screen::Amiibo); }
+        if (sc && !strcmp(sc, "amiiboadd")) { g_amiibo_tid = LIB.games[0].tid = "01006B601380E000"; go(Screen::AmiiboAdd); }
         if (sc && !strcmp(sc, "browser")) browse("Choose your games folder", "/usr", true, {}, [](const std::string &) {});
         if (sc && !strcmp(sc, "build")) {
             g_job = std::make_shared<Job>(); g_job->title = "Building " + LIB.games[2].name; g_job->running = true; g_job_tid = LIB.games[2].tid;
@@ -950,6 +1205,10 @@ int main(int argc, char **argv) {
         case Screen::GameSettings: screen_game_settings(); break;
         case Screen::Browser: screen_browser(); break;
         case Screen::Log: screen_log(); break;
+        case Screen::Miis: screen_miis(); break;
+        case Screen::MiiEdit: screen_mii_edit(); break;
+        case Screen::Amiibo: screen_amiibo(); break;
+        case Screen::AmiiboAdd: screen_amiibo_add(); break;
         }
         draw_message();
         ImGui::PopFont();

@@ -1,5 +1,6 @@
 // Peanuts Native for Linux — the launcher's model (core.hpp).
 #include "core.hpp"
+#include "extras.hpp"
 #include <functional>
 #include <sys/stat.h>
 #include <algorithm>
@@ -199,7 +200,8 @@ static std::vector<std::string> tool_env() {
     return {"PATH=" + path, "NX_IMPORTER=" + P.bin + "/nximport_cli", "NX_KEYS=" + C.get("keys"), "DOTNET_ROOT=" + P.dotnet,
             "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_gcServer=0",
             "PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT"))};   // pack.tsv's packer row (no git in the engine copy)
+            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),   // pack.tsv's packer row (no git in the engine copy)
+            "PNL_JAVA=" + dirname_of(P.bin) + "/lib/jre/bin/java", "PNL_MODPORT_JAR=" + P.share + "/modport.jar"};   // mod ports (pnl_tool.py import-mod)   // pack.tsv's packer row (no git in the engine copy)
 }
 bool keys_ok() { std::string k = C.get("keys"); return is_file(k) && read_file(k, 1 << 16).find("header_key") != std::string::npos; }
 bool tools_ok(std::string *why) {
@@ -563,6 +565,17 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
+    // the Upscaler (as the Android app's GameUpscaler): what runs in place of a game's own neural upscaler and how a smaller picture is scaled to the screen.
+    // nearest, bilinear, fsr (FSR 1, with its sharpness), native (the game's network), sgsr (Snapdragon Game Super Resolution 1, the default)
+    { std::string up = C.game(g.tid, "upscaler", "sgsr"), sh = C.game(g.tid, "upscaler_sharp", "0.25");
+      int nd = up == "nearest" ? 3 : up == "bilinear" ? 1 : up == "fsr" ? 2 : up == "native" ? 0 : 4;
+      env.push_back("DM_VK_NDSR=" + std::to_string(nd)); env.push_back("DM_VK_NDSR_SHARP=" + sh);
+      env.push_back(std::string("DM_VK_FSR=") + (nd == 2 ? "1" : "0")); env.push_back("DM_VK_FSR_SHARP=" + sh);
+      env.push_back(std::string("DM_VK_PRESENT_NEAREST=") + (nd == 3 ? "1" : "0")); env.push_back(std::string("DM_VK_PRESENT_SGSR=") + (nd == 4 ? "1" : "0")); }
+    // the player's Miis (Settings › Miis): the games list them as the console's own
+    if (is_file(mii_database_path())) env.push_back("DM_MII_DB=" + mii_database_path());
+    // amiibo (the game's settings): Peanuts' stand takes the game's nfc and nfp; the in-game menu places one of the player's own
+    if (amiibo_on(g.tid)) { env.push_back("PN_AMIIBO=1"); env.push_back("PNL_AMIIBO_DIR=" + amiibo_dir()); env.push_back("PNL_AMIIBO_DB=" + P.share + "/amiibo_db.tsv"); }
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
@@ -687,11 +700,17 @@ std::vector<ModInfo> mods_of(const std::string &tid) {
     std::sort(out.begin(), out.end(), [](const ModInfo &a, const ModInfo &b) { return lower(a.name) < lower(b.name); });
     return out;
 }
-std::string mod_import(const std::string &tid, const std::string &path, std::string &why) {
+std::string mod_import(const std::string &tid, const std::string &path, std::string &why, const std::string &game_nup, std::string *note) {
     std::string out;
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "import-mod", tid, path, mods_root(tid)}, tool_env(), out);
+    std::vector<std::string> cmd = {P.python, P.engine + "/pnl_tool.py", "import-mod", tid, path, mods_root(tid)};
+    if (!game_nup.empty()) { cmd.push_back("--game"); cmd.push_back(game_nup); }   // a mod port reads the game's own archives (CTGP Deluxe)
+    int rc = run_capture(cmd, tool_env(), out);
     std::string name;
-    for (auto &l : split(out, '\n')) { if (l.rfind("name=", 0) == 0) name = trim(l.substr(5)); if (l.rfind("error: ", 0) == 0) why = l.substr(7); }
+    for (auto &l : split(out, '\n')) {
+        if (l.rfind("name=", 0) == 0) name = trim(l.substr(5)); if (l.rfind("error: ", 0) == 0) why = l.substr(7);
+        if (note && l.rfind("port=", 0) == 0) *note += "It was converted for this version of the game (mod port " + trim(l.substr(5)) + "). ";
+        if (note && l.rfind("warning: ", 0) == 0) *note += l.substr(9) + ". ";
+    }
     if (rc != 0 || name.empty()) { if (why.empty()) why = trim(out); return ""; }
     return name;
 }
@@ -823,3 +842,7 @@ std::shared_ptr<Job> update_job(const UpdateInfo &u) {
 }
 
 }  // namespace pn
+
+namespace pn {
+bool amiibo_on(const std::string &tid) { return C.game(tid, "amiibo", amiibo_fitting(tid).empty() ? "0" : "1") == "1"; }
+}

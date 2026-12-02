@@ -54,6 +54,19 @@ build uses (Automatic: the update the game was last built from, else the newest 
 some games' scenery wrong. `DM_VK_GPL=1` in a game's extra environment turns them back on. Mystery Dungeon DX also starts with `DM_VK_POOL_FB=0` (its menu art and effects were scrambled
 with the texture pool reads on), `DM_VK_CS_ASYNC=0` and `DM_VK_GUEST_UNCACHED=1` (its models burst into spikes and its labels garbled now and then: the GPU read the game's memory through the CPU cache); if another game shows scrambled menus or effects, try that line in its extra environment.
 
+**Miis:** Settings › Your Miis makes Miis (from a default or a random face, every part of the console's Mii editor as numbers, with a sketch of the
+face). Games that ask for a Mii list them as the console's own (`DM_MII_DB`), as in the Android app.
+
+**amiibo:** a game's settings › amiibo: on by default for a game AmiiboAPI lists. Add amiibo from the list of every amiibo, or import `.bin` dumps (only
+the figure's ID and UID are read). While playing, Start + Select › amiibo puts one on Peanuts' stand; a note says when the game looks for one. The data a
+game keeps on an amiibo stays with it, per game.
+
+**Mod ports (CTGP Deluxe):** add the CTGP Deluxe download for Mario Kart 8 Deluxe 4.0.1 as it is (Add a mod): Peanuts Native's own port recipe
+(`dm/games/<id>/mod_ports/`, its Java `ModPort`, run on a small bundled Java runtime) lays it out for this version with its 16 extra cups, without its
+32-bit code. Build the game first, so the port can read the game's own text and pictures.
+
+**Upscaler:** per game, SGSR 1 (the default, as in the Android app), FSR 1 (with its sharpness), bilinear, nearest or the game's own.
+
 **Updates:** when Peanuts Native (igawa6/peanuts-native), the Eden Duo companions or this port change, GitHub Actions builds a new
 AppImage on a native arm64 machine (`ci/build.sh`, `.github/workflows/release.yml`, checked every 6 hours) and publishes it as a release. The app
 checks for it when it starts (Settings → *Updates*) and asks before it updates: it downloads the new AppImage, checks its SHA-256 and puts it in place of

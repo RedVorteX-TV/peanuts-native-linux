@@ -21,6 +21,7 @@ $STRIP "$A/usr/bin/peanuts-native" "$A/usr/bin/peanuts-run" "$A/usr/bin/peanuts-
 for p in peanuts-native peanuts-run peanuts-bottom; do patchelf --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$p"; done   # no build-machine paths
 cp "$SYSROOT/lib/libSDL3.so.0" "$A/usr/lib/"; $STRIP "$A/usr/lib/libSDL3.so.0"
 cp "$B/rt/libpnl_bionic.so" "$A/usr/lib/"; $STRIP "$A/usr/lib/libpnl_bionic.so"   # Android-only companion modules (pnl_bionic.c)
+cp "$B/pn/android/app/src/peanuts/res/raw/amiibo_db.tsv" "$A/usr/share/peanuts-native/"   # AmiiboAPI (MIT): the amiibo list and what each does in which game
 # spirv-val and its library (conda-forge spirv-tools; RPATH $ORIGIN/../lib)
 SP=${SPIRV_DIR:-$CONDA/spirv-tools-2026.4-hde6636f_2}
 cp "$SP/bin/spirv-val" "$A/usr/bin/"; cp "$SP/lib/libSPIRV-Tools.so" "$A/usr/lib/"
@@ -56,6 +57,13 @@ echo "${UPSTREAM_COMMIT:-unknown}" | cut -c1-12 > "$E/PNL_UPSTREAM_COMMIT"
 
 # the launcher's files
 S=$A/usr/share/peanuts-native
+# mod ports (CTGP Deluxe and the like): Peanuts Native's own ModPort and its file formats (plain Java), with builder/modport/PnlModPort.java to run them,
+# and a small Java runtime (java.base only) for them
+JS=$B/pn/android/app/src/main/java/dev/peanuts/mods; MP=$B/modport; rm -rf "$MP"; mkdir -p "$MP/src/dev/peanuts/mods" "$MP/cls"
+cp "$JS/ModPort.java" "$JS/Sarc.java" "$JS/Msbt.java" "$JS/Bntx.java" "$JS/Bflyt.java" "$JS/Bflan.java" "$HERE/builder/modport/PnlModPort.java" "$MP/src/dev/peanuts/mods/"
+javac --release 17 -nowarn -d "$MP/cls" "$MP"/src/dev/peanuts/mods/*.java
+jar --create --file "$S/modport.jar" -C "$MP/cls" .
+jlink --add-modules java.base --strip-debug --no-man-pages --no-header-files --compress=zip-6 --output "$A/usr/lib/jre"
 echo "$VER" > "$S/VERSION"
 cp "$INTER/Inter-Regular.ttf" "$INTER/Inter-SemiBold.ttf" "$INTER/InterDisplay-Bold.ttf" "$S/fonts/"
 cp "$INTER/LICENSE.txt" "$S/fonts/Inter-LICENSE.txt"

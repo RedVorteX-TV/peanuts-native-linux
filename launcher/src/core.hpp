@@ -162,12 +162,13 @@ std::string companion_label(const std::string &tid);   // "Persona 5 Royal compa
 bool companion_install(const Game &g, std::string *why = nullptr);
 // A .dsmod.zip from the Eden Duo companions releases: checked and unpacked into <data>/companions/<its title id>. Returns the title id, or "" with why
 std::string companion_import(const std::string &zip, std::string &why);
-void companion_autoimport();   // .dsmod.zip files in the games / updates folders: imported on each scan
+void companion_autoimport();
+bool amiibo_on(const std::string &tid);   // the game's amiibo switch (on by default for a game AmiiboAPI lists)   // .dsmod.zip files in the games / updates folders: imported on each scan
 
 // ---------- Mods (<data>/mods/<title id>/<mod name>/{romfs,exefs,exefs_patches,cheats}) ----------
 struct ModInfo { std::string name, dir; bool romfs = false, code = false, cheats = false, enabled = true; };
 std::vector<ModInfo> mods_of(const std::string &tid);
-std::string mod_import(const std::string &tid, const std::string &path, std::string &why);   // the mod's name, or "" with why
+std::string mod_import(const std::string &tid, const std::string &path, std::string &why, const std::string &game_nup = "", std::string *note = nullptr);   // the mod's name, or "" with why
 bool mod_remove(const std::string &tid, const std::string &name);
 void mod_enable(const std::string &tid, const std::string &name, bool on);
 std::string code_mods_key(const std::string &tid);   // what the enabled code mods are: part of a build's stamp, so changing them asks for a build

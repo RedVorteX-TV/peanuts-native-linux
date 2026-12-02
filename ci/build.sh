@@ -21,7 +21,7 @@ fetch() { [ -s "$DL/$2" ] || curl -fL --retry 4 -o "$DL/$2" "$1"; [ -z "${3:-}" 
 say "tools"
 SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
 $SUDO apt-get update -q
-$SUDO apt-get install -y -q --no-install-recommends clang lld llvm cmake ninja-build pkg-config patch patchelf squashfs-tools zstd git curl unzip ca-certificates \
+$SUDO apt-get install -y -q --no-install-recommends clang lld llvm cmake ninja-build pkg-config patch patchelf squashfs-tools zstd git curl unzip ca-certificates openjdk-21-jdk-headless \
   gcc g++ python3 python3-fonttools \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
   libwayland-dev wayland-protocols libegl-dev libgles-dev libgl-dev libpipewire-0.3-dev libpulse-dev libasound2-dev libudev-dev \

@@ -39,18 +39,25 @@ list(APPEND HOST_C ${HOST}/plat/plat_android.c ${HOST}/plat/movie_avc_android.c 
 file(GLOB HOST_ANDROID_C CONFIGURE_DEPENDS ${HOST}/android/*.c)
 list(REMOVE_ITEM HOST_ANDROID_C ${HOST}/android/jni_android.c)   # no Java VM: peanuts-run calls input_android.h's functions directly
 list(APPEND HOST_C ${HOST_ANDROID_C})
-foreach(f peanuts peanuts_nup peanuts_services peanuts_graph peanuts_frametime peanuts_audiosync peanuts_audiovoice peanuts_gpufloor)
+foreach(f peanuts peanuts_nup peanuts_services peanuts_graph peanuts_frametime peanuts_audiosync peanuts_audiovoice peanuts_gpufloor peanuts_amiibo peanuts_shaderwatch peanuts_local)
   list(APPEND HOST_C ${ROOT}/dm/peanuts/${f}.c)
 endforeach()
 set(NSP_C ${ROOT}/dm/peanuts/peanuts_nsp.c ${ROOT}/dm/peanuts/import/nx_nca.c ${ROOT}/dm/peanuts/import/nx_crypto.c ${ROOT}/dm/peanuts/import/nx_lz4.c)
 set_source_files_properties(${NSP_C} PROPERTIES COMPILE_OPTIONS -O2)
 list(APPEND HOST_C ${NSP_C})
+# Peanuts Co-op (local wireless over the internet): dm/peanuts/coop since 0.1.10, dm/third_party/pokopia-coop before
+set(COOP_DIR ${ROOT}/dm/peanuts/coop)
+if(NOT EXISTS "${COOP_DIR}/coop.h")
+  set(COOP_DIR ${TP}/pokopia-coop)
+endif()
 set(NX_COOP_VENDOR 0)
-if(EXISTS "${TP}/pokopia-coop/coop.h")
+if(EXISTS "${COOP_DIR}/coop.h")
   foreach(part ldn vnet mpnet plat auth disc)
-    list(APPEND HOST_C "${TP}/pokopia-coop/coop_${part}.c")
+    list(APPEND HOST_C "${COOP_DIR}/coop_${part}.c")
   endforeach()
   set(NX_COOP_VENDOR 1)
+else()
+  message(STATUS "co-op module not found: local wireless stays offline")
 endif()
 set_source_files_properties(${HOST}/main.c PROPERTIES COMPILE_DEFINITIONS "main=dm_host_main")   # the program's main is peanuts-run's
 
@@ -90,8 +97,8 @@ add_custom_command(OUTPUT ${SCHEMA_H} COMMAND ${Python3_EXECUTABLE} ${PROFILE_DI
 add_library(nxhost STATIC ${HOST_C} ${GFX_C} ${ASM_OUT} ${PROFILE_DIR}/profile_rt.c ${SCHEMA_H})
 target_include_directories(nxhost BEFORE PRIVATE ${SHIM})
 target_include_directories(nxhost PRIVATE ${GEN_INC} ${GEN} ${PROFILE_DIR} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config
-  ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${TP}/pokopia-coop ${PNL_PREFIX}/include)
-target_compile_definitions(nxhost PRIVATE __ANDROID__=1 PEANUTS_LINUX=1 _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT NX_COOP_VENDOR=${NX_COOP_VENDOR} NX_LSFG)
+  ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${COOP_DIR} ${PNL_PREFIX}/include)
+target_compile_definitions(nxhost PRIVATE __ANDROID__=1 PEANUTS_LINUX=1 _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} NX_LSFG)
 target_compile_options(nxhost PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden -fPIC -fno-strict-aliasing
   -Wno-unused-variable -Wno-unused-but-set-variable -Wno-stringop-truncation -Wno-format-truncation -Wno-misleading-indentation -Wno-maybe-uninitialized
   -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-address-of-packed-member -Wno-array-bounds -Wno-stringop-overflow -Wno-dangling-pointer
@@ -108,7 +115,7 @@ target_compile_definitions(pnl_shim PRIVATE _GNU_SOURCE)
 
 # ---- peanuts-run: pnl_tls.c FIRST (its thread-local word must lead the executable's TLS segment: pnl_tls.c) ----
 # The host goes in whole (--whole-archive: its HLE tables are sections every object adds to, reached by no symbol), after pnl_tls.o and pnl_run.o
-add_executable(peanuts-run ${PNL}/pnl_tls.c ${PNL}/pnl_run.c ${PNL}/pnl_menu.c)
+add_executable(peanuts-run ${PNL}/pnl_tls.c ${PNL}/pnl_run.c ${PNL}/pnl_menu.c ${PNL}/pnl_amiibo.c)
 set_source_files_properties(${PNL}/pnl_menu.c PROPERTIES COMPILE_OPTIONS "-Wno-unused-function")   # (stb_truetype: the parts the menu does not use)
 target_include_directories(peanuts-run PRIVATE ${SHIM} ${PNL} ${HOST}/android ${HOST} ${PNL_PREFIX}/include)
 target_compile_options(peanuts-run PRIVATE -O2 -g -Wall)

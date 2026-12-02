@@ -9,7 +9,8 @@
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
       The supported games (peanuts/games.json) as tab-separated rows for the launcher: title ID, name, builds (display=number,...), companion.
-  pnl_tool.py import-mod <title id> <mod folder or .zip> <mods folder> [name]
+  pnl_tool.py import-mod <title id> <mod folder or .zip> <mods folder> [name] [--game <game .nup>]
+      A mod the game's profile has a port for (dm/games/<id>/mod_ports, e.g. CTGP Deluxe) is installed as the port lays it out (Java: modport.jar).
       A mod (Atmosphère / Eden / yuzu layout: romfs, exefs, exefs_patches, cheats, at any depth) copied into <mods folder>/<name>/ with those folders
       at its top. Prints "name=<name>" and "kinds=<romfs,exefs,...>".
   pnl_tool.py extract <file.nup> <path inside> <out file>
@@ -160,7 +161,94 @@ def catalog(src, dst):
     print(f'{len(lines)} games')
 
 
-def import_mod(tid, src, dest_root, name=None):
+# ---- mod ports (the game's profile: dm/games/<title id>/mod_ports/<port>.tsv; Peanuts Native's ModPort, run by builder/modport/PnlModPort.java) ----
+def _glob(g):
+    import re
+    out, i = '', 0
+    while i < len(g):
+        if g[i] == '*' and i + 1 < len(g) and g[i + 1] == '*': out += '.*'; i += 2; continue
+        out += '[^/]*' if g[i] == '*' else re.escape(g[i]); i += 1
+    return re.compile(out)
+
+
+def _recipe_rows(path):
+    rows = []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        l = line.split('#', 1)[0].replace('\r', '')
+        if l.strip(): rows.append([c.strip() for c in l.split('\t')])
+    return rows
+
+
+def _mod_files(root):
+    out = []
+    for dp, _, fns in os.walk(root):
+        for f in fns: out.append(Path(dp, f).relative_to(root).as_posix())
+    return out
+
+
+def find_port(tid, root):
+    """The game's mod port whose every match row the mod (its root: the folder with romfs/) has; None: none"""
+    d = ENGINE / 'dm' / 'games' / tid / 'mod_ports'
+    if not d.is_dir(): return None
+    files = _mod_files(root)
+    for r in sorted(d.glob('*.tsv')):
+        ms = [c[1] for c in _recipe_rows(r) if c[0] == 'match' and len(c) > 1]
+        if ms and all(any(f == m or f.startswith(m.rstrip('/') + '/') for f in files) for m in ms): return r
+    return None
+
+
+def game_files_for_port(recipe, root, game_nup, out):
+    """The files of the game's RomFS the port reads (the archives its rows edit, message archives for songs, gamefile rows, the extra tracks' sound
+    banks), out of the game's .nup (its newest update with a RomFS, else the base) into out at their RomFS paths. False: no game file to read"""
+    import nup
+    if not game_nup or not Path(game_nup).is_file(): return False
+    n = nup.Nup(str(game_nup))
+    upd = max((p for p in n.packages if p.kind == nup.UPDATE and p.romfs != nup.NONE), key=lambda p: p.version, default=None)
+    sel = f'update/{upd.version}' if upd else 'base'
+    rows, files = _recipe_rows(recipe), _mod_files(root)
+    want = set()
+    edits = [_glob(c[1]) for c in rows if c[0] in ('text', 'texture', 'newtexture', 'frame', 'pane', 'textpane', 'member') and len(c) > 1]
+    songs = any(c[0] == 'song' for c in rows)
+    import re
+    for f in files:
+        if any(g.fullmatch(f) for g in edits) or (songs and re.fullmatch(r'romfs/UI/[A-Za-z]{4}/message\.sarc', f)): want.add(f[len('romfs/'):])
+    for c in rows:
+        if c[0] == 'gamefile' and len(c) > 1: want.add(c[1])
+        if c[0] == 'track' and len(c) > 4:
+            b = c[4]; want |= {f'Course/{b}/Course_{b}.barslist', f'Course/{b}/Course_{b}.bars', f'Course/{b}/Course.bars'}
+    got = 0
+    for w in sorted(want):
+        try: k = n.node(f'{sel}/romfs/{w}')
+        except FileNotFoundError: continue
+        if n.is_dir(k): continue
+        t = Path(out) / w; t.parent.mkdir(parents=True, exist_ok=True)
+        with n.open(k) as f, open(t, 'wb') as o:
+            while True:
+                b = f.read(1 << 20)
+                if not b: break
+                o.write(b)
+        got += 1
+    print(f'port_game_files={got} ({sel})')
+    return True
+
+
+def run_port(recipe, root, dst, game_dir):
+    import subprocess
+    usr = ENGINE.parent.parent.parent   # AppDir/usr (engine: usr/share/peanuts-native/engine)
+    java = os.environ.get('PNL_JAVA') or str(usr / 'lib' / 'jre' / 'bin' / 'java')
+    jar = os.environ.get('PNL_MODPORT_JAR') or str(ENGINE.parent / 'modport.jar')
+    if not Path(java).is_file() or not Path(jar).is_file(): fail('this build has no mod port runner (Java): update Peanuts Native')
+    r = subprocess.run([java, '-Xmx1g', '-cp', jar, 'dev.peanuts.mods.PnlModPort', str(recipe), str(root), str(dst), str(game_dir) if game_dir else '-'],
+                       capture_output=True, text=True)
+    name = None
+    for l in r.stdout.splitlines():
+        if l.startswith('error: '): fail('the mod port: ' + l[7:])
+        if l.startswith('name='): name = l[5:]
+    if r.returncode != 0 or not name: fail('the mod port did not finish: ' + (r.stdout + r.stderr).strip()[-400:])
+    return name
+
+
+def import_mod(tid, src, dest_root, name=None, game_nup=None):
     import re, shutil, tempfile, zipfile
     tid, src, dest_root = tid.upper(), Path(src), Path(dest_root)
     kinds_wanted = ('romfs', 'exefs', 'exefs_patches', 'cheats')
@@ -191,6 +279,27 @@ def import_mod(tid, src, dest_root, name=None):
             dirnames[:] = [d for d in dirnames if d.lower() not in kinds_wanted]
         if not found:
             fail('no romfs, exefs or cheats folder in it. A mod has one of these, for example MyMod/romfs/... or atmosphere/contents/' + tid + '/romfs/...')
+        # a mod the game's profile has a port for (CTGP Deluxe for Mario Kart 8 Deluxe): installed as the port lays it out, without its code
+        port = find_port(tid, found['romfs'].parent) if 'romfs' in found else None
+        if port:
+            proot = found['romfs'].parent
+            gdir = Path(tmp) / '.game'
+            have_game = game_files_for_port(port, proot, game_nup, gdir)
+            if not have_game: print("warning: no game file to read: the port's names and pictures stay out (import the mod again after building the game)")
+            dest_root.mkdir(parents=True, exist_ok=True)
+            pname = [c[1] for c in _recipe_rows(port) if c[0] == 'name'][0]
+            nm = re.sub(r'[^A-Za-z0-9 ._()+-]', '_', name or pname).strip(' .') or 'Mod'
+            dst = dest_root / nm; i = 2
+            while dst.exists(): dst = dest_root / f'{nm} ({i})'; i += 1
+            part = dest_root / (dst.name + '.partial')
+            shutil.rmtree(part, ignore_errors=True); part.mkdir()
+            try: run_port(port, proot, part, gdir if have_game else None)
+            except SystemExit: shutil.rmtree(part, ignore_errors=True); raise
+            part.rename(dst)
+            print(f'name={dst.name}')
+            print('kinds=romfs')
+            print(f'port={port.stem}')
+            return
         if not name:
             name = src.stem if src.is_file() else src.name
             if name.lower() in ('romfs', 'exefs', 'contents', 'atmosphere', tid.lower()): name = 'Mod'
@@ -405,7 +514,11 @@ def main():
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'pchtxt': return pchtxt(a[1], a[2])
-    if len(a) in (4, 5) and a[0] == 'import-mod': return import_mod(a[1], a[2], a[3], a[4] if len(a) == 5 else None)
+    if len(a) >= 4 and a[0] == 'import-mod':
+        g = a.index('--game') if '--game' in a else -1
+        gn = a[g + 1] if g > 0 and g + 1 < len(a) else None
+        rest = a[1:g] if g > 0 else a[1:]
+        return import_mod(rest[0], rest[1], rest[2], rest[3] if len(rest) > 3 else None, gn)
     sys.exit(__doc__)
 
 

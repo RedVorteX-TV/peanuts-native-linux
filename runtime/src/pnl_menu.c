@@ -26,14 +26,17 @@ void nxhost_fps_cap_set(int fps);
 int nxhost_fps_cap_status(char *buf, int n);
 extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom screen shows black
 int pnl_companion_active(void);
+#include "pnl_amiibo.h"
 
-enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_QUIT, IT_N };
+enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_AMIIBO, IT_QUIT, IT_N };
 
 static struct {
     int ok, open, sel, w, h, show_fps, cap, rates;
     stbtt_fontinfo bold, reg; unsigned char *bold_data, *reg_data;
     uint32_t *px; char title[128];
     uint64_t fps_t; int fps_shown; uint32_t *fpx; int fw, fh;
+    int mode, asel, atop;   // mode 1: the amiibo list (asel 0: take it off the stand, 1..: the player's own)
+    int searching; uint64_t toast_until; int toast;
 } M;
 
 static unsigned char *slurp(const char *path) {
@@ -146,15 +149,18 @@ static void cap_step(int dir) {
 }
 static int item_shown(int it) {
     if (it == IT_BOTTOM) return pnl_companion_active();
+    if (it == IT_AMIIBO) return pnl_amiibo_enabled();
     return 1;
 }
 
+static void redraw_amiibo(uint32_t *px, int W, int H, float s);
 void pnl_menu_redraw(void) {
     if (!M.ok || !M.open) return;
     int W = M.w, H = M.h; size_t need = (size_t)W * H;
     uint32_t *px = realloc(M.px, need * 4); if (!px) return; M.px = px;
     for (size_t i = 0; i < need; i++) px[i] = 0x8c000000u;   // the game dimmed (black, 55 %)
     float s = H / 1080.f; if (W / 1920.f < s) s = W / 1920.f; if (s < .5f) s = .5f;
+    if (M.mode == 1) { redraw_amiibo(px, W, H, s); return; }
     int items[IT_N], n = 0; for (int i = 0; i < IT_N; i++) if (item_shown(i)) items[n++] = i;
     float row = 76 * s, pw = 820 * s, top = 150 * s, ph = top + n * row + 104 * s;
     float x = (W - pw) / 2, y = (H - ph) / 2;
@@ -173,8 +179,10 @@ void pnl_menu_redraw(void) {
     for (int r = 0; r < n; r++) {
         int it = items[r]; float ry = y + top + r * row; int on = M.sel == it;
         if (on) rrect(px, W, H, x + 24 * s, ry + 6 * s, pw - 48 * s, row - 12 * s, 16 * s, accent);
-        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : "Quit game";
-        char val[48] = "";
+        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_AMIIBO ? "amiibo" : "Quit game";
+        char val[64] = "";
+        if (it == IT_AMIIBO) { int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
+            if (*on) snprintf(val, sizeof val, "%.40s", on); else snprintf(val, sizeof val, "%s", sr ? "The game is looking" : "Choose one"); }
         if (it == IT_BOTTOM) snprintf(val, sizeof val, "%s", atomic_load(&pnl_bottom_blank) ? "Hidden" : "Shown");
         if (it == IT_CAP) { if (!M.rates) snprintf(val, sizeof val, "Not for this game"); else if (M.cap) snprintf(val, sizeof val, "%d fps", M.cap); else snprintf(val, sizeof val, "Game's own"); }
         if (it == IT_FPS) snprintf(val, sizeof val, "%s", M.show_fps ? "On" : "Off");
@@ -183,7 +191,7 @@ void pnl_menu_redraw(void) {
         text(px, W, H, &M.bold, 32 * s, x + 56 * s, base, label, tc);
         if (*val) {
             int arrows = on && (it == IT_BOTTOM || it == IT_FPS || (it == IT_CAP && M.rates));
-            char v2[64]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
+            char v2[80]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
             text(px, W, H, &M.reg, 30 * s, x + pw - 56 * s - text_w(&M.reg, 30 * s, v2), base, v2, vc);
         }
     }
@@ -193,9 +201,33 @@ void pnl_menu_redraw(void) {
     nxhost_overlay_set(0, px, W, H, W * 4);
 }
 
+static void redraw_amiibo(uint32_t *px, int W, int H, float s) {
+    const pnl_amiibo *l; int n = pnl_amiibo_list(&l), rows = n + 1, vis = rows < 8 ? rows : 8;
+    if (M.asel < M.atop) M.atop = M.asel; if (M.asel >= M.atop + vis) M.atop = M.asel - vis + 1;
+    float row = 70 * s, pw = 900 * s, top = 150 * s, ph = top + vis * row + (n ? 104 : 150) * s;
+    float x = (W - pw) / 2, y = (H - ph) / 2;
+    const col panel = {.105f, .114f, .141f, .97f}, line = {1, 1, 1, .08f}, white = {1, 1, 1, 1}, dim = {.70f, .72f, .78f, 1}, accent = {1.f, .80f, .20f, 1}, dark = {.08f, .08f, .10f, 1};
+    rrect(px, W, H, x, y, pw, ph, 28 * s, panel);
+    int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
+    text(px, W, H, &M.reg, 24 * s, x + 44 * s, y + 58 * s, sr ? "AMIIBO - THE GAME IS LOOKING FOR ONE" : "AMIIBO", dim);
+    char t[200]; snprintf(t, sizeof t, *on ? "On the stand: %.60s" : "Place an amiibo", on);
+    text(px, W, H, &M.bold, 36 * s, x + 44 * s, y + 106 * s, t, white);
+    rrect(px, W, H, x + 44 * s, y + top - 12 * s, pw - 88 * s, 2 * s, 0, line);
+    for (int r = 0; r < vis; r++) {
+        int i = M.atop + r; float ry = y + top + r * row; int sel = M.asel == i;
+        if (sel) rrect(px, W, H, x + 24 * s, ry + 6 * s, pw - 48 * s, row - 12 * s, 16 * s, accent);
+        const char *label = i == 0 ? "Take it off the stand" : l[i - 1].title;
+        text(px, W, H, &M.bold, 30 * s, x + 56 * s, ry + row / 2 + 10 * s, label, sel ? dark : (i == 0 ? dim : white));
+    }
+    if (!n) text(px, W, H, &M.reg, 22 * s, x + 56 * s, y + top + vis * row + 40 * s, "You have no amiibo yet: add them in Peanuts Native's game settings (amiibo).", dim);
+    const char *hint = rows > vis ? "A  Place      B  Back      Up / Down  More" : "A  Place      B  Back";
+    text(px, W, H, &M.reg, 22 * s, x + (pw - text_w(&M.reg, 22 * s, hint)) / 2, y + ph - 38 * s, hint, dim);
+    nxhost_overlay_set(0, px, W, H, W * 4);
+}
+
 void pnl_menu_open(void) {
     if (!M.ok || M.open) return;
-    M.open = 1; M.sel = IT_RESUME; cap_refresh();
+    M.open = 1; M.sel = IT_RESUME; M.mode = 0; M.toast = 0; cap_refresh();
     fprintf(stderr, "[peanuts-run] in-game menu opened\n");
     pnl_menu_redraw();
 }
@@ -221,6 +253,18 @@ static int change(int dir) {
 }
 int pnl_menu_input(int what) {
     if (!M.open) return PNL_MENU_NONE;
+    if (M.mode == 1) {
+        const pnl_amiibo *l; int rows = pnl_amiibo_list(&l) + 1;
+        switch (what) {
+        case PNL_IN_UP: M.asel = (M.asel + rows - 1) % rows; break;
+        case PNL_IN_DOWN: M.asel = (M.asel + 1) % rows; break;
+        case PNL_IN_BACK: M.mode = 0; break;
+        case PNL_IN_OK: if (M.asel == 0) pnl_amiibo_remove(); else pnl_amiibo_place(M.asel - 1); pnl_menu_close(); return PNL_MENU_NONE;
+        default: return PNL_MENU_NONE;
+        }
+        pnl_menu_redraw();
+        return PNL_MENU_NONE;
+    }
     switch (what) {
     case PNL_IN_UP: move(-1); break;
     case PNL_IN_DOWN: move(1); break;
@@ -230,6 +274,7 @@ int pnl_menu_input(int what) {
     case PNL_IN_OK:
         if (M.sel == IT_RESUME) { pnl_menu_close(); return PNL_MENU_NONE; }
         if (M.sel == IT_QUIT) { pnl_menu_close(); return PNL_MENU_QUIT; }
+        if (M.sel == IT_AMIIBO) { M.mode = 1; M.asel = 1; M.atop = 0; break; }
         change(1); break;
     default: return PNL_MENU_NONE;
     }
@@ -238,7 +283,25 @@ int pnl_menu_input(int what) {
 }
 
 // The frame rate counter (top right), redrawn twice a second while it is on
+static void amiibo_toast(uint64_t now_ms) {
+    // the game started looking for an amiibo: a note at the top for 5 s, once per search (the stand is in the in-game menu)
+    if (!pnl_amiibo_enabled()) return;
+    static uint64_t last; if (now_ms - last < 250) return; last = now_ms;
+    int sr = 0; pnl_amiibo_status(&sr, NULL, 0);
+    if (sr && !M.searching && !M.open) {
+        M.toast = 1; M.toast_until = now_ms + 5000;
+        float s = M.h / 1080.f; if (s < .5f) s = .5f;
+        const char *t = "The game is looking for an amiibo: Start + Select, then amiibo";
+        int w = (int)(text_w(&M.bold, 28 * s, t) + 60 * s), h = (int)(64 * s);
+        uint32_t *px = calloc((size_t)w * h, 4);
+        if (px) { rrect(px, w, h, 0, 0, w, h, 16 * s, (col){.06f, .06f, .08f, .88f}); text(px, w, h, &M.bold, 28 * s, 30 * s, h / 2 + 10 * s, t, (col){1.f, .80f, .20f, 1});
+                  nxhost_overlay_set(0, px, w, h, w * 4); free(px); }
+    }
+    M.searching = sr;
+    if (M.toast && !M.open && (now_ms > M.toast_until || !sr)) { M.toast = 0; nxhost_overlay_set(0, NULL, 0, 0, 0); }
+}
 void pnl_menu_tick(uint64_t now_ms) {
+    if (M.ok) amiibo_toast(now_ms);
     if (!M.ok || !M.show_fps || now_ms - M.fps_t < 500) return;
     M.fps_t = now_ms;
     float v[3] = {0}; nxhost_fps(v, 3); int f = (int)(v[0] + .5f);
