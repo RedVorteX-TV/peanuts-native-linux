@@ -95,7 +95,7 @@ static int load_x11(void) {
 #define XA_CARDINAL_ 6
 
 static void claim_bottom(SDL_Window *win, int verbose) {
-    if (!X.lib) return;
+    if (!X.lib || strcmp(SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "", "x11")) return;
     SDL_PropertiesID p = SDL_GetWindowProperties(win);
     XDisplay *dpy = (XDisplay *)SDL_GetPointerProperty(p, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
     XID_t xid = (XID_t)SDL_GetNumberProperty(p, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
@@ -176,9 +176,15 @@ int main(int argc, char **argv) {
     if (armada) {
         const char *d = getenv("DISPLAY");
         if (!d || !*d) { LOG("Game Mode bottom screen has no DISPLAY; giving up"); return PNB_EXIT_NO_SCREEN; }
-        setenv("SDL_VIDEODRIVER", "x11", 1);
+        // PNL_BOTTOM_VIDEO (the launcher's Settings › Bottom screen window): x11 (default; the window claims the bottom screen with gamescope's
+        // atoms) or wayland (a client of the bottom gamescope's own Wayland socket, as ArmadaOS's KDE apps are: gamescope-secondary)
+        const char *vid = getenv("PNL_BOTTOM_VIDEO");
+        if (vid && !strcmp(vid, "wayland")) {
+            if (!getenv("WAYLAND_DISPLAY") || !*getenv("WAYLAND_DISPLAY")) setenv("WAYLAND_DISPLAY", "gamescope-secondary", 1);
+            setenv("SDL_VIDEODRIVER", "wayland,x11", 1);
+        } else setenv("SDL_VIDEODRIVER", "x11", 1);
         load_x11();
-        LOG("Game Mode bottom screen on DISPLAY=%s", d);
+        LOG("Game Mode bottom screen on DISPLAY=%s, WAYLAND_DISPLAY=%s (asked for %s)", d, getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "-", vid && *vid ? vid : "x11");
     }
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
@@ -187,6 +193,9 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { LOG("SDL_Init: %s", SDL_GetError()); return 1; }
     if (!armada && !strcmp(SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "", "x11")) load_x11();
+    { int nt = 0; SDL_TouchID *td = SDL_GetTouchDevices(&nt);   // for the log: whether this connection sees a touchscreen at all
+      LOG("video driver %s; touch devices: %d%s%s", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", nt, nt && td ? ", the first: " : "", nt && td && SDL_GetTouchDeviceName(td[0]) ? SDL_GetTouchDeviceName(td[0]) : "");
+      SDL_free(td); }
 
     SDL_DisplayID disp = pick_display(armada);
     if (!disp) { LOG("no second screen found"); SDL_Quit(); return PNB_EXIT_NO_SCREEN; }
@@ -266,6 +275,8 @@ int main(int argc, char **argv) {
             int have = 0;
             switch (e.type) {
             case SDL_EVENT_QUIT: g_stop = 1; break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED: LOG("window has the input focus"); break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST: LOG("window lost the input focus"); break;
             case SDL_EVENT_WINDOW_EXPOSED: need_draw = 1; break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 SDL_GetWindowSizeInPixels(win, &pw, &ph);
