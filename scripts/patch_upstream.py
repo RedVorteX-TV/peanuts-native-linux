@@ -120,6 +120,17 @@ EDITS = [
      '#ifdef PEANUTS_LINUX\n'
      '    { uintptr_t da = (uintptr_t)sd->data; if (code && !(pnl_mapped(da) && pnl_mapped(da + ncode - 1))) code = 0; }\n'
      '#endif\n'),
+    # A module that compares the whole 20-byte build ID (Kirby's) rejects the host's 8-byte one: asked again with each full ID the manifest lists for this build
+    ("dm/peanuts/rt/mods/mod_module.cpp",
+     '        if (!api->supports_build(build.c_str())) {\n',
+     '        bool pnl_build_ok = api->supports_build(build.c_str());   // PNL (scripts/patch_upstream.py)\n'
+     '        for (const auto& b : builds) {\n'
+     '            if (pnl_build_ok) break;\n'
+     '            std::string full = Upper(b); while (full.size() < 64) full.push_back(\'0\');\n'
+     '            std::string host = build; while (host.size() > 16 && host.back() == \'0\') host.pop_back();\n'
+     '            if (full != build && (full.starts_with(host) || build.starts_with(Upper(b)))) pnl_build_ok = api->supports_build(full.c_str());\n'
+     '        }\n'
+     '        if (!pnl_build_ok) {\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
