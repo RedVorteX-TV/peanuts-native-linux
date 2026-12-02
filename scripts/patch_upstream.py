@@ -131,6 +131,14 @@ EDITS = [
      '            if (full != build && (full.starts_with(host) || build.starts_with(Upper(b)))) pnl_build_ok = api->supports_build(full.c_str());\n'
      '        }\n'
      '        if (!pnl_build_ok) {\n'),
+    # 0.1.10's GL interop (vka_gl.c) opens the system's EGL and GLES: on Linux their names carry the major version
+    ("dm/gfx/vk_android/vka_gl.c",
+     '    g_gles_lib = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);   // (libGLESv3.so is the same library)\n',
+     '    g_gles_lib = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);   // (libGLESv3.so is the same library)\n'
+     '#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py)\n'
+     '    if (!g_egl_lib) g_egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);\n'
+     '    if (!g_gles_lib) g_gles_lib = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);\n'
+     '#endif\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
