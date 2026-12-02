@@ -222,7 +222,9 @@ static void *companion_thread(void *arg) {
         while (touch_tail != head) {
             pnb_touch t = h->touch[touch_tail % PNB_TOUCH_RING];
             touch_tail++;
-            if (presented && !blank) nxhost_peanuts_touch(t.id, t.x, t.y, t.down);
+            static unsigned nf, nd;   // for the log: touches handed to the page, and dropped (window not shown yet, or the page hidden from the menu)
+            if (presented && !blank) { nxhost_peanuts_touch(t.id, t.x, t.y, t.down); if (nf < 3 || nf % 200 == 0) NOTE("touch %u to the page: %s at %.0f,%.0f (panel %ux%u)", nf, t.down ? "down" : "up", t.x, t.y, panel_w, panel_h); nf++; }
+            else { if (nd < 3) NOTE("touch dropped: %s", presented ? "the bottom screen is hidden from the in-game menu" : "the page is not shown yet"); nd++; }
         }
 
         /* Haptic pulses from the page go to the controller. */

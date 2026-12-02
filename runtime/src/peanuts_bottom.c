@@ -298,6 +298,10 @@ int main(int argc, char **argv) {
             default: break;
             }
             if (have) {
+                static unsigned nt;   // the first touches and every 200th, for the log: where the fingers reach this window
+                if (nt < 5 || nt % 200 == 0) LOG("touch %u: %s id %d at %.0f,%.0f (%s, window %dx%d)", nt, t.down ? "down" : "up", (int)t.id, t.x, t.y,
+                                                  e.type >= SDL_EVENT_FINGER_DOWN && e.type <= SDL_EVENT_FINGER_CANCELED ? "finger" : "mouse", pw, ph);
+                nt++;
                 if (t.x < 0) t.x = 0;
                 if (t.y < 0) t.y = 0;
                 if (pw > 0 && t.x > pw - 1) t.x = (float)(pw - 1);
