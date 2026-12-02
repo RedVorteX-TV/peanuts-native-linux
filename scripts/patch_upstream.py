@@ -155,6 +155,64 @@ EDITS = [
      '#else\n'
      '        if (!strstr(line, "[anon:nxnative guest]")) continue;   // the name first: most lines are not the guest\'s, and need no parsing\n'
      '#endif\n'),
+    # The companion's reads the kernel answers, a page at a time (PNL). Kirby's companion made 80,000 reads a tick of a byte or so each (pointer walks), every one a
+    # process_vm_readv: 170 ms a tick, a whole core, the bottom screen at ~6 Hz. Plain loads of the game's memory (the read cache above) crashed Kirby, so the kernel
+    # still does every read, but by whole 4 KiB pages kept for the rest of the tick: one system call where there were hundreds. A page the kernel refuses is
+    # remembered as refused for the tick too. The companion's own writes drop the pages they touch. PNL_COMPANION_PAGE_CACHE=0 turns it off
+    ("dm/peanuts/peanuts.c",
+     'static int rt_mem_read(void *u, uint64_t addr, void *buf, size_t len) {\n',
+     '#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py)\n'
+     '#define PNL_PC_BITS 11\n'
+     'typedef struct { uint64_t pg; uint32_t epoch; int32_t ok; uint8_t d[4096]; } pnl_pc_ent;\n'
+     'static pnl_pc_ent *g_pnl_pc; static pthread_mutex_t g_pnl_pc_mu = PTHREAD_MUTEX_INITIALIZER;\n'
+     'static _Atomic uint32_t g_pnl_pc_epoch = 1; static _Atomic uint64_t g_pnl_pc_fills, g_pnl_pc_reads;\n'
+     'static int pnl_pc_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("PNL_COMPANION_PAGE_CACHE"); on = !(e && e[0] == \'0\'); } return on; }\n'
+     'static inline pnl_pc_ent *pnl_pc_slot(uint64_t pg) { return &g_pnl_pc[(uint32_t)((pg >> 12) * 2654435761u) >> (32 - PNL_PC_BITS)]; }\n'
+     'static int pnl_pc_read(uint64_t addr, void *buf, size_t len) {   // 0 read, nonzero refused (as plat_mem_read)\n'
+     '    if (!pnl_pc_on() || !len || addr + len < addr) return plat_mem_read(addr, buf, len);\n'
+     '    pthread_mutex_lock(&g_pnl_pc_mu);\n'
+     '    if (!g_pnl_pc) g_pnl_pc = calloc((size_t)1 << PNL_PC_BITS, sizeof *g_pnl_pc);\n'
+     '    if (!g_pnl_pc) { pthread_mutex_unlock(&g_pnl_pc_mu); return plat_mem_read(addr, buf, len); }\n'
+     '    uint32_t ep = atomic_load(&g_pnl_pc_epoch); int r = 0; uint8_t *out = buf;\n'
+     '    while (len) {\n'
+     '        uint64_t pg = addr & ~0xfffull; size_t off = (size_t)(addr - pg), k = 4096 - off; if (k > len) k = len;\n'
+     '        pnl_pc_ent *e = pnl_pc_slot(pg);\n'
+     '        if (e->pg != pg || e->epoch != ep) { e->pg = pg; e->epoch = ep; e->ok = !plat_mem_read(pg, e->d, 4096); atomic_fetch_add_explicit(&g_pnl_pc_fills, 1, memory_order_relaxed); }\n'
+     '        if (!e->ok) { r = -1; break; }\n'
+     '        memcpy(out, e->d + off, k); out += k; addr += k; len -= k;\n'
+     '    }\n'
+     '    pthread_mutex_unlock(&g_pnl_pc_mu);\n'
+     '    atomic_fetch_add_explicit(&g_pnl_pc_reads, 1, memory_order_relaxed);\n'
+     '    static _Atomic int64_t said; int64_t now = mono_ns() / 1000000;\n'
+     '    if (now - atomic_load(&said) >= 30000) { atomic_store(&said, now); uint64_t f = atomic_exchange(&g_pnl_pc_fills, 0), n = atomic_exchange(&g_pnl_pc_reads, 0);\n'
+     '        __android_log_print(ANDROID_LOG_INFO, "peanuts", "companion page cache (Linux): %llu reads answered with %llu page reads of the kernel in the last 30 s", (unsigned long long)n, (unsigned long long)f); }\n'
+     '    return r;\n'
+     '}\n'
+     'static void pnl_pc_drop(uint64_t addr, size_t len) {   // the companion wrote here: its pages are read again\n'
+     '    if (!len) return;\n'
+     '    pthread_mutex_lock(&g_pnl_pc_mu);\n'
+     '    if (g_pnl_pc) for (uint64_t pg = addr & ~0xfffull; pg < addr + len && pg >= (addr & ~0xfffull); pg += 4096) { pnl_pc_ent *e = pnl_pc_slot(pg); if (e->pg == pg) e->epoch = 0; }\n'
+     '    pthread_mutex_unlock(&g_pnl_pc_mu);\n'
+     '}\n'
+     '#define PNL_KREAD(a, b, n) pnl_pc_read(a, b, n)\n'
+     '#else\n'
+     '#define PNL_KREAD(a, b, n) plat_mem_read(a, b, n)\n'
+     '#endif\n'
+     'static int rt_mem_read(void *u, uint64_t addr, void *buf, size_t len) {\n'),
+    ("dm/peanuts/peanuts.c",
+     '    if (plat_mem_read(addr, buf, len)) { atomic_fetch_add_explicit(&g_rdn_refused, 1,',
+     '    if (PNL_KREAD(addr, buf, len)) { atomic_fetch_add_explicit(&g_rdn_refused, 1,'),
+    ("dm/peanuts/peanuts.c",
+     '    dm_guest_write_prepare((void *)(uintptr_t)addr, len);\n    if (!plat_mem_write(addr, buf, len)) return 1;\n',
+     '    dm_guest_write_prepare((void *)(uintptr_t)addr, len);\n'
+     '#ifdef PEANUTS_LINUX\n    pnl_pc_drop(addr, len);\n#endif\n'
+     '    if (!plat_mem_write(addr, buf, len)) return 1;\n'),
+    ("dm/peanuts/peanuts.c",
+     '        pn_rt_tick(g_rt);   // the frames come through the sink above\n',
+     '#ifdef PEANUTS_LINUX\n'
+     '        { uint32_t ne = atomic_fetch_add(&g_pnl_pc_epoch, 1) + 1; if (!ne) atomic_store(&g_pnl_pc_epoch, 1); }   // a new tick: every page is read again\n'
+     '#endif\n'
+     '        pn_rt_tick(g_rt);   // the frames come through the sink above\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
