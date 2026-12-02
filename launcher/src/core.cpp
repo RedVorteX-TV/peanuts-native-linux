@@ -600,8 +600,12 @@ static std::string json_str(const std::string &j, const std::string &key) {   //
     return out;
 }
 std::string companion_source(const std::string &tid) {
-    for (auto &d : {P.data + "/companions/" + tid, P.share + "/companions/" + tid})
-        if (is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json")) return d;
+    std::string imp = P.data + "/companions/" + tid, bun = P.share + "/companions/" + tid;
+    auto ok = [](const std::string &d) { return is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json"); };
+    // an imported package whose module was converted from Android's gives way to a bundled one with a real Linux module
+    if (ok(imp) && ok(bun) && read_file(imp + "/dualscreen/manifest.json").find("\"converted_from\"") != std::string::npos) return bun;
+    if (ok(imp)) return imp;
+    if (ok(bun)) return bun;
     return "";
 }
 std::string companion_label(const std::string &tid) {

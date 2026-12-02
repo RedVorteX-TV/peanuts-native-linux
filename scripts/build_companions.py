@@ -62,7 +62,7 @@ def main():
         if p.name in jobs or not (p / 'package.json').is_file(): continue
         pj = json.loads((p / 'package.json').read_text(encoding='utf-8'))
         jobs[p.name] = (pj.get('version', '1.0.0'), bool(pj.get('requires_module') or pj.get('module')),
-                        {'build_ids': (pj.get('module') or {}).get('build_ids', []), 'min_runtime': pj.get('min_runtime'), 'title_id': pj.get('title_id'), 'name': pj.get('name')})
+                        {'build_ids': (pj.get('module') or {}).get('build_ids') or build_ids(p), 'min_runtime': pj.get('min_runtime'), 'title_id': pj.get('title_id'), 'name': pj.get('name')})
     made, skipped = [], []
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
