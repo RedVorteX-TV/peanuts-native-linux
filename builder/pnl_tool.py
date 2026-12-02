@@ -19,6 +19,7 @@
       @enabled blocks (offsets plus @flag offset_shift; values as the bytes written, or "text"). Prints "ips=<path> records=<n>".
   pnl_tool.py import-dsmod <file.dsmod.zip> <companions folder>
       An Eden Duo companion package, checked and unpacked into <companions folder>/<title id>/. Prints "title_id=<id>" and "name=<text>".
+      A package whose module is built only for Android (android-arm64-v8a) gets a linux-aarch64 copy that runs on libpnl_bionic.so ("converted=...").
 """
 import json, os, struct, sys
 from pathlib import Path
@@ -261,6 +262,99 @@ def pchtxt(src, out_dir):
     print(f'ips={dst} records={len(recs)} build={bid}')
 
 
+# ---- Eden Duo companion modules built only for Android: made loadable on Linux (libpnl_bionic.so stands in for bionic) ----
+BIONIC_NEEDS = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so'}
+
+
+def android_module_to_linux(data):
+    """An android-arm64-v8a module (a bionic shared library): its libc / libm / libdl / liblog needs become "libc.so" (libpnl_bionic.so's soname)
+    and every symbol version it asks for becomes "LIBC" (the one version libpnl_bionic.so defines). Nothing else in the file changes."""
+    b = bytearray(data)
+    if b[:4] != b'\x7fELF' or b[4] != 2 or b[5] != 1: fail('the Android module is not a 64-bit little-endian ELF file')
+    e_type, e_machine = struct.unpack_from('<HH', b, 16)
+    if e_type != 3 or e_machine != 183: fail('the Android module is not an arm64 shared library')
+    phoff, = struct.unpack_from('<Q', b, 32); phentsize, phnum = struct.unpack_from('<HH', b, 54)
+    loads, dyn = [], None
+    for i in range(phnum):
+        p_type, _flags, off, vaddr, _pa, filesz = struct.unpack_from('<IIQQQQ', b, phoff + i * phentsize)
+        if p_type == 1: loads.append((vaddr, off, filesz))
+        if p_type == 2: dyn = (off, filesz)
+    if dyn is None: fail('the Android module has no dynamic section')
+
+    def at(va):
+        for v, o, n in loads:
+            if v <= va < v + n: return o + va - v
+        fail(f'the Android module: address {va:#x} is outside its file')
+    tags = []
+    for i in range(dyn[1] // 16):
+        t, v = struct.unpack_from('<qQ', b, dyn[0] + i * 16)
+        if t == 0: break
+        tags.append((t, v))
+    d = {}
+    for t, v in tags: d.setdefault(t, v)
+    for t, name in ((0x6000000f, 'packed relocations (DT_ANDROID_REL)'), (0x60000011, 'packed relocations (DT_ANDROID_RELA)'), (0x6fffe000, 'packed relocations (DT_ANDROID_RELR)')):
+        if t in d: fail(f'the Android module uses {name}, which Linux cannot load')
+    strtab, strsz = at(d[5]), d[10]
+
+    def s_at(o):
+        e = b.index(0, strtab + o); return b[strtab + o:e].decode('latin-1')
+
+    def put(o, text):   # a string rewritten in place, padded with NULs to its old length
+        old = len(s_at(o)); nb = text.encode() + b'\0' * (old - len(text) + 1)
+        if len(text) > old: fail(f'cannot rename {s_at(o)!r} to {text!r}')
+        b[strtab + o:strtab + o + old + 1] = nb
+    renamed = set()
+    for t, v in tags:
+        if t != 1: continue
+        n = s_at(v)
+        if n == 'libc.so' or v in renamed: continue
+        if n not in BIONIC_NEEDS: fail(f'the Android module needs {n}, which has no Linux stand-in (only libc, libm, libdl and liblog do)')
+        put(v, 'libc.so'); renamed.add(v)
+    if 0x6ffffffe in d:   # DT_VERNEED: files → libc.so, versions → LIBC
+        def elf_hash(name):
+            h = 0
+            for ch in name.encode():
+                h = ((h << 4) + ch) & 0xffffffff; g = h & 0xf0000000
+                if g: h ^= g >> 24
+                h &= ~g & 0xffffffff
+            return h
+        vn, libc_name = at(d[0x6ffffffe]), None
+        for _ in range(d.get(0x6fffffff, 0)):
+            _ver, cnt, vfile, vaux, vnext = struct.unpack_from('<HHIII', b, vn)
+            f = s_at(vfile)
+            if f != 'libc.so':
+                if f not in BIONIC_NEEDS: fail(f'the Android module asks for versions of {f}')
+                put(vfile, 'libc.so')
+            a = vn + vaux
+            for _ in range(cnt):
+                _h, flags, other, vname, anext = struct.unpack_from('<IHHII', b, a)
+                if libc_name is None:
+                    if s_at(vname) != 'LIBC': put(vname, 'LIBC')
+                    libc_name = vname
+                struct.pack_into('<IHHII', b, a, elf_hash('LIBC'), flags, other, libc_name, anext)
+                if not anext: break
+                a += anext
+            if not vnext: break
+            vn += vnext
+    return bytes(b)
+
+
+def convert_android_module(pkg_dir, man, tid):
+    """modules/linux-aarch64/<tid>.so made from the package's android-arm64-v8a module, and named in dualscreen/manifest.json"""
+    import hashlib
+    libs = (man.get('module') or {}).get('libraries', {})
+    src = libs.get('android-arm64-v8a', {}).get('path')
+    if not src: return False
+    data = (pkg_dir / 'dualscreen' / src).read_bytes()
+    out = android_module_to_linux(data)
+    rel = f'modules/linux-aarch64/{Path(src).name}'
+    dst = pkg_dir / 'dualscreen' / rel
+    dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(out)
+    libs['linux-aarch64'] = {'path': rel, 'sha256': hashlib.sha256(out).hexdigest(), 'converted_from': 'android-arm64-v8a'}
+    (pkg_dir / 'dualscreen' / 'manifest.json').write_text(json.dumps(man, indent=2) + '\n', encoding='utf-8')
+    return True
+
+
 def import_dsmod(zpath, dest_root):
     import re, shutil, zipfile
     dest_root = Path(dest_root)
@@ -282,13 +376,20 @@ def import_dsmod(zpath, dest_root):
         if not re.fullmatch(r'[0-9A-F]{16}', tid): fail('the package has no valid title ID')
         man = json.loads(z.read('dualscreen/manifest.json').decode('utf-8'))
         if str(man.get('title_id', tid)).upper() != tid: fail('the package and its manifest name different games')
-        if pj.get('requires_module') and 'linux-aarch64' not in (man.get('module') or {}).get('libraries', {}):
-            fail('this package needs a native reader module and has none for Linux on ARM (linux-aarch64); '
-                 'the companions bundled with Peanuts Native have one')
+        libs = (man.get('module') or {}).get('libraries', {})
+        convert = bool(man.get('module')) and 'linux-aarch64' not in libs
+        if convert and 'android-arm64-v8a' not in libs:
+            fail('this package needs a native reader module and has none for Linux on ARM (linux-aarch64) or Android (android-arm64-v8a) to convert')
         dest_root.mkdir(parents=True, exist_ok=True)
         tmp, dst, old = dest_root / (tid + '.new'), dest_root / tid, dest_root / (tid + '.old')
         shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(old, ignore_errors=True)
         z.extractall(tmp)
+    if convert:
+        try:
+            convert_android_module(tmp, man, tid)
+        except SystemExit:
+            shutil.rmtree(tmp, ignore_errors=True); raise
+        print('converted=android-arm64-v8a')
     if dst.exists(): dst.rename(old)
     tmp.rename(dst)
     shutil.rmtree(old, ignore_errors=True)

@@ -20,6 +20,7 @@ cp "$B/la/peanuts-native" "$B/rt/peanuts-run" "$B/rt/peanuts-bottom" "$B/imp/nxi
 $STRIP "$A/usr/bin/peanuts-native" "$A/usr/bin/peanuts-run" "$A/usr/bin/peanuts-bottom" "$A/usr/bin/nximport_cli"
 for p in peanuts-native peanuts-run peanuts-bottom; do patchelf --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$p"; done   # no build-machine paths
 cp "$SYSROOT/lib/libSDL3.so.0" "$A/usr/lib/"; $STRIP "$A/usr/lib/libSDL3.so.0"
+cp "$B/rt/libpnl_bionic.so" "$A/usr/lib/"; $STRIP "$A/usr/lib/libpnl_bionic.so"   # Android-only companion modules (pnl_bionic.c)
 # spirv-val and its library (conda-forge spirv-tools; RPATH $ORIGIN/../lib)
 SP=${SPIRV_DIR:-$CONDA/spirv-tools-2026.4-hde6636f_2}
 cp "$SP/bin/spirv-val" "$A/usr/bin/"; cp "$SP/lib/libSPIRV-Tools.so" "$A/usr/lib/"

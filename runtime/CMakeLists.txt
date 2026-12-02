@@ -121,6 +121,20 @@ target_link_options(peanuts-run PRIVATE -Wl,--no-undefined -Wl,-z,noexecstack -W
 # The slot word must be the TLS segment's first word, and the segment at most 16-aligned (pnl_tls.c): checked on every link
 add_custom_command(TARGET peanuts-run POST_BUILD COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_tls.py $<TARGET_FILE:peanuts-run> VERBATIM)
 
+# ---- libpnl_bionic.so: Android's libc for companion modules converted from android-arm64-v8a (pnl_bionic.c; pnl_tool.py import-dsmod converts) ----
+# No C library start files and no libgcc: anything they call would bind to this library's own LIBC exports before they are filled in
+set(BIONIC_S ${CMAKE_CURRENT_BINARY_DIR}/pnl_bionic_stubs.S)
+set(BIONIC_MAP ${CMAKE_CURRENT_BINARY_DIR}/pnl_bionic.map)
+add_custom_command(OUTPUT ${BIONIC_S} ${BIONIC_MAP}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gen_bionic_stubs.py ${PNL}/pnl_bionic.c ${PNL}/pnl_bionic_glibc.txt ${BIONIC_S} ${BIONIC_MAP}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gen_bionic_stubs.py ${PNL}/pnl_bionic.c ${PNL}/pnl_bionic_glibc.txt VERBATIM)
+add_library(pnl_bionic SHARED ${PNL}/pnl_bionic.c ${BIONIC_S})
+set_target_properties(pnl_bionic PROPERTIES OUTPUT_NAME pnl_bionic NO_SONAME ON LINK_DEPENDS ${BIONIC_MAP})
+target_compile_options(pnl_bionic PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -g -Wall -fPIC -fno-stack-protector -fno-builtin -mno-outline-atomics>)
+target_link_options(pnl_bionic PRIVATE -nostdlib -Wl,-soname,libc.so -Wl,--version-script=${BIONIC_MAP} -Wl,-z,now -Wl,-z,noexecstack -Wl,--no-as-needed)
+target_link_libraries(pnl_bionic PRIVATE -l:libc.so.6)
+add_dependencies(peanuts-run pnl_bionic)
+
 # ---- peanuts-bottom: the companion page's window on the bottom screen (ArmadaOS Game Mode: through armada-run-bottom) ----
 add_executable(peanuts-bottom ${PNL}/peanuts_bottom.c)
 target_include_directories(peanuts-bottom PRIVATE ${PNL} ${PNL_PREFIX}/include)

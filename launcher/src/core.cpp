@@ -1,5 +1,7 @@
 // Peanuts Native for Linux — the launcher's model (core.hpp).
 #include "core.hpp"
+#include <functional>
+#include <sys/stat.h>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -307,6 +309,7 @@ void refresh_build(Game &g) {
 void Library::rescan() {
     if (scanning.exchange(true)) return;
     std::thread([this] {
+        companion_autoimport();
         std::string dir = C.get("games_dir"); std::string keys = C.get("keys");
         std::vector<std::pair<std::string, uint64_t>> files; if (is_dir(dir)) walk(dir, 0, files);
         // the updates & DLC folder (Settings): its updates and add-ons join the games of the games folder; a game only there is not listed
@@ -633,6 +636,34 @@ std::string companion_import(const std::string &zip, std::string &why) {
     for (auto &l : split(out, '\n')) { if (l.rfind("title_id=", 0) == 0) tid = trim(l.substr(9)); if (l.rfind("error: ", 0) == 0) why = l.substr(7); }
     if (rc != 0 || tid.empty()) { if (why.empty()) why = trim(out); return ""; }
     return tid;
+}
+
+// .dsmod.zip packages dropped into the games folder or the updates & DLC folder (or a folder one level down) import themselves on every scan;
+// a package already imported (same path, size and time) is not done again. Android-only packages are converted by import-dsmod.
+void companion_autoimport() {
+    std::string seen_file = P.data + "/companions/.auto-imported", seen = read_file(seen_file), add;
+    std::vector<std::string> roots; for (auto k : {"games_dir", "updates_dir"}) { std::string d = C.get(k); if (!d.empty() && is_dir(d)) roots.push_back(d); }
+    std::vector<std::string> zips;
+    std::function<void(const std::string &, int)> look = [&](const std::string &dir, int depth) {
+        DIR *d = opendir(dir.c_str()); if (!d) return;
+        while (dirent *e = readdir(d)) {
+            std::string n = e->d_name; if (n[0] == '.') continue; std::string f = dir + "/" + n;
+            if (is_dir(f)) { if (depth < 1) look(f, depth + 1); continue; }
+            if (lower(n).size() > 10 && lower(n).compare(lower(n).size() - 10, 10, ".dsmod.zip") == 0) zips.push_back(f);
+        }
+        closedir(d);
+    };
+    for (auto &r : roots) look(r, 0);
+    for (auto &z : zips) {
+        struct stat st{}; if (stat(z.c_str(), &st) != 0) continue;
+        std::string line = z + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime);
+        bool done = false; for (auto &l : split(seen, '\n')) if (l == line) done = true;
+        if (done) continue;
+        std::string why, tid = companion_import(z, why);
+        fprintf(stderr, "[launcher] companion package %s: %s\n", z.c_str(), tid.empty() ? ("not imported: " + why).c_str() : ("imported for " + tid).c_str());
+        add += line + "\n";   // a package that fails is not tried again until it changes
+    }
+    if (!add.empty()) { mkdirs(P.data + "/companions"); write_file(seen_file, seen + add); }
 }
 
 // ---------- mods ----------

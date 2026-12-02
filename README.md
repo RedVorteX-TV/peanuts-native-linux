@@ -28,8 +28,10 @@ plays on the top screen — the same pages as Eden Duo. 24 companions come with 
 Mario Kart 8 Deluxe, Metroid Dread, Pokémon Legends Z-A, Sword/Shield, Brilliant Diamond/Shining Pearl, Animal Crossing, Fire Emblem Three Houses,
 Echoes of Wisdom, Persona 3 Portable, Link's Awakening, Cult of the Lamb and more); the game's page says when one is there. In Game Mode the window goes through ArmadaOS's
 `armada-run-bottom` onto the bottom screen and claims it above ArmadaLive (as the Thor builds of Eden Duo do); in Desktop Mode it opens
-full screen on the other monitor. Turn it off per game in Game settings, or import another `.dsmod.zip` there (it needs a
-`linux-aarch64` module if the companion reads game memory). Its log: `…/logs/<title ID>-bottom.log`.
+full screen on the other monitor. Turn it off per game in Game settings, or import another `.dsmod.zip` there — or just put the
+`.dsmod.zip` in your games folder (or updates folder) and it imports itself on the next scan. A companion whose reader module is built only
+for Android (`android-arm64-v8a`) is converted on import: the module gets a `linux-aarch64` copy that runs on `libpnl_bionic.so`, a small
+stand-in for Android's C library (`runtime/src/pnl_bionic.c`). Its log: `…/logs/<title ID>-bottom.log`.
 
 **Steam shortcuts:** a built game's page has **Add to Steam**: Steam gets a shortcut that starts that game directly
 (`PeanutsNative….AppImage --launch <title ID>`, with max clocks and the bottom screen), with library, wide and hero artwork made from the

@@ -724,7 +724,7 @@ static void screen_game_settings() {
       std::string d = lab.empty() ? "No companion package for this game yet (import one below)" : lab + ", on the Thor's bottom screen";
       if (toggle_row("Bottom screen companion", d.c_str(), gv("bottom_screen", "1") == "1", w)) C.set(key("bottom_screen"), gv("bottom_screen", "1") == "1" ? "0" : "1");
       std::string tid = g.tid;
-      link_row("Import a companion package", "An Eden Duo .dsmod.zip with a Linux ARM module (it replaces the bundled one for this game)", w, [tid] {
+      link_row("Import a companion package", "An Eden Duo .dsmod.zip (Android-only ones are converted). Tip: a .dsmod.zip put in your games folder imports itself", w, [tid] {
           browse("Choose a .dsmod.zip", home() + "/Downloads", false, {".zip"}, [tid](const std::string &p) {
               std::string why; std::string got = companion_import(p, why);
               if (got.empty()) message("Not imported", why);

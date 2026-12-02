@@ -13,6 +13,7 @@
 #include "pnl.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -280,6 +281,15 @@ int main(int argc, char **argv) {
     if (tls) { note("[RED] this build's thread slot is at tpidr_el0 %+d, not +16: games would crash. Please report this with your system details.", tls); return 3; }
     if (argc < 2) { fprintf(stderr, "usage: peanuts-run <pack folder>   (normally started by Peanuts Native)\n"); return 2; }
     g_labelled = getenv("PNL_LAYOUT") && !strcmp(getenv("PNL_LAYOUT"), "xbox");
+
+    // libpnl_bionic.so (soname "libc.so"), for a companion module converted from Android's: its "libc.so" need finds this one already loaded
+    {
+        char exe[4096]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 64);
+        if (n > 0) {
+            exe[n] = 0; char *sl = strrchr(exe, '/');
+            if (sl) { strcpy(sl, "/../lib/libpnl_bionic.so"); if (access(exe, R_OK) == 0 && !dlopen(exe, RTLD_NOW | RTLD_LOCAL)) note("[pnl] Android companion support not loaded: %s", dlerror()); }
+        }
+    }
 
     SDL_SetHint(SDL_HINT_APP_NAME, "Peanuts Native");
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");

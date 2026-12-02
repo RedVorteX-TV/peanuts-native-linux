@@ -162,6 +162,7 @@ std::string companion_label(const std::string &tid);   // "Persona 5 Royal compa
 bool companion_install(const Game &g, std::string *why = nullptr);
 // A .dsmod.zip from the Eden Duo companions releases: checked and unpacked into <data>/companions/<its title id>. Returns the title id, or "" with why
 std::string companion_import(const std::string &zip, std::string &why);
+void companion_autoimport();   // .dsmod.zip files in the games / updates folders: imported on each scan
 
 // ---------- Mods (<data>/mods/<title id>/<mod name>/{romfs,exefs,exefs_patches,cheats}) ----------
 struct ModInfo { std::string name, dir; bool romfs = false, code = false, cheats = false, enabled = true; };
