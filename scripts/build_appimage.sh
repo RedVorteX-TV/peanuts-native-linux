@@ -63,7 +63,7 @@ JS=$B/pn/android/app/src/main/java/dev/peanuts/mods; MP=$B/modport; rm -rf "$MP"
 cp "$JS/ModPort.java" "$JS/Sarc.java" "$JS/Msbt.java" "$JS/Bntx.java" "$JS/Bflyt.java" "$JS/Bflan.java" "$HERE/builder/modport/PnlModPort.java" "$MP/src/dev/peanuts/mods/"
 javac --release 17 -nowarn -d "$MP/cls" "$MP"/src/dev/peanuts/mods/*.java
 jar --create --file "$S/modport.jar" -C "$MP/cls" .
-jlink --add-modules java.base --strip-debug --no-man-pages --no-header-files --compress=zip-6 --output "$A/usr/lib/jre"
+jlink --add-modules java.base --strip-debug --no-man-pages --no-header-files --compress=2 --output "$A/usr/lib/jre"
 echo "$VER" > "$S/VERSION"
 cp "$INTER/Inter-Regular.ttf" "$INTER/Inter-SemiBold.ttf" "$INTER/InterDisplay-Bold.ttf" "$S/fonts/"
 cp "$INTER/LICENSE.txt" "$S/fonts/Inter-LICENSE.txt"
