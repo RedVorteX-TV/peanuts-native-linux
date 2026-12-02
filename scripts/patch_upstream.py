@@ -149,7 +149,7 @@ EDITS = [
      '            extern int dm_guest_as_contains(uintptr_t a);\n'
      '            uint64_t ga, gb; char gp[8];\n'
      '            // only the block\'s own anonymous memory, as the name marks it on Android: not the GPU\'s placed segments (a file of /dev/dri) or any other file\n'
-     '            if (strchr(line, \'/\') || strchr(line, \'[\') || getenv("PNL_COMPANION_KERNEL_READS")) continue;   // (the switch: every read through the kernel, as before)\n'
+     '            if (strchr(line, \'/\') || strchr(line, \'[\') || !getenv("PNL_COMPANION_FAST_READS")) continue;   // off unless asked for: Kirby crashed with it on (1.3.35 to 1.3.37)\n'
      '            if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %7s", &ga, &gb, gp) != 3 || gp[0] != \'r\' || gb <= ga || !dm_guest_as_contains((uintptr_t)ga) || !dm_guest_as_contains((uintptr_t)(gb - 1))) continue;\n'
      '        }\n'
      '#else\n'
