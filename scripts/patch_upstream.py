@@ -205,7 +205,15 @@ EDITS = [
     ("dm/peanuts/peanuts.c",
      '    dm_guest_write_prepare((void *)(uintptr_t)addr, len);\n    if (!plat_mem_write(addr, buf, len)) return 1;\n',
      '    dm_guest_write_prepare((void *)(uintptr_t)addr, len);\n'
-     '#ifdef PEANUTS_LINUX\n    pnl_pc_drop(addr, len);\n#endif\n'
+     '#ifdef PEANUTS_LINUX\n'
+     '    { // PNL: the companion\'s writes are logged (the first 40 and a count), and PNL_COMPANION_WRITES=0 keeps them out of the game (Kirby crashed whenever its companion ran fast)\n'
+     '      static int off = -1; if (off < 0) { const char *e = getenv("PNL_COMPANION_WRITES"); off = e && e[0] == \'0\'; }\n'
+     '      static _Atomic uint64_t nw; uint64_t k = atomic_fetch_add(&nw, 1);\n'
+     '      if (k < 40 || !(k & (k - 1))) { char what[96] = ""; for (int i = 0; i < g_nmod; i++) if (addr >= (uint64_t)(uintptr_t)g_mod[i].base && addr < (uint64_t)(uintptr_t)g_mod[i].base + g_mod[i].size) { snprintf(what, sizeof what, " (%s+0x%" PRIx64 ")", g_mod[i].name, addr - (uint64_t)(uintptr_t)g_mod[i].base); break; }\n'
+     '        uint64_t v = 0; memcpy(&v, buf, len < 8 ? len : 8);\n'
+     '        __android_log_print(ANDROID_LOG_INFO, "peanuts", "companion write #%llu: %zu bytes at 0x%" PRIx64 "%s, first bytes 0x%" PRIx64 "%s", (unsigned long long)k + 1, len, addr, what, v, off ? " (not written: PNL_COMPANION_WRITES=0)" : ""); }\n'
+     '      if (off) return 1; }\n'
+     '    pnl_pc_drop(addr, len);\n#endif\n'
      '    if (!plat_mem_write(addr, buf, len)) return 1;\n'),
     ("dm/peanuts/peanuts.c",
      '        pn_rt_tick(g_rt);   // the frames come through the sink above\n',
