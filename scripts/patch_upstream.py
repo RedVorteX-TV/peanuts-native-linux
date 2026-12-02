@@ -139,6 +139,20 @@ EDITS = [
      '    if (!g_egl_lib) g_egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);\n'
      '    if (!g_gles_lib) g_gles_lib = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);\n'
      '#endif\n'),
+    # The companion's read cache takes the guest block's lines by their name ([anon:nxnative guest], prctl PR_SET_VMA_ANON_NAME). A kernel without anonymous VMA
+    # names (ArmadaOS's) names none, so every read of the game's heap was a system call: Kirby's companion 2,800 a tick and 2,400 refused (the GPU's placed
+    # pools, which process_vm_readv cannot read), the bottom screen far behind. On Linux any readable line inside the guest address space is the block's
+    ("dm/peanuts/peanuts.c",
+     '        if (!strstr(line, "[anon:nxnative guest]")) continue;   // the name first: most lines are not the guest\'s, and need no parsing\n',
+     '#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py)\n'
+     '        if (!strstr(line, "[anon:nxnative guest]")) {\n'
+     '            extern int dm_guest_as_contains(uintptr_t a);\n'
+     '            uint64_t ga, gb; char gp[8];\n'
+     '            if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %7s", &ga, &gb, gp) != 3 || gp[0] != \'r\' || gb <= ga || !dm_guest_as_contains((uintptr_t)ga) || !dm_guest_as_contains((uintptr_t)(gb - 1))) continue;\n'
+     '        }\n'
+     '#else\n'
+     '        if (!strstr(line, "[anon:nxnative guest]")) continue;   // the name first: most lines are not the guest\'s, and need no parsing\n'
+     '#endif\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 

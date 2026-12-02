@@ -576,7 +576,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (is_file(mii_database_path())) env.push_back("DM_MII_DB=" + mii_database_path());
     // amiibo (the game's settings): Peanuts' stand takes the game's nfc and nfp; the in-game menu places one of the player's own
     if (amiibo_on(g.tid)) { env.push_back("PN_AMIIBO=1"); env.push_back("PNL_AMIIBO_DIR=" + amiibo_dir()); env.push_back("PNL_AMIIBO_DB=" + P.share + "/amiibo_db.tsv"); }
-    env.push_back("PNL_BOTTOM_VIDEO=" + C.get("bottom_video", "x11"));   // the bottom screen window: X11 or Wayland (Settings)
+    env.push_back("PNL_BOTTOM_VIDEO=" + C.get("bottom_video", "wayland"));   // the bottom screen window: X11 or Wayland (Settings)
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));

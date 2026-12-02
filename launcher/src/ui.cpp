@@ -685,8 +685,8 @@ static void screen_settings() {
     { std::string v = C.get("display", "0");
       if (choice_row("Screen", "Which display games open on (the Thor's top screen is the first)", {{"0", "First"}, {"1", "Second"}}, v, w)) C.set("display", v); }
     if (toggle_row("Play in a window", "For Desktop Mode; F11 switches while playing", C.on("windowed", false), w)) C.set("windowed", C.on("windowed", false) ? "0" : "1");
-    { std::string v = C.get("bottom_video", "x11");
-      if (choice_row("Bottom screen window", "How the companion's window joins ArmadaOS's bottom screen. Try Wayland if the bottom screen does not take touch", {{"x11", "X11"}, {"wayland", "Wayland"}}, v, w)) C.set("bottom_video", v); }
+    { std::string v = C.get("bottom_video", "wayland");
+      if (choice_row("Bottom screen window", "How the companion's window joins ArmadaOS's bottom screen. Wayland: the way ArmadaOS's own apps join it (touch works). X11: the old way", {{"x11", "X11"}, {"wayland", "Wayland"}}, v, w)) C.set("bottom_video", v); }
     section("Miis");
     link_row("Your Miis", "Make Miis that games list as the console's own (Mario Kart, Tomodachi Life, ...)", w, [] { g_miis_loaded = false; go(Screen::Miis); g_focus_first = true; });
     section("Steam");
