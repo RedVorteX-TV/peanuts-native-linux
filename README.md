@@ -75,6 +75,10 @@ slow motion and broken-up sound.
 as in the Android app: passed to the host as `DM_LANG`, and made a language the game's NACP has (a European Xenoblade Chronicles 3 has no American English
 and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line in a game's extra environment still wins.
 
+**Sound:** the audio device is asked for 5 ms periods, as Android's low-latency AAudio streams call back, and the period it really gets is reported as the stream's
+burst (`runtime/src/pnl_aaudio.c`): SDL on PipeWire called back with 21 ms at a time, more than games that keep a few 5 ms blocks queued had ready, and the
+gaps broke up the sound. A device that keeps a longer period turns on the host's own feeder ring. `PNL_AUDIO_FRAMES=<n>` (a game's extra environment) changes the period.
+
 **Controller in the launcher:** every row, game card and file is reachable with the D-pad (ImGui 1.91+ leaves `InvisibleButton` out of controller
 navigation unless it has `ImGuiButtonFlags_EnableNav`: only the plain buttons could be reached before, and the library's D-pad did nothing).
 

@@ -1,6 +1,12 @@
 // Peanuts Native for Linux: AAudio output streams over SDL3 (PipeWire, PulseAudio or ALSA underneath). The host's audio output (hle_audio.c) opens one stream
 // per Switch output, 48 kHz PCM16, and fills it from AAudio's data callback; here that callback runs on SDL's audio thread whenever the device wants more.
 // SDL converts the format and rate to the device's, so the 48 kHz stream the host asks for always opens.
+//
+// The burst is what the device really asks for at a time. AAudio's low-latency streams call back every ~5 ms, and the host's games are tuned for that: some keep only
+// about three 5 ms blocks queued. SDL on PipeWire calls back with the device's whole period instead (1024 frames, 21 ms, by default), so each callback asked for more
+// than the game had queued: zero-padded gaps, heard as broken-up sound (DRAGON BALL: Sparking! ZERO). So the device is asked for 5 ms periods
+// (SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, PNL_AUDIO_FRAMES=<n> to change it), and the period it really got is reported as the burst: a burst of 10 ms or more turns on the
+// host's own feeder ring (hle_audio.c aa_feeder, made for Android's non-low-latency streams), which takes the game's blocks at the pace the card plays them
 #include <aaudio/AAudio.h>
 #include <SDL3/SDL.h>
 #include <stdatomic.h>
@@ -63,8 +69,21 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStr
     s->data = b->data; s->data_user = b->data_user; s->err = b->err; s->err_user = b->err_user;
     atomic_store(&s->state, AAUDIO_STREAM_STATE_OPEN);
     SDL_AudioSpec spec = {s->fmt == AAUDIO_FORMAT_PCM_FLOAT ? SDL_AUDIO_F32 : SDL_AUDIO_S16, s->ch, s->rate};
+    {   // the device's period: 5 ms unless the player set one (read when SDL opens the physical device, the first stream's open)
+        const char *e = getenv("PNL_AUDIO_FRAMES"); int want = e && atoi(e) >= 32 ? atoi(e) : 256;
+        char v[16]; snprintf(v, sizeof v, "%d", want); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, v);
+    }
     s->as = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, s);
     if (!s->as) { fprintf(stderr, "[RED] audio: no output stream (%s)\n", SDL_GetError()); free(s); return AAUDIO_ERROR_UNAVAILABLE; }
+    {   // the burst: the device's real period, in frames of this stream's rate
+        SDL_AudioSpec dev; int frames = 0;
+        if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s->as), &dev, &frames) && frames > 0 && dev.freq > 0) {
+            int32_t b = (int32_t)((int64_t)frames * s->rate / dev.freq);
+            if (b >= 32 && b <= 16384) { s->burst = b; if (s->cap < 4 * b) s->cap = 8 * b; s->size = 4 * b; }
+            fprintf(stderr, "[peanuts-run] audio: %s, device %d Hz, period %d frames (%.1f ms): burst %d frames at %d Hz\n", SDL_GetCurrentAudioDriver(), dev.freq, frames,
+                    1000.0 * frames / dev.freq, s->burst, s->rate);
+        }
+    }
     *out = s; return AAUDIO_OK;
 }
 aaudio_result_t AAudioStream_close(AAudioStream *s) {
