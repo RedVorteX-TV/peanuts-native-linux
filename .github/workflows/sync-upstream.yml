@@ -1,0 +1,53 @@
+# Keeps this fork up to date with christianball123/peanuts-native-linux (the port this fork adds its own fixes to).
+# Every 6 hours (and by hand) it merges the original's main into this main. When there is something new it pushes the merge and starts the release
+# workflow, which builds and publishes a new AppImage. If the merge conflicts with this fork's own changes, nothing is pushed: the run fails, GitHub
+# sends the usual failed-run email, and an issue in this fork says which files to look at.
+name: sync upstream
+on:
+  schedule:
+    - cron: '47 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+  issues: write
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    env:
+      UPSTREAM: https://github.com/christianball123/peanuts-native-linux.git
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: merge the original's main
+        id: m
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" main
+          up=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$up" HEAD; then echo "already has ${up:0:12}"; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git merge --no-edit -m "Merge christianball123/peanuts-native-linux ${up:0:12}" FETCH_HEAD; then
+            git push origin HEAD:main
+            echo "merged ${up:0:12}"; echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            files=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
+            git merge --abort
+            title="Sync with the original port conflicts (${up:0:12})"
+            if ! gh issue list --state open --search "$title in:title" --json number -q '.[0].number' | grep -q .; then
+              gh issue create --title "$title" --body "Merging christianball123/peanuts-native-linux \`${up:0:12}\` into this fork conflicts with this fork's own changes in:
+
+          $files
+
+          Nothing was pushed; the current AppImage stays as it is. Resolve the merge by hand (or ask Claude to), then run **sync upstream** again." || true
+            fi
+            echo "::error::the merge conflicts with this fork's changes:"; echo "$files"; exit 1
+          fi
+      - name: build the new AppImage
+        if: steps.m.outputs.changed == 'true'
+        run: gh workflow run release.yml --ref main   # a push made with the run's own token starts no workflow, a dispatch does
