@@ -65,6 +65,10 @@ game keeps on an amiibo stays with it, per game.
 (`dm/games/<id>/mod_ports/`, its Java `ModPort`, run on a small bundled Java runtime) lays it out for this version with its 16 extra cups, without its
 32-bit code. Build the game first, so the port can read the game's own text and pictures.
 
+**Game language:** Settings › *Game language* (every game; System language by default, from `LANG`) and Game settings › *Game language* (one game),
+as in the Android app: passed to the host as `DM_LANG`, and made a language the game's NACP has (a European Xenoblade Chronicles 3 has no American English
+and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line in a game's extra environment still wins.
+
 **Upscaler:** per game, SGSR 1 (the default, as in the Android app), FSR 1 (with its sharpness), bilinear, nearest or the game's own.
 
 **Updates:** when Peanuts Native (igawa6/peanuts-native), the Eden Duo companions or this port change, GitHub Actions builds a new
@@ -107,6 +111,9 @@ Packs are made by upstream's own PC builder, unchanged, so a build here is the s
   `runtime/src/pnl_companion.c` copies each frame into a shared file and `peanuts-bottom` (`runtime/src/peanuts_bottom.c`) shows it on the
   bottom screen and writes touches back. It is a separate program because in Game Mode the bottom screen is its own Xwayland display.
   The companions' reader modules are the eden-duo-companions sources built for `linux-aarch64` (`scripts/build_companions.py`).
+
+Oodle games the PC builder does not list (`scripts/patch_upstream.py` `PC_DECODE_EXTRA`, e.g. DRAGON BALL: Sparking! ZERO) are decoded by the bundled
+ooz worker too; as for the others, the pack is made only when the split's shader keys are exactly the profile's.
 
 Not in this version: dump *folders* in the library
 (the builder takes them, the launcher lists only files), games the PC builder refuses (those that need a boot on the device to capture shaders).

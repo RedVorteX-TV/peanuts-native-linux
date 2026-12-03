@@ -150,6 +150,9 @@ std::string clocks_installer_path();              // writes the one-time install
 std::shared_ptr<Job> build_job(const Game &g, bool force);
 struct PlayResult { int rc = 0; bool crashed = false; std::string log; double seconds = 0; };
 // Starts the game; the launcher waits on it with play_wait
+// the game language: the console codes and their names; a game's choice ("" = Settings' default), else Settings' ("system" = the system's language)
+const std::vector<std::pair<std::string, std::string>> &game_languages();
+std::string game_language(const std::string &tid);
 pid_t play_start(const Game &g, std::string &log_path, std::string &error);
 bool play_poll(pid_t pid, int &rc);   // true once it has ended
 void clocks(bool on);

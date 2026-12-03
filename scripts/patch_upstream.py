@@ -242,6 +242,23 @@ def rtdx_102(root):
     p.write_text(s[:end + 1] + block + s[end + 1:], encoding='utf-8')
     print(f'patched {p.relative_to(root)} (1.0.2 cuts)')
 
+# Games whose Oodle shader archives the device's builder decodes with the open-source ooz worker (peanuts_build.py PC_DECODE), though upstream lists them only for
+# the Android app's on-device decoder. The pack is still made only when the split's shader keys are exactly the profile's (shader_split.py ooz_check), so a worker
+# that decodes wrongly stops the build instead of making a broken pack. A title upstream lists already is left as it is
+PC_DECODE_EXTRA = {
+    '010035F022078000': 'DRAGON BALL: Sparking! ZERO (Unreal IoStore, Oodle): its ShaderArchive IoStore chunks stopped the build at the split without a decoder',
+}
+def pc_decode_extra(root):
+    p = root / 'peanuts/scripts/peanuts_build.py'
+    s = p.read_text(encoding='utf-8')
+    head = 'PC_DECODE = {\n'
+    if s.count(head) != 1: sys.exit(f'[RED] {p}: no single "PC_DECODE = {{" line (upstream changed): the extra Oodle games are not added')
+    body = s[s.index(head):s.index('\n}\n', s.index(head))]
+    add = ''.join(f"    '{t}': True,   # PNL: {why} (scripts/patch_upstream.py)\n" for t, why in PC_DECODE_EXTRA.items() if f"'{t}'" not in body)
+    if not add: return
+    p.write_text(s.replace(head, head + add, 1), encoding='utf-8')
+    print(f'patched {p.relative_to(root)} (PC_DECODE: {add.count(chr(10))} game(s))')
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -257,6 +274,7 @@ def main():
         p.write_text(s.replace(old, new), encoding='utf-8')
         print(f'patched {rel}')
     rtdx_102(root)
+    pc_decode_extra(root)
 
 if __name__ == '__main__':
     main()

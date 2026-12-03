@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Peanuts Native for Linux: the launcher's helper, run with the bundled Python inside the build engine (a copy of the peanuts-native tools).
 
-  pnl_tool.py launch <pack folder> <game .nup> <data folder>
+  pnl_tool.py launch <pack folder> <game .nup> <data folder> [--lang <code or "system">]
       Everything the host needs to start a built game, as KEY=value lines on stdout (what the Android launcher's GameActivity.start and
       GenericProfile.envLines work out): DM_ROMFS, the add-on links (DM_AOC_DIR), the generic host's runtime profile (DM_PROFILE_*), the pack's
-      title / version / application. Errors: a line "error: <text>" and exit code 1.
+      title / version / application, and the game language (DM_LANG: the code given, or the system's language, made one the game's NACP has,
+      as the Android app's GameLanguage). Errors: a line "error: <text>" and exit code 1.
   pnl_tool.py probe-nup <file.nup>
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
@@ -66,7 +67,94 @@ def selector_of(romfs_rel, version):
     return 'base' if v == 0 else f'update/{v}'
 
 
-def launch(pack_dir, nup_path, data):
+# ---------- the game language (the Android app's GameLanguage and Nacp, peanuts #639 / #1430) ----------
+# The console's codes (DM_LANG, hle_oe.c dm_lang_code), and the NACP's sixteen in their SupportedLanguageFlag order
+LANG_CODES = ('en-US', 'en-GB', 'ja', 'fr', 'fr-CA', 'de', 'it', 'es', 'es-419', 'nl', 'pt', 'pt-BR', 'ru', 'ko', 'zh-Hans', 'zh-Hant', 'pl', 'th')
+NACP_LANGS = ('en-US', 'en-GB', 'ja', 'fr', 'de', 'es-419', 'es', 'it', 'nl', 'fr-CA', 'pt', 'ru', 'ko', 'zh-Hant', 'zh-Hans', 'pt-BR')
+
+
+def lang_code(tag):
+    """The console's code for a language tag (es-ES, es_ES.UTF-8, zh-Hant-TW), None when the console has no such language (GameLanguage.code)"""
+    if not tag: return None
+    tag = tag.split('.', 1)[0].split('@', 1)[0].replace('_', '-')
+    if tag in ('C', 'POSIX'): return None
+    p = tag.split('-'); lang, script, region = p[0].lower(), '', ''
+    for x in p[1:]:
+        if len(x) == 4 and not script and not region: script = x.lower()
+        elif len(x) in (2, 3) and not region: region = x.lower()
+    if lang == 'en': return 'en-US' if region in ('', 'us', 'ca', 'ph') else 'en-GB'
+    if lang == 'fr': return 'fr-CA' if region == 'ca' else 'fr'
+    if lang == 'es': return 'es' if region in ('', 'es') else 'es-419'
+    if lang == 'pt': return 'pt-BR' if region == 'br' else 'pt'
+    if lang == 'zh': return 'zh-Hant' if script == 'hant' or (not script and region in ('tw', 'hk', 'mo')) else 'zh-Hans'
+    return lang if lang in ('ja', 'de', 'it', 'nl', 'ru', 'ko', 'pl', 'th') else None
+
+
+def system_lang_tag():
+    """The system's language: LC_ALL, LC_MESSAGES, LANG (the first one set), as glibc reads it. LANGUAGE's first entry wins over them when it is set"""
+    for k in ('LANGUAGE', 'LC_ALL', 'LC_MESSAGES', 'LANG'):
+        v = (os.environ.get(k) or '').split(':', 1)[0].strip()
+        if v: return v
+    return ''
+
+
+def nacp_languages(n, nup):
+    """The game's NACP SupportedLanguageFlag from the .nup's meta blocks (record type 2, control.nacp; the newest update's, else the base's), 0 when not known.
+    Since 2026-11-04 the nup packer writes every record type one too low (a type 0 record anywhere marks it), as Nup.Meta.shifted reads"""
+    if getattr(n, 'synthetic', False): return 0
+    from nup import PKG, open_fd, pread
+    blocks = []
+    fd = open_fd(n.path)
+    try:
+        for p in n.packages:
+            rec = PKG.unpack_from(n.toc, n.o_pkg + PKG.size * p.index)
+            moff, msize = rec[9], rec[10]
+            if p.kind in (nup.BASE, nup.UPDATE) and moff and 0 < msize <= (1 << 24): blocks.append((p, pread(fd, msize, moff)))
+    finally: os.close(fd)
+    def recs(b):
+        o = 0
+        while o + 8 <= len(b):
+            t, ln = struct.unpack_from('<H', b, o)[0], struct.unpack_from('<I', b, o + 4)[0]
+            if ln > len(b) - o - 8: break
+            yield t, b[o + 8:o + 8 + ln]; o += 8 + ln
+    shift = 1 if any(t == 0 for _, b in blocks for t, _ in recs(b)) else 0
+    def flags(b):
+        for t, d in recs(b):
+            if t + shift == 2 and len(d) >= 0x3030: return struct.unpack_from('<I', d, 0x302C)[0]
+        return 0
+    upd = max((x for x in blocks if x[0].kind == nup.UPDATE), key=lambda x: x[0].version, default=None)
+    base = next((x for x in blocks if x[0].kind == nup.BASE), None)
+    return (upd and flags(upd[1])) or (base and flags(base[1])) or 0
+
+
+def lang_supported(code, flags):
+    """The language the console hands a game for a wanted one: the code when the NACP has it, else the same language's other variant (en-US → en-GB), else
+    the game's first language (GameLanguage.supported). Xenoblade Chronicles 3's European release has no American English: given en-US it crashed at boot"""
+    if not code or not flags: return code
+    i = NACP_LANGS.index(code) if code in NACP_LANGS else -1
+    if i < 0 and flags >> len(NACP_LANGS): return code   # pl / th from a NACP that lists languages past the sixteen (#1430)
+    if i >= 0 and flags >> i & 1: return code
+    lang = code.split('-', 1)[0]
+    for j, c in enumerate(NACP_LANGS):
+        if flags >> j & 1 and c.split('-', 1)[0] == lang: return c
+    for j, c in enumerate(NACP_LANGS):
+        if flags >> j & 1: return c
+    return code
+
+
+def game_lang(choice, n, nup):
+    """-> (the DM_LANG code or None, a note for the log). choice: a console code, or 'system' / '' for the system's language"""
+    tag = system_lang_tag()
+    want = choice if choice in LANG_CODES else lang_code(tag)
+    flags = nacp_languages(n, nup)
+    if want is None and flags: want = 'en-US'   # a system language the console has no code for: the host's default, which must fit the game too (#639 review)
+    got = lang_supported(want, flags)
+    src = f'chosen ({choice})' if choice in LANG_CODES else f'system ({tag or "not set"})'
+    note = f'{src} -> {got or "host default"}' + (f', the game has {", ".join(c for j, c in enumerate(NACP_LANGS) if flags >> j & 1)}' if flags else ', the game\'s languages not known')
+    return got, note
+
+
+def launch(pack_dir, nup_path, data, lang=''):
     import nup
     pack_dir, nup_path, data = Path(pack_dir).resolve(), Path(nup_path).resolve(), Path(data).resolve()
     rows, one = read_pack(pack_dir)
@@ -81,6 +169,10 @@ def launch(pack_dir, nup_path, data):
         pkg = next((p for p in n.packages if p.kind == nup.BASE), None); sel = 'base'
     if pkg is None or pkg.romfs == nup.NONE: fail(f'{nup_path.name} has no RomFS in {sel}: build the game again')
     out = [f'DM_ROMFS={nup_path}:{sel}/romfs', f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}']
+    try: code, note = game_lang(lang, n, nup)
+    except Exception as e: code, note = None, f'not worked out ({type(e).__name__}: {e})'
+    if code: out.append(f'DM_LANG={code}')
+    out.append(f'PNL_LANG_NOTE={note}')
     app = one('application') or tid
     out.append(f'PNL_SAVE_ID={app.upper()}')
     # the main module's whole build ID (dev.peanuts.build.GameEnv.ensureBuildId): a companion's reader module may list whole IDs and refuse the 8-byte prefix the host has
@@ -509,6 +601,7 @@ def import_dsmod(zpath, dest_root):
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
+    if len(a) == 6 and a[0] == 'launch' and a[4] == '--lang': return launch(a[1], a[2], a[3], a[5])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
     if len(a) == 3 and a[0] == 'catalog': return catalog(a[1], a[2])
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])

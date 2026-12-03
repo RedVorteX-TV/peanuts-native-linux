@@ -527,10 +527,26 @@ void clocks(bool on) {
 }
 
 // ---------- play ----------
+const std::vector<std::pair<std::string, std::string>> &game_languages() {
+    static const std::vector<std::pair<std::string, std::string>> L = {
+        {"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "Japanese"}, {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"},
+        {"es", "Spanish (Spain)"}, {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"}, {"ru", "Russian"},
+        {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
+    return L;
+}
+std::string game_language(const std::string &tid) {
+    std::string v = C.game(tid, "language", "");
+    if (v.empty() || v == "default") v = C.get("language", "system");
+    return v.empty() ? "system" : v;
+}
+
 pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data}, tool_env(), out);
+    // the game language (as the Android app's Game settings › Game language): the game's own choice, else Settings' default, else the system's language;
+    // pnl_tool.py makes it one the game's NACP has (a European Xenoblade Chronicles 3 has no American English and crashed at boot given the host's en-US)
+    std::string lang = game_language(g.tid);
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--lang", lang}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }

@@ -671,6 +671,9 @@ static void screen_settings() {
     section("Playing (every game; each game's own settings can change them)");
     { std::string v = C.get("layout", "switch");
       if (choice_row("Button layout", "Switch: A is the right button, as on the Switch. Labels: A is the button labelled A.", {{"switch", "Switch"}, {"xbox", "Labels"}}, v, w)) C.set("layout", v); }
+    { std::vector<std::pair<std::string, std::string>> opts = {{"system", "System language"}}; for (auto &l : game_languages()) opts.push_back(l);
+      std::string v = C.get("language", "system");
+      if (choice_row("Game language", "Games lacking it use the closest one they have", opts, v, w)) C.set("language", v); }
     { std::string v = C.get("quit_combo", "1");
       if (choice_row("Quit a game", "Hold these buttons for 1.5 seconds while playing to close the game", {{"1", "Select + Start"}, {"2", "L + R + Select + Start"}, {"3", "L3 + R3"}, {"0", "Off"}}, v, w)) C.set("quit_combo", v); }
     if (toggle_row("Max clocks while playing", clocks_helper_installed() ? "CPU and GPU held at their highest speed while a game runs" : "Needs a one-time setup with your password (below)", C.on("max_clocks", true), w)) C.set("max_clocks", C.on("max_clocks", true) ? "0" : "1");
@@ -968,6 +971,11 @@ static void screen_game_settings() {
     if (gv("upscaler", "sgsr") == "fsr") { std::string v = gv("upscaler_sharp", "0.25");
       if (choice_row("FSR sharpness", nullptr, {{"-1", "Off"}, {"1", "Softer"}, {"0.5", "Soft"}, {"0.25", "Default"}, {"0", "Max"}}, v, w)) C.set(key("upscaler_sharp"), v); }
     { std::string v = gv("console_mode", "auto"); if (choice_row("Console mode", "Docked games render at a higher resolution; handheld runs lighter", {{"auto", "Game default"}, {"handheld", "Handheld"}, {"docked", "Docked"}}, v, w)) C.set(key("console_mode"), v); }
+    { std::string def = C.get("language", "system"), dn = def == "system" ? "System language" : def;
+      for (auto &l : game_languages()) if (l.first == def) dn = l.second;
+      std::vector<std::pair<std::string, std::string>> opts = {{"default", "Default (" + dn + ")"}}; for (auto &l : game_languages()) opts.push_back(l);
+      std::string v = C.game(g.tid, "language", "default"); if (v == def && C.get(key("language"), "").empty()) v = "default";
+      if (choice_row("Game language", "From the next start; else the closest one the game has", opts, v, w)) C.set(key("language"), v); }
     if (toggle_row("Max clocks while playing", nullptr, gv("max_clocks", "1") == "1", w)) C.set(key("max_clocks"), gv("max_clocks", "1") == "1" ? "0" : "1");
     { std::string lab = companion_label(g.tid);
       std::string d = lab.empty() ? "No companion package for this game yet (import one below)" : lab + ", on the Thor's bottom screen";
