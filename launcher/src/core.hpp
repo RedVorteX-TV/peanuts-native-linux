@@ -152,6 +152,12 @@ struct PlayResult { int rc = 0; bool crashed = false; std::string log; double se
 // Starts the game; the launcher waits on it with play_wait
 // the game language: the console codes and their names; a game's choice ("" = Settings' default), else Settings' ("system" = the system's language)
 const std::vector<std::pair<std::string, std::string>> &game_languages();
+// the frame rate cap: the stored choice ("" = the default), the choices pnl_tool.py fps-caps works out from the profile (cached), the screen's refresh rate (ui.cpp)
+struct FpsCaps { std::string list, dflt; std::vector<std::pair<std::string, std::string>> choices; };
+std::string fps_choice(const std::string &tid);
+void fps_choice_set(const std::string &tid, const std::string &v);
+const FpsCaps &fps_caps(const std::string &tid);
+extern int g_display_hz;
 std::string game_language(const std::string &tid);
 pid_t play_start(const Game &g, std::string &log_path, std::string &error);
 bool play_poll(pid_t pid, int &rc);   // true once it has ended

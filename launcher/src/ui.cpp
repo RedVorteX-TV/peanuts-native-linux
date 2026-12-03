@@ -175,7 +175,7 @@ static void screen_prepare() {
 // ---------- Setup: keys, firmware, games folder ----------
 // One card per step, side by side: its number (a tick once done), what it is, where it stands, and its button(s)
 static void setup_card_begin(int n, const char *title, const char *text, bool done, const std::string &status, float w, float h) {
-    ImGui::BeginChild(title, ImVec2(w, h), 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild(title, ImVec2(w, h), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
     ImDrawList *dl = ImGui::GetWindowDrawList(); ImVec2 p = ImGui::GetWindowPos();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), C_PANEL, px(20));
     if (done) dl->AddRect(p, ImVec2(p.x + w, p.y + h), alpha(C_OK, 0.5f), px(20), 0, px(2));
@@ -325,7 +325,7 @@ static void screen_library() {
         int cols = std::max(1, (int)((avail + gap) / (cw + gap)));
         float total = cols * cw + (cols - 1) * gap, x0 = (ImGui::GetWindowWidth() - total) / 2;
         ImGui::SetCursorPos(ImVec2(0, px(150)));
-        ImGui::BeginChild("grid", ImVec2(ImGui::GetWindowWidth(), ds.y - px(150) - px(92)), 0, ImGuiWindowFlags_NoBackground);
+        ImGui::BeginChild("grid", ImVec2(ImGui::GetWindowWidth(), ds.y - px(150) - px(92)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
         bool shown_unsupported_header = false; int col = 0; float y = px(8);
         for (size_t i = 0; i < games.size(); i++) {
             const Game &g = games[i];
@@ -338,7 +338,7 @@ static void screen_library() {
             }
             ImGui::SetCursorPos(ImVec2(x0 + col * (cw + gap), y));
             ImGui::PushID(g.tid.c_str());
-            bool pressed = ImGui::InvisibleButton("card", ImVec2(cw, ch));
+            bool pressed = ImGui::InvisibleButton("card", ImVec2(cw, ch), ImGuiButtonFlags_EnableNav);
             if (i == 0) focus_here();
             bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused();
             ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax(); ImDrawList *gdl = ImGui::GetWindowDrawList();
@@ -416,7 +416,7 @@ static void screen_game() {
     draw_cover(dl, g, ImVec2(o.x + m, o.y + px(140)), ImVec2(o.x + m + cover, o.y + px(140) + cover), px(22));
     float x = m + cover + px(56), w = ds.x - x - m;
     ImGui::SetCursorPos(ImVec2(x, px(132)));
-    ImGui::BeginChild("info", ImVec2(w, ds.y - px(132) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("info", ImVec2(w, ds.y - px(132) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     ImGui::PushFont(F_DISP, px(44)); ImGui::PushTextWrapPos(w); ImGui::TextUnformatted(g.name.c_str()); ImGui::PopTextWrapPos(); ImGui::PopFont();
     ImU32 fg, bg; const char *st = state_text(g, fg, bg);
     bool building = g_job && g_job->running && g_job_tid == g.tid;
@@ -562,12 +562,12 @@ static void screen_browser() {
     float listh = ds.y - ImGui::GetCursorPosY() - px(200);
     ImGui::SetCursorPosX(m);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, v4(C_PANEL));
-    ImGui::BeginChild("ents", ImVec2(w, listh), 0, 0);
+    ImGui::BeginChild("ents", ImVec2(w, listh), ImGuiChildFlags_NavFlattened, 0);
     ImGui::PushFont(F_REG, px(24));
     bool first = true; float rw = w - px(24);
     auto row = [&](const std::string &name, int kind) -> bool {   // kind: 0 up, 1 folder, 2 file
         ImGui::PushID(name.c_str()); ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(58);
-        bool pressed = ImGui::InvisibleButton("r", ImVec2(rw, h));
+        bool pressed = ImGui::InvisibleButton("r", ImVec2(rw, h), ImGuiButtonFlags_EnableNav);
         bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
         if (hov) { dl->AddRectFilled(p, ImVec2(p.x + rw, p.y + h), C_CARD_HI, px(10)); dl->AddRect(p, ImVec2(p.x + rw, p.y + h), C_ACCENT, px(10), 0, px(2)); }
         float ix = p.x + px(22), iy = p.y + h / 2;
@@ -604,7 +604,7 @@ static void screen_browser() {
 static bool toggle_row(const char *label, const char *desc, bool v, float w) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(desc ? 96 : 70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -619,7 +619,7 @@ static bool toggle_row(const char *label, const char *desc, bool v, float w) {
 static bool choice_row(const char *label, const char *desc, const std::vector<std::pair<std::string, std::string>> &opts, std::string &value, float w) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(desc ? 96 : 70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -638,7 +638,7 @@ static bool choice_row(const char *label, const char *desc, const std::vector<st
 static void link_row(const char *label, const std::string &value, float w, std::function<void()> on) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(96);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -656,7 +656,7 @@ static void screen_settings() {
     topbar("Settings");
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
     ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
-    ImGui::BeginChild("set", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("set", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     w -= px(4);
     section("Your files");
     link_row("Keys", C.get("keys"), w, [] { browse("Choose your prod.keys", C.get("keys").empty() ? home() : C.get("keys"), false, {".keys"}, [](const std::string &p) { C.set("keys", p); LIB.rescan(); }); });
@@ -772,7 +772,7 @@ static void draw_mii(ImDrawList *dl, ImVec2 c, float r, const Mii &m) {
 static bool num_row(const MiiField &f, Mii &m, float w) {
     ImGui::PushID(f.key);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -799,7 +799,7 @@ static void screen_miis() {
     topbar("Miis");
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
     ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
-    ImGui::BeginChild("miis", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("miis", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     w -= px(4);
     ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::PushTextWrapPos(w);
     ImGui::TextUnformatted("Your own Miis. Games that ask for a Mii (Mario Kart 8 Deluxe, Tomodachi Life, Miitopia and others) list them as the console's own, before the six "
@@ -814,7 +814,7 @@ static void screen_miis() {
     for (int i = 0; i < (int)g_miis.size(); i++) {
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(110);
-        bool pressed = ImGui::InvisibleButton("mii", ImVec2(w, h));
+        bool pressed = ImGui::InvisibleButton("mii", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
         bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
         if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -844,7 +844,7 @@ static void screen_mii_edit() {
     text_at(bg, F_REG, 17, ImVec2(left + px(18), px(124) + px(392)), C_FAINT, "A sketch from its numbers (not the game's 3D look)");
     static const char *const sections[] = {"Profile", "Face", "Hair", "Eyes", "Eyebrows", "Nose", "Mouth", "Facial hair", "Glasses", "Mole"};
     ImGui::SetCursorPos(ImVec2(left, px(124) + px(440)));
-    ImGui::BeginChild("msec", ImVec2(pw, ds.y - px(124) - px(440) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("msec", ImVec2(pw, ds.y - px(124) - px(440) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     for (int si = 0; si < 10; si++) {
         const char *sct = sections[si]; bool on = g_mii_section == sct;
         ImGui::PushStyleColor(ImGuiCol_Button, v4(on ? C_ACCENT : C_CARD)); ImGui::PushStyleColor(ImGuiCol_Text, v4(on ? IM_COL32(13, 15, 20, 255) : C_TEXT));
@@ -856,7 +856,7 @@ static void screen_mii_edit() {
     ImGui::EndChild();
     // the fields of the section
     ImGui::SetCursorPos(ImVec2(left + pw + px(30), px(124)));
-    ImGui::BeginChild("mfields", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("mfields", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     w -= px(4);
     bool changed = false;
     if (g_mii_section == "Profile") {
@@ -892,7 +892,7 @@ static void screen_amiibo() {
     topbar(("amiibo · " + g.name).c_str());
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
     ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
-    ImGui::BeginChild("amb", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("amb", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     w -= px(4);
     std::string tid = g.tid; bool on = amiibo_on(tid);
     if (toggle_row("amiibo for this game", "Peanuts' stand takes the game's amiibo reader; place one from the in-game menu (Start + Select)", on, w)) C.set(tid + ".amiibo", on ? "0" : "1");
@@ -922,7 +922,7 @@ static void screen_amiibo_add() {
     topbar("Add an amiibo");
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
     ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
-    ImGui::BeginChild("amba", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("amba", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     w -= px(4);
     static char q[64] = "";
     ImGui::PushFont(F_SEMI, px(24)); ImGui::SetNextItemWidth(w); ImGui::InputTextWithHint("##q", "Search every amiibo by name", q, sizeof q); ImGui::PopFont();
@@ -960,7 +960,7 @@ static void screen_game_settings() {
     topbar(("Settings · " + g.name).c_str());
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
     ImGui::SetCursorPos(ImVec2((ds.x - w) / 2, px(124)));
-    ImGui::BeginChild("gset", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("gset", ImVec2(w + px(20), ds.y - px(124) - px(100)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     if (const char *sy = getenv("PNL_DEMO_SCROLL")) ImGui::SetScrollY(px((float)atof(sy)));   // screenshots of the lower rows
     w -= px(4);
     auto key = [&](const char *k) { return g.tid + "." + k; };
@@ -976,6 +976,14 @@ static void screen_game_settings() {
       std::vector<std::pair<std::string, std::string>> opts = {{"default", "Default (" + dn + ")"}}; for (auto &l : game_languages()) opts.push_back(l);
       std::string v = C.game(g.tid, "language", "default"); if (v == def && C.get(key("language"), "").empty()) v = "default";
       if (choice_row("Game language", "From the next start; else the closest one the game has", opts, v, w)) C.set(key("language"), v); }
+    { const FpsCaps &fc = fps_caps(g.tid);
+      if (!fc.choices.empty()) {
+          std::string dn = fc.dflt; for (auto &c : fc.choices) if (c.first == fc.dflt) dn = c.second;
+          std::vector<std::pair<std::string, std::string>> opts = {{"", "Default (" + dn + ")"}}; for (auto &c : fc.choices) opts.push_back(c);
+          std::string v = fps_choice(g.tid);
+          if (choice_row("Frame rate cap", fc.list == "limit" ? "Also in Start + Select; Game owned: next start" : "Also in the in-game menu (Start + Select)", opts, v, w))
+              fps_choice_set(g.tid, v);
+      } }
     if (toggle_row("Max clocks while playing", nullptr, gv("max_clocks", "1") == "1", w)) C.set(key("max_clocks"), gv("max_clocks", "1") == "1" ? "0" : "1");
     { std::string lab = companion_label(g.tid);
       std::string d = lab.empty() ? "No companion package for this game yet (import one below)" : lab + ", on the Thor's bottom screen";
@@ -1115,7 +1123,9 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_APP_ID, "io.github.peanuts_native.linux");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
-    int nd = 0; SDL_DisplayID *ds = SDL_GetDisplays(&nd); SDL_Rect db = {0, 0, 1920, 1080}; if (ds && nd) SDL_GetDisplayBounds(ds[0], &db); SDL_free(ds);
+    int nd = 0; SDL_DisplayID *ds = SDL_GetDisplays(&nd); SDL_Rect db = {0, 0, 1920, 1080}; if (ds && nd) SDL_GetDisplayBounds(ds[0], &db);
+    if (ds && nd) if (const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(ds[0]); m && m->refresh_rate >= 30 && m->refresh_rate <= 240) g_display_hz = (int)(m->refresh_rate + 0.5f);
+    SDL_free(ds);
     W = SDL_CreateWindow("Peanuts Native", windowed ? 1600 : db.w, windowed ? 900 : db.h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (windowed ? 0 : SDL_WINDOW_FULLSCREEN));
     if (!W) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
     R = SDL_CreateRenderer(W, nullptr);

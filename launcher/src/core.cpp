@@ -534,6 +534,32 @@ const std::vector<std::pair<std::string, std::string>> &game_languages() {
         {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
     return L;
 }
+// The frame rate cap (as the Android app's Game settings › Frame rate cap and its in-game panel): one file a game, <data>/fps/<title id>, holding the stored cap
+// (-2 = Game owned; on a frame-limit game 0 is 60 fps, on an fps_target game the game's own), absent for the default. peanuts-run's in-game menu writes it too
+// (PNL_FPS_SAVE), so a pick there is the next start's
+int g_display_hz = 60;
+static std::string fps_file(const std::string &tid) { return P.data + "/fps/" + tid; }
+std::string fps_choice(const std::string &tid) {
+    std::string v = trim(read_file(fps_file(tid), 64));
+    return std::regex_match(v, std::regex("-?[0-9]{1,3}")) ? v : "";
+}
+void fps_choice_set(const std::string &tid, const std::string &v) {
+    if (v.empty()) { unlink(fps_file(tid).c_str()); return; }
+    mkdirs(P.data + "/fps"); write_file(fps_file(tid), v + "\n");
+}
+const FpsCaps &fps_caps(const std::string &tid) {
+    static std::map<std::string, FpsCaps> cache;
+    auto it = cache.find(tid); if (it != cache.end()) return it->second;
+    FpsCaps f; std::string out;
+    if (run_capture({P.python, P.engine + "/pnl_tool.py", "fps-caps", tid}, tool_env(), out) == 0)
+        for (auto &l : split(out, '\n')) {
+            if (l.rfind("list ", 0) == 0) f.list = trim(l.substr(5));
+            else if (l.rfind("default ", 0) == 0) f.dflt = trim(l.substr(8));
+            else if (size_t t = l.find('\t'); t != std::string::npos) f.choices.push_back({trim(l.substr(0, t)), trim(l.substr(t + 1))});
+        }
+    return cache[tid] = f;
+}
+
 std::string game_language(const std::string &tid) {
     std::string v = C.game(tid, "language", "");
     if (v.empty() || v == "default") v = C.get("language", "system");
@@ -546,7 +572,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // the game language (as the Android app's Game settings › Game language): the game's own choice, else Settings' default, else the system's language;
     // pnl_tool.py makes it one the game's NACP has (a European Xenoblade Chronicles 3 has no American English and crashed at boot given the host's en-US)
     std::string lang = game_language(g.tid);
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--lang", lang}, tool_env(), out);
+    // the frame rate: the game's stored cap (Game settings or the in-game menu), and the screen's refresh rate (caps above 60, display-paced games)
+    mkdirs(P.data + "/fps");
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--lang", lang, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
@@ -603,6 +631,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
+    env.push_back("PNL_FPS_SAVE=" + fps_file(g.tid));   // the in-game menu's cap pick, kept for the next start
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

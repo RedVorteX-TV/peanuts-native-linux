@@ -65,9 +65,18 @@ game keeps on an amiibo stays with it, per game.
 (`dm/games/<id>/mod_ports/`, its Java `ModPort`, run on a small bundled Java runtime) lays it out for this version with its 16 extra cups, without its
 32-bit code. Build the game first, so the port can read the game's own text and pictures.
 
+**Frame rate cap:** Game settings › *Frame rate cap* and the in-game menu (Start + Select), as in the Android app: the start passes the profile's
+reviewed FPSLocker rows and the player's cap (`DM_FPSLOCKER`, `DM_FPS_TARGET`, `DM_FPS_LIMIT`: `pnl_tool.py launch`, GameActivity.settingsEnv), and a
+frame-limit game's cap changes live through the host's frame limiter (`nxhost_fps_limit_set`); Game owned applies at the next start. A pick in the menu is
+kept for the next start (`<data>/fps/<title id>`). Without the FPSLocker rows DRAGON BALL: Sparking! ZERO ran its 60 Hz fight steps at its engine's 30 fps:
+slow motion and broken-up sound.
+
 **Game language:** Settings › *Game language* (every game; System language by default, from `LANG`) and Game settings › *Game language* (one game),
 as in the Android app: passed to the host as `DM_LANG`, and made a language the game's NACP has (a European Xenoblade Chronicles 3 has no American English
 and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line in a game's extra environment still wins.
+
+**Controller in the launcher:** every row, game card and file is reachable with the D-pad (ImGui 1.91+ leaves `InvisibleButton` out of controller
+navigation unless it has `ImGuiButtonFlags_EnableNav`: only the plain buttons could be reached before, and the library's D-pad did nothing).
 
 **Upscaler:** per game, SGSR 1 (the default, as in the Android app), FSR 1 (with its sharpness), bilinear, nearest or the game's own.
 

@@ -23,12 +23,14 @@
 int nxhost_overlay_set(int slot, const void *px, int w, int h, int stride);
 int nxhost_fps(float *out, int n);
 void nxhost_fps_cap_set(int fps);
+void nxhost_fps_limit_set(int fps);
 int nxhost_fps_cap_status(char *buf, int n);
 extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom screen shows black
 int pnl_companion_active(void);
 #include "pnl_amiibo.h"
 
 enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_AMIIBO, IT_QUIT, IT_N };
+static void cap_init(void);
 
 static struct {
     int ok, open, sel, w, h, show_fps, cap, rates;
@@ -57,6 +59,7 @@ static int load_font(stbtt_fontinfo *fi, unsigned char **data, const char *dir, 
 }
 
 void pnl_menu_init(int w, int h, const char *title) {
+    cap_init();
     char exe[1024]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0) return;
     exe[n] = 0; char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
@@ -134,12 +137,62 @@ static void text(uint32_t *px, int W, int H, stbtt_fontinfo *f, float size, floa
     }
 }
 
+// The frame rate cap, as the Android app's in-game panel (SidePanel, GameActivity's cap(v)): the launcher's pnl_tool.py launch hands the list the game is on
+// (PNL_FPS_LIST: "limit", the frame limit list, or "target", the fps_target list), its choices (PNL_FPS_CHOICES: -2 = Game owned; on the limit list 0 is 60 fps,
+// on the target list the game's own) and the cap it started with. A limit-list pick goes to the host's frame limiter (nxhost_fps_limit_set), and to its engine
+// mode for a game whose fps_modes select one; Game owned, or leaving it, applies at the next start, as in the app. A target-list pick is nxhost_fps_cap_set.
+// Every pick is written to PNL_FPS_SAVE, the launcher's per-game cap, so the next start and Game settings › Frame rate cap keep it.
+// Without PNL_FPS_LIST (an older launcher): the host's own list (nxhost_fps_cap_status), as before
+#define CAP_GAME_OWNED (-2)
+static struct { int list, ch[12], n, at, start, owned_start, mode_target, plan120, hz; } F;   // list: 0 none, 1 limit, 2 target
+static int env_int(const char *k, int d) { const char *v = getenv(k); return v && *v ? atoi(v) : d; }
+static void cap_init(void) {
+    const char *l = getenv("PNL_FPS_LIST"), *c = getenv("PNL_FPS_CHOICES");
+    F.list = !l ? 0 : !strcmp(l, "limit") ? 1 : !strcmp(l, "target") ? 2 : 0;
+    F.n = 0;
+    for (const char *q = c ? c : ""; *q && F.n < 12; ) { char *e; long v = strtol(q, &e, 10); if (e == q) break; F.ch[F.n++] = (int)v; q = *e == ',' ? e + 1 : e; }
+    if (F.n < 1) F.list = 0;
+    F.start = env_int("PNL_FPS_START", 0); F.owned_start = env_int("PNL_FPS_OWNED_AT_START", 0);
+    F.mode_target = env_int("PNL_FPS_MODE_TARGET", 0); F.plan120 = env_int("PNL_FPS_PLAN120", 0); F.hz = env_int("PNL_FPS_HZ", 60);
+    F.at = 0; for (int i = 0; i < F.n; i++) if (F.ch[i] == F.start) F.at = i;
+}
+static int on_screen(int v) { int mx = F.hz > 60 ? F.hz : 60; return v > 60 && v > mx ? (mx > 60 ? mx : 0) : v; }
+static int limit_rate(int v) { int r = on_screen(v); return r > 0 ? r : 60; }
+static int restart_needed(int v) { return (v == CAP_GAME_OWNED) != (F.owned_start != 0) || (F.plan120 && (v == 120) != (F.start == 120)); }
+static void cap_save(int v) {
+    const char *p = getenv("PNL_FPS_SAVE"); if (!p || !*p) return;
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    FILE *f = fopen(tmp, "w"); if (!f) return;
+    fprintf(f, "%d\n", v); fclose(f); rename(tmp, p);
+}
 static void cap_refresh(void) {
+    if (F.list) { M.rates = 1; return; }
     char b[128] = ""; M.cap = nxhost_fps_cap_status(b, sizeof b);
     int cap = 0, rates = 0; if (sscanf(b, "%d %d", &cap, &rates) >= 2) M.rates = rates; else M.rates = 0;
 }
+static void cap_label(char *val, size_t n) {
+    if (F.list) {
+        int v = F.ch[F.at];
+        if (v == CAP_GAME_OWNED || (F.list == 2 && v == 0)) snprintf(val, n, "Game owned"); else snprintf(val, n, "%d fps", F.list == 1 && v <= 0 ? 60 : v);
+        if (F.list == 1 && restart_needed(v)) { size_t l = strlen(val); snprintf(val + l, n - l, " (next start)"); }
+        return;
+    }
+    if (!M.rates) snprintf(val, n, "Not for this game"); else if (M.cap) snprintf(val, n, "%d fps", M.cap); else snprintf(val, n, "Game's own");
+}
 static const int k_rates[6] = {15, 20, 30, 40, 45, 60};
 static void cap_step(int dir) {
+    if (F.list) {
+        if (F.n < 2) return;
+        F.at = (F.at + dir + F.n) % F.n; int v = F.ch[F.at];
+        cap_save(v);
+        if (F.list == 2) { nxhost_fps_cap_set(v); fprintf(stderr, "[peanuts-run] frame rate cap %d (the game's fps_target list)\n", v); return; }
+        if (v != CAP_GAME_OWNED && !F.owned_start && !restart_needed(v)) {
+            nxhost_fps_limit_set(limit_rate(v));
+            if (F.mode_target) { int m = v == 30 ? 30 : v == 120 ? 0 : 60; nxhost_fps_cap_set(m); }
+            fprintf(stderr, "[peanuts-run] frame limit %d fps (live)\n", limit_rate(v));
+        } else fprintf(stderr, "[peanuts-run] frame rate cap %d: applies at the next start\n", v);
+        return;
+    }
     // the choices: 0 (the game's own) and the rates this game's limiters take
     int ch[7], n = 0; ch[n++] = 0;
     for (int i = 0; i < 6; i++) if (M.rates >> i & 1) ch[n++] = k_rates[i];
@@ -184,14 +237,14 @@ void pnl_menu_redraw(void) {
         if (it == IT_AMIIBO) { int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
             if (*on) snprintf(val, sizeof val, "%.40s", on); else snprintf(val, sizeof val, "%s", sr ? "The game is looking" : "Choose one"); }
         if (it == IT_BOTTOM) snprintf(val, sizeof val, "%s", atomic_load(&pnl_bottom_blank) ? "Hidden" : "Shown");
-        if (it == IT_CAP) { if (!M.rates) snprintf(val, sizeof val, "Not for this game"); else if (M.cap) snprintf(val, sizeof val, "%d fps", M.cap); else snprintf(val, sizeof val, "Game's own"); }
+        if (it == IT_CAP) cap_label(val, sizeof val);
         if (it == IT_FPS) snprintf(val, sizeof val, "%s", M.show_fps ? "On" : "Off");
         col tc = on ? dark : white, vc = on ? dark : dim;
         float base = ry + row / 2 + 11 * s;
         text(px, W, H, &M.bold, 32 * s, x + 56 * s, base, label, tc);
         if (*val) {
-            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || (it == IT_CAP && M.rates));
-            char v2[80]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
+            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || (it == IT_CAP && (F.list ? F.n > 1 : M.rates)));
+            char v2[96]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
             text(px, W, H, &M.reg, 30 * s, x + pw - 56 * s - text_w(&M.reg, 30 * s, v2), base, v2, vc);
         }
     }
