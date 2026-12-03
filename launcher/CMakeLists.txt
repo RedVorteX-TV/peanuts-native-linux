@@ -13,5 +13,11 @@ target_include_directories(peanuts-native PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${
 target_link_directories(peanuts-native PRIVATE ${SDL_PREFIX}/lib)
 target_compile_options(peanuts-native PRIVATE -O2 -g -Wall -Wno-unused-function)
 target_compile_definitions(peanuts-native PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
+# where the app looks for its updates (GitHub owner/repo): the repository that built it (ci/build.sh passes GITHUB_REPOSITORY), so a fork's AppImage keeps
+# updating from that fork's releases; empty: core.cpp's default
+set(PNL_UPDATE_REPO "" CACHE STRING "GitHub owner/repo the app takes its updates from")
+if(PNL_UPDATE_REPO)
+  target_compile_definitions(peanuts-native PRIVATE PNL_UPDATE_REPO="${PNL_UPDATE_REPO}")
+endif()
 target_link_libraries(peanuts-native PRIVATE SDL3 pthread)
 target_link_options(peanuts-native PRIVATE -Wl,-rpath,$ORIGIN/../lib)

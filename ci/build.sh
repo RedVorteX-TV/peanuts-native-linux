@@ -59,7 +59,7 @@ cmake --build "$W/rt" -j"$J"
 say "the launcher (peanuts-native)"
 [ -d "$W/imgui" ] || git clone -q --depth 1 --branch v1.92.5 https://github.com/ocornut/imgui.git "$W/imgui"
 [ -d "$W/stb" ] || git clone -q --depth 1 https://github.com/nothings/stb.git "$W/stb"
-cmake -S "$HERE/launcher" -B "$W/la" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$CLANG_TC" -DCMAKE_BUILD_TYPE=Release -DIMGUI_DIR="$W/imgui" -DSTB_DIR="$W/stb" -DSDL_PREFIX="$PFX" >/dev/null
+cmake -S "$HERE/launcher" -B "$W/la" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$CLANG_TC" -DCMAKE_BUILD_TYPE=Release -DIMGUI_DIR="$W/imgui" -DSTB_DIR="$W/stb" -DSDL_PREFIX="$PFX" -DPNL_UPDATE_REPO="${GITHUB_REPOSITORY:-}" >/dev/null
 cmake --build "$W/la" -j"$J"
 
 say "the importer (nximport_cli)"
