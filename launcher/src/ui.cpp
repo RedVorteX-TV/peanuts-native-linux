@@ -1,6 +1,7 @@
 // Peanuts Native for Linux — the launcher: setup, the library, builds and play, made for the AYN Thor's top screen and its controller (touch and mouse work too).
 #include "core.hpp"
 #include "extras.hpp"
+#include "mii_render.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "backends/imgui_impl_sdl3.h"
@@ -794,7 +795,328 @@ static bool num_row(const MiiField &f, Mii &m, float w) {
     return d != 0;
 }
 
+// ---------- the Mii editor, as the Android app's (dev.peanuts.mii.MiiEditor): the live Mii drawn from the firmware's parts (mii_render.cpp), the parts of the
+// current tab as pictures to pick, and the tab's colours, placing and sizes. L1 / R1 change the tab, Y is Random, X is Undo, + is Done, B leaves (asking first) ----------
+struct MiiPic { SDL_Texture *t = nullptr; int used = 0; };
+static std::map<std::string, MiiPic> g_pics; static int g_pic_frame = 0;
+// A picture of m (key names it), made off the screen thread; nullptr until it is there
+static SDL_Texture *mii_pic(const std::string &key, const Mii &m, int size, float yaw, float zoom, bool front) {
+    auto it = g_pics.find(key);
+    if (it != g_pics.end()) { it->second.used = g_pic_frame; return it->second.t; }
+    std::vector<uint8_t> rgba; int n = 0;
+    if (mii_render_take(key, rgba, n)) {
+        SDL_Texture *t = SDL_CreateTexture(R, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, n, n);
+        if (t) { SDL_UpdateTexture(t, nullptr, rgba.data(), n * 4); SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND_PREMULTIPLIED); SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR); }
+        g_pics[key] = {t, g_pic_frame};
+        return t;
+    }
+    mii_render_request(key, m, size, yaw, zoom, front);
+    return nullptr;
+}
+static void mii_pics_trim() {   // at most 700 pictures: the ones not shown longest go
+    g_pic_frame++;
+    if (g_pics.size() <= 700) return;
+    std::vector<std::pair<int, std::string>> by; for (auto &e : g_pics) by.push_back({e.second.used, e.first});
+    std::sort(by.begin(), by.end());
+    for (size_t i = 0; i + 600 < by.size(); i++) { auto it = g_pics.find(by[i].second); if (it->second.t) SDL_DestroyTexture(it->second.t); g_pics.erase(it); }
+}
+static std::string mii_key(const Mii &m) { return std::to_string(std::hash<std::string>{}(mii_charinfo(m) + m.name)); }
+
+struct MiiGroup { const char *field; int count; const char *label; float zoom; };
+struct MiiTab { const char *name; std::vector<MiiGroup> groups; const char *color; int palette; const char *across, *down; std::vector<std::array<const char *, 4>> steps; };
+enum { PAL_COMMON = 0, PAL_SKIN, PAL_FAVORITE };
+static const std::vector<MiiTab> &mii_tabs() {
+    static const std::vector<MiiTab> t = {
+        {"Hair", {{"hair_type", 132, nullptr, 0.95f}}, "hair_color", PAL_COMMON, nullptr, nullptr, {}},
+        {"Eyes", {{"eye_type", 60, nullptr, 2.1f}}, "eye_color", PAL_COMMON, "eye_x", "eye_y",
+         {{"eye_scale", "Size", "Smaller", "Bigger"}, {"eye_aspect", "Shape", "Rounder", "Taller"}, {"eye_rotate", "Turn", "Less", "More"}}},
+        {"Mouth", {{"mouth_type", 36, nullptr, 2.1f}}, "mouth_color", PAL_COMMON, nullptr, "mouth_y", {{"mouth_scale", "Size", "Smaller", "Bigger"}, {"mouth_aspect", "Shape", "Flatter", "Taller"}}},
+        {"Brows", {{"eyebrow_type", 24, nullptr, 2.1f}}, "eyebrow_color", PAL_COMMON, "eyebrow_x", "eyebrow_y",
+         {{"eyebrow_scale", "Size", "Smaller", "Bigger"}, {"eyebrow_aspect", "Shape", "Flatter", "Taller"}, {"eyebrow_rotate", "Turn", "Less", "More"}}},
+        {"Nose", {{"nose_type", 18, nullptr, 2.1f}}, nullptr, PAL_COMMON, nullptr, "nose_y", {{"nose_scale", "Size", "Smaller", "Bigger"}}},
+        {"Face", {{"faceline_type", 12, "Shape", 1.35f}, {"faceline_wrinkle", 12, "Wrinkles", 1.6f}, {"faceline_make", 12, "Make-up", 1.6f}}, "faceline_color", PAL_SKIN, nullptr, nullptr, {}},
+        {"Extras", {{"glass_type", 20, "Glasses", 1.6f}, {"beard_type", 6, "Beard", 1.4f}, {"mustache_type", 6, "Mustache", 1.8f}, {"mole_type", 2, "Mole", 1.8f}}, nullptr, PAL_COMMON, nullptr, nullptr, {}},
+        {"Body", {}, "favorite_color", PAL_FAVORITE, nullptr, nullptr, {}},
+    };
+    return t;
+}
+// In Extras: the picked group's colour, across, down and size
+static std::array<const char *, 4> mii_extra(const std::string &f) {
+    if (f == "glass_type") return {"glass_color", nullptr, "glass_y", "glass_scale"};
+    if (f == "beard_type") return {"beard_color", nullptr, nullptr, nullptr};
+    if (f == "mustache_type") return {"beard_color", nullptr, "mustache_y", "mustache_scale"};
+    return {nullptr, "mole_x", "mole_y", "mole_scale"};
+}
+static std::vector<int> mii_classic(const std::string &f) {
+    if (f == "eye_color") return {8, 9, 10, 11, 12, 13};
+    if (f == "mouth_color") return {19, 20, 21, 22, 23};
+    if (f == "glass_color") return {8, 14, 15, 16, 17, 18};
+    return {8, 1, 2, 3, 4, 5, 6, 7};
+}
+static struct MiiEd {
+    Mii m; int index = -1; std::string original; std::vector<std::map<std::string, int>> undo; int tab = 0; std::string group; bool more = false;
+    float yaw = 0, drag_yaw = 0; bool focus_tile = true; int pad_start[2] = {0, 0}; bool pad_drag = false; char name[64] = "";
+} ED;
+static const MiiField *mii_field_of(const std::string &k) { for (auto &f : mii_fields()) if (k == f.key) return &f; return nullptr; }
+static void mii_edit_open(int index, const Mii &m) {
+    ED = MiiEd(); ED.index = index; ED.m = m; ED.original = index >= 0 ? mii_charinfo(m) + m.name : ""; snprintf(ED.name, sizeof ED.name, "%s", m.name.c_str());
+    mii_render_drop_pending(); go(Screen::MiiEdit); g_focus_first = true;
+}
+static void ed_change(const char *field, int v) {
+    if (!field) return;
+    if (ED.m.get(field) == v) return;
+    ED.undo.push_back(ED.m.v); if (ED.undo.size() > 200) ED.undo.erase(ED.undo.begin());
+    ED.m.set(field, v);
+}
+static const MiiGroup *ed_group() {
+    auto &t = mii_tabs()[ED.tab];
+    for (auto &g : t.groups) if (ED.group == g.field) return &g;
+    return t.groups.empty() ? nullptr : &t.groups[0];
+}
+static bool ed_changed() { return ED.index < 0 || mii_charinfo(ED.m) + ED.m.name != ED.original; }
+static void ed_done() {
+    if (ED.index < 0 && g_miis.size() >= 100) { message("Too many Miis", "There are already 100 Miis. Delete one first."); return; }
+    ED.m.name = mii_clean_name(ED.name); if (ED.m.name.empty()) ED.m.name = "Mii";
+    if (ED.index >= 0 && ED.index < (int)g_miis.size()) g_miis[ED.index] = ED.m; else g_miis.push_back(ED.m);
+    miis_save(); back();
+}
+static void ed_leave() {
+    if (!ed_changed() || (ED.index < 0 && ED.undo.empty())) { back(); return; }
+    confirm("Leave without saving?", "The changes to this Mii are not kept.", "Leave", [] { back(); });
+}
+static void ed_set_tab(int t) { int n = (int)mii_tabs().size(); ED.tab = ((t % n) + n) % n; ED.group.clear(); ED.more = false; ED.focus_tile = true; mii_render_drop_pending(); }
+
+// A swatch: the colour, ringed when it is the field's value
+static bool ed_swatch(const char *id, uint32_t rgb, bool on, ImVec2 sz) {
+    ImGui::PushID(id); ImVec2 p = ImGui::GetCursorScreenPos();
+    bool pr = ImGui::InvisibleButton("s", sz); bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), rgb_col(rgb), px(9));
+    dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), on ? C_ACCENT : hov ? C_ACCENT_SOFT : IM_COL32(60, 66, 80, 255), px(9), 0, px(on ? 4 : hov ? 3 : 1));
+    ImGui::PopID(); return pr;
+}
+static void ed_palette(const char *field, int palette, float w) {
+    auto rgb = [&](int k) { return palette == PAL_SKIN ? mii_color_rgb("faceline_color", k) : palette == PAL_FAVORITE ? mii_color_rgb("favorite_color", k) : mii_color_rgb("hair_color", k); };
+    auto grid = [&](const std::vector<int> &which, int cols, float h) {
+        float gap = px(6), sw = (w - gap * (cols - 1)) / cols;
+        for (size_t i = 0; i < which.size(); i++) {
+            if (i % cols) ImGui::SameLine(0, gap);
+            char id[16]; snprintf(id, sizeof id, "c%d", which[i]);
+            if (ed_swatch(id, rgb(which[i]), ED.m.get(field) == which[i], ImVec2(sw, h))) ed_change(field, which[i]);
+        }
+    };
+    if (palette == PAL_COMMON) {
+        auto cl = mii_classic(field); bool in = std::find(cl.begin(), cl.end(), ED.m.get(field)) != cl.end();
+        grid(cl, 8, px(46));
+        if (ED.more || !in) { std::vector<int> all(100); for (int k = 0; k < 100; k++) all[k] = k; ImGui::Dummy(ImVec2(0, px(4))); grid(all, 10, px(30)); }
+        else { ImGui::PushFont(F_SEMI, px(20)); if (ImGui::Button("More colours", ImVec2(w, px(44)))) ED.more = true; ImGui::PopFont(); }
+    } else { std::vector<int> all(palette == PAL_SKIN ? 10 : 12); for (size_t k = 0; k < all.size(); k++) all[k] = (int)k; grid(all, palette == PAL_SKIN ? 5 : 6, px(50)); }
+}
+static void ed_stepper(const char *field, const char *label, const char *less, const char *more, float w) {
+    const MiiField *f = mii_field_of(field); if (!f) return;
+    ImGui::PushID(field); ImGui::PushFont(F_SEMI, px(20));
+    float lw = px(78), vw = px(86), bw = (w - lw - vw - px(16)) / 2;
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label); ImGui::SameLine(lw);
+    if (ImGui::Button(less, ImVec2(bw, px(46)))) ed_change(field, ED.m.get(field) - 1);
+    ImGui::SameLine(0, px(8));
+    char v[32]; snprintf(v, sizeof v, "%d of %d", ED.m.get(field) - f->min + 1, f->max - f->min + 1);
+    ImVec2 c = ImGui::GetCursorScreenPos(); ImVec2 ts = text_size(F_SEMI, 20, v);
+    text_at(ImGui::GetWindowDrawList(), F_SEMI, 20, ImVec2(c.x + (vw - ts.x) / 2, c.y + (px(46) - ts.y) / 2), C_DIM, v);
+    ImGui::Dummy(ImVec2(vw, px(46))); ImGui::SameLine(0, px(8));
+    if (ImGui::Button(more, ImVec2(bw, px(46)))) ed_change(field, ED.m.get(field) + 1);
+    ImGui::PopFont(); ImGui::PopID();
+}
+// Place: buttons for each way, and a pad to drag (a step every 22 px); a whole drag is one Undo
+static void ed_place(const char *across, const char *down, float w) {
+    ImGui::PushFont(F_SEMI, px(20));
+    float bw = (w - px(24)) / 4;
+    if (down) { if (ImGui::Button("Up", ImVec2(bw, px(46)))) ed_change(down, ED.m.get(down) - 1); ImGui::SameLine(0, px(8));
+                if (ImGui::Button("Down", ImVec2(bw, px(46)))) ed_change(down, ED.m.get(down) + 1); }
+    if (across) { if (down) ImGui::SameLine(0, px(8)); if (ImGui::Button("Closer", ImVec2(bw, px(46)))) ed_change(across, ED.m.get(across) - 1); ImGui::SameLine(0, px(8));
+                  if (ImGui::Button("Apart", ImVec2(bw, px(46)))) ed_change(across, ED.m.get(across) + 1); }
+    ImGui::PopFont();
+    ImVec2 p = ImGui::GetCursorScreenPos(); ImVec2 sz(w, px(120));
+    ImGui::InvisibleButton("pad", sz, ImGuiButtonFlags_MouseButtonLeft);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), IM_COL32(32, 37, 48, 255), px(14)); dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), IM_COL32(60, 66, 80, 255), px(14));
+    const char *t = across && down ? "Drag here: up and down moves it, sideways spaces it" : "Drag here: up and down moves it";
+    ImVec2 ts = text_size(F_REG, 19, t); text_at(dl, F_REG, 19, ImVec2(p.x + (sz.x - ts.x) / 2, p.y + (sz.y - ts.y) / 2), C_DIM, t);
+    if (ImGui::IsItemActivated()) { ED.pad_start[0] = across ? ED.m.get(across) : 0; ED.pad_start[1] = down ? ED.m.get(down) : 0; ED.undo.push_back(ED.m.v); ED.pad_drag = true; }
+    if (ImGui::IsItemActive()) {
+        ImVec2 d = ImGui::GetMouseDragDelta(0, 0); float step = px(22);
+        if (across) ED.m.set(across, ED.pad_start[0] + (int)std::lround(d.x / step));
+        if (down) ED.m.set(down, ED.pad_start[1] + (int)std::lround(d.y / step));
+    } else if (ED.pad_drag) { ED.pad_drag = false; if (!ED.undo.empty() && ED.undo.back() == ED.m.v) ED.undo.pop_back(); }
+}
+
+static void screen_mii_edit() {
+    mii_pics_trim();
+    auto &tabs = mii_tabs(); const MiiTab &t = tabs[ED.tab];
+    topbar(ED.index >= 0 ? ("Edit " + ED.m.name).c_str() : "New Mii");
+    ImVec2 ds = ImGui::GetIO().DisplaySize; float W2 = std::min(ds.x - px(80), px(1760)), left = (ds.x - W2) / 2, top = px(118), bottom = ds.y - px(92);
+    bool parts = mii_parts_present() && mii_render_status().empty();
+    // ---- the tabs and the header's buttons
+    ImGui::SetCursorPos(ImVec2(left, top));
+    ImGui::PushFont(F_SEMI, px(22));
+    for (int i = 0; i < (int)tabs.size(); i++) {
+        bool on = i == ED.tab;
+        ImGui::PushStyleColor(ImGuiCol_Button, v4(on ? C_ACCENT : C_CARD)); ImGui::PushStyleColor(ImGuiCol_Text, v4(on ? IM_COL32(13, 15, 20, 255) : C_TEXT));
+        if (ImGui::Button(tabs[i].name, ImVec2(std::min(px(118), (W2 - px(3 * 156 + 20)) / tabs.size() - px(6)), px(50)))) ed_set_tab(i);
+        ImGui::PopStyleColor(2); ImGui::SameLine(0, px(6));
+    }
+    float bx = left + W2 - px(3 * 150 + 12);
+    ImGui::SetCursorPos(ImVec2(bx, top));
+    if (ImGui::Button("Random (Y)", ImVec2(px(150), px(50)))) { ED.undo.push_back(ED.m.v); Mii r = mii_random(ED.m.name); ED.m.v = r.v; }
+    ImGui::SameLine(0, px(6));
+    ImGui::BeginDisabled(ED.undo.empty());
+    if (ImGui::Button("Undo (X)", ImVec2(px(150), px(50))) && !ED.undo.empty()) { ED.m.v = ED.undo.back(); ED.undo.pop_back(); }
+    ImGui::EndDisabled(); ImGui::SameLine(0, px(6));
+    ImGui::PushStyleColor(ImGuiCol_Button, v4(C_ACCENT)); ImGui::PushStyleColor(ImGuiCol_Text, v4(IM_COL32(13, 15, 20, 255)));
+    if (ImGui::Button("Done (+)", ImVec2(px(150), px(50)))) ed_done();
+    ImGui::PopStyleColor(2); ImGui::PopFont();
+    float y0 = top + px(66), h = bottom - y0;
+    // ---- the live Mii: turned by the right stick or by dragging it
+    float pw = std::min(px(440), W2 * 0.27f), tw = px(450), mw = W2 - pw - tw - px(40);
+    {
+        ImDrawList *bg = ImGui::GetWindowDrawList();
+        ImVec2 a(left, y0), b(left + pw, y0 + std::min(h, pw * 1.25f));
+        bg->AddRectFilled(a, b, C_PANEL, px(18));
+        float rx = ImGui::GetKeyData(ImGuiKey_GamepadRStickRight)->AnalogValue - ImGui::GetKeyData(ImGuiKey_GamepadRStickLeft)->AnalogValue;
+        if (std::fabs(rx) > 0.2f) ED.yaw = std::clamp(ED.yaw + rx * 3.f, -80.f, 80.f);
+        ImGui::SetCursorScreenPos(a); ImGui::InvisibleButton("turn", ImVec2(b.x - a.x, b.y - a.y));
+        if (ImGui::IsItemActivated()) ED.drag_yaw = ED.yaw;
+        if (ImGui::IsItemActive()) ED.yaw = std::clamp(ED.drag_yaw + ImGui::GetMouseDragDelta(0, 0).x * 0.4f, -80.f, 80.f);
+        if (parts) {
+            int yq = (int)std::lround(ED.yaw / 5) * 5;
+            static SDL_Texture *last = nullptr; static std::string last_key;
+            std::string key = "p:" + mii_key(ED.m) + ":" + std::to_string(yq);
+            SDL_Texture *tx = mii_pic(key, ED.m, 512, (float)yq, 1.f, true);
+            if (tx) { last = tx; last_key = key; } else if (last && !g_pics.count(last_key)) last = nullptr;
+            float side = std::min(b.x - a.x, b.y - a.y) - px(20);
+            ImVec2 c((a.x + b.x) / 2, (a.y + b.y) / 2);
+            if (last) bg->AddImage((ImTextureID)(intptr_t)last, ImVec2(c.x - side / 2, c.y - side / 2), ImVec2(c.x + side / 2, c.y + side / 2));
+        } else {
+            draw_mii(bg, ImVec2((a.x + b.x) / 2, a.y + (b.y - a.y) * 0.42f), (b.x - a.x) * 0.28f, ED.m);
+            std::string why = mii_render_status().empty() ? "Your firmware's Mii parts are missing: import your firmware (Settings) to see your Mii as games show it. This is a sketch." : mii_render_status();
+            ImGui::PushFont(F_REG, px(18)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_FAINT));
+            ImGui::SetCursorScreenPos(ImVec2(a.x + px(16), b.y - px(92))); ImGui::PushTextWrapPos(b.x - px(16)); ImGui::TextUnformatted(why.c_str()); ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor(); ImGui::PopFont();
+        }
+        if (parts) text_at(bg, F_REG, 17, ImVec2(a.x + px(16), b.y - px(30)), C_FAINT, "Turn: right stick, or drag");
+    }
+    // ---- the tiles: this Mii with each part of the tab
+    ImGui::SetCursorPos(ImVec2(left + pw + px(20), y0));
+    ImGui::BeginChild("tiles", ImVec2(mw, h), 0, ImGuiWindowFlags_NoBackground);
+    {
+        int cols = std::max(3, (int)(mw / px(150))); float gap = px(10), ts = (mw - px(14) - gap * (cols - 1)) / cols;
+        if (t.groups.empty()) {   // Body: the favourite colour, big
+            section("Favourite colour");
+            ed_palette("favorite_color", PAL_FAVORITE, mw - px(14));
+            if (ED.focus_tile) { ED.focus_tile = false; }
+        }
+        for (auto &g : t.groups) {
+            if (g.label) section(g.label);
+            for (int k = 0; k < g.count; k++) {
+                if (k % cols) ImGui::SameLine(0, gap);
+                ImGui::PushID(g.field); ImGui::PushID(k);
+                bool on = ED.m.get(g.field) == k, current = ed_group() == &g;
+                if (on && current && ED.focus_tile) { ImGui::SetKeyboardFocusHere(); ED.focus_tile = false; g_focus_first = false; }
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                bool pr = ImGui::InvisibleButton("t", ImVec2(ts, ts));
+                bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(), vis = ImGui::IsItemVisible();
+                ImDrawList *dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(p, ImVec2(p.x + ts, p.y + ts), hov ? C_CARD_HI : C_CARD, px(14));
+                if (vis) {
+                    if (parts) {
+                        Mii v = ED.m; v.set(g.field, k);
+                        if (!strcmp(g.field, "mole_type") && k == 1) v.set("mole_scale", std::max(4, v.get("mole_scale")));
+                        SDL_Texture *tx = mii_pic(std::string("t:") + g.field + ":" + mii_key(v) + ":" + std::to_string((int)(g.zoom * 100)), v, 160, 0, g.zoom, false);
+                        if (tx) { dl->PushClipRect(p, ImVec2(p.x + ts, p.y + ts), true); dl->AddImageRounded((ImTextureID)(intptr_t)tx, p, ImVec2(p.x + ts, p.y + ts), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, px(14)); dl->PopClipRect(); }
+                    } else { char n[8]; snprintf(n, sizeof n, "%d", k + 1); ImVec2 q = text_size(F_SEMI, 24, n); text_at(dl, F_SEMI, 24, ImVec2(p.x + (ts - q.x) / 2, p.y + (ts - q.y) / 2), C_DIM, n); }
+                }
+                dl->AddRect(p, ImVec2(p.x + ts, p.y + ts), on ? C_ACCENT : hov ? C_ACCENT_SOFT : IM_COL32(44, 50, 63, 255), px(14), 0, px(on ? 4 : hov ? 3 : 1));
+                if (pr || (ImGui::IsItemFocused() && pad_pressed(ImGuiKey_GamepadFaceDown))) { ED.group = g.field; ed_change(g.field, k); }
+                if (ImGui::IsItemFocused() && ED.group != g.field && t.groups.size() > 1) ED.group = g.field;   // the tools follow the group the cursor is in
+                ImGui::PopID(); ImGui::PopID();
+            }
+        }
+        if (const MiiGroup *g = ed_group()) {
+            const MiiField *f = mii_field_of(g->field);
+            ImGui::Dummy(ImVec2(0, px(6)));
+            ImGui::PushFont(F_REG, px(19)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+            ImGui::Text("%s %d of %d", g->label ? g->label : t.name, ED.m.get(g->field) + 1, f ? f->max - f->min + 1 : g->count);
+            ImGui::PopStyleColor(); ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(0, px(30)));
+    }
+    ImGui::EndChild();
+    // ---- the tools: colour, placing, sizes; Body's name, gender, height and build
+    ImGui::SetCursorPos(ImVec2(left + W2 - tw, y0));
+    ImGui::BeginChild("tools", ImVec2(tw, h), 0, ImGuiWindowFlags_NoBackground);
+    {
+        float w = tw - px(16);
+        const char *color = t.color, *across = t.across, *down = t.down; std::vector<std::array<const char *, 4>> steps = t.steps; std::string title = t.name;
+        if (!strcmp(t.name, "Extras")) { const MiiGroup *g = ed_group(); auto x = mii_extra(g->field); color = x[0]; across = x[1]; down = x[2]; steps.clear(); if (x[3]) steps.push_back({x[3], "Size", "Smaller", "Bigger"}); title = g->label; }
+        ImGui::PushFont(F_DISP, px(28)); ImGui::TextUnformatted(title.c_str()); ImGui::PopFont();
+        std::vector<const char *> resets; if (across) resets.push_back(across); if (down) resets.push_back(down); for (auto &s : steps) resets.push_back(s[0]);
+        if (!resets.empty()) { ImGui::SameLine(w - px(120)); ImGui::PushFont(F_SEMI, px(20));
+            if (ImGui::Button("Reset", ImVec2(px(120), px(40)))) { Mii d = mii_default(0, "x"); ED.undo.push_back(ED.m.v); for (auto r : resets) ED.m.set(r, d.get(r)); }
+            ImGui::PopFont(); }
+        if (!strcmp(t.name, "Body")) {
+            section("Name");
+            ImGui::PushFont(F_SEMI, px(24)); ImGui::SetNextItemWidth(w);
+            if (ImGui::InputTextWithHint("##name", "Name (10 characters)", ED.name, sizeof ED.name)) ED.m.name = mii_clean_name(ED.name);
+            ImGui::PopFont();
+            section("Gender");
+            ImGui::PushFont(F_SEMI, px(22));
+            for (int gsel = 0; gsel < 2; gsel++) {
+                bool on = ED.m.get("gender") == gsel; if (gsel) ImGui::SameLine(0, px(8));
+                ImGui::PushStyleColor(ImGuiCol_Button, v4(on ? C_ACCENT : C_CARD)); ImGui::PushStyleColor(ImGuiCol_Text, v4(on ? IM_COL32(13, 15, 20, 255) : C_TEXT));
+                if (ImGui::Button(gsel ? "Female" : "Male", ImVec2((w - px(8)) / 2, px(50)))) ed_change("gender", gsel);
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::PopFont();
+            for (const char *bf : {"height", "build"}) {
+                section(!strcmp(bf, "height") ? "Height" : "Build");
+                int v = ED.m.get(bf); ImGui::SetNextItemWidth(w); ImGui::PushID(bf);
+                if (ImGui::SliderInt("##s", &v, 0, 127, "")) ED.m.set(bf, v);
+                if (ImGui::IsItemActivated()) ED.undo.push_back(ED.m.v);
+                ImGui::PopID();
+            }
+            if (ED.index >= 0) {
+                section("This Mii");
+                int at = ED.index;
+                if (at > 0) link_row("Make it the first", "The first Mii owns your amiibo and comes first in games", w, [at] { std::swap(g_miis[0], g_miis[at]); miis_save(); ED.index = 0; });
+                if (g_miis.size() < 100) link_row("Duplicate", "A copy to change, as a new Mii", w, [] { Mii c = ED.m; Mii n = mii_default(0, c.name + " 2"); n.v = c.v; mii_edit_open(-1, n); });
+                link_row("Delete", "Removes it from your Miis", w, [at] { confirm("Delete " + g_miis[at].name + "?", "Games will no longer list it.", "Delete", [at] { g_miis.erase(g_miis.begin() + at); miis_save(); back(); }); });
+            }
+        }
+        if (color && strcmp(t.name, "Body")) { section("Colour"); ed_palette(color, t.palette, w); }
+        if (!strcmp(t.name, "Hair")) {
+            ImGui::Dummy(ImVec2(0, px(6)));
+            if (toggle_row("Part on the other side", "The hair's parting flipped", ED.m.get("hair_flip") != 0, w)) ed_change("hair_flip", ED.m.get("hair_flip") ? 0 : 1);
+        }
+        if (across || down) { section("Place"); ed_place(across, down, w); }
+        if (!steps.empty()) section("Size and shape");
+        for (auto &s : steps) ed_stepper(s[0], s[1], s[2], s[3], w);
+        ImGui::Dummy(ImVec2(0, px(30)));
+    }
+    ImGui::EndChild();
+    // ---- the controller
+    bool typing = ImGui::GetIO().WantTextInput;
+    if (!typing) {
+        if (pad_pressed(ImGuiKey_GamepadL1) || pad_pressed(ImGuiKey_PageUp)) ed_set_tab(ED.tab - 1);
+        if (pad_pressed(ImGuiKey_GamepadR1) || pad_pressed(ImGuiKey_PageDown)) ed_set_tab(ED.tab + 1);
+        if (pad_pressed(ImGuiKey_GamepadFaceUp)) { ED.undo.push_back(ED.m.v); Mii r = mii_random(ED.m.name); ED.m.v = r.v; }
+        if (pad_pressed(ImGuiKey_GamepadFaceLeft) && !ED.undo.empty()) { ED.m.v = ED.undo.back(); ED.undo.pop_back(); }
+        if (pad_pressed(ImGuiKey_GamepadStart)) ed_done();
+        if (back_pressed()) ed_leave();
+    }
+    hints({{"L1/R1", "Tab"}, {"A", "Pick"}, {"Y", "Random"}, {"X", "Undo"}, {"+", "Done"}, {"B", "Back"}});
+}
+
 static void screen_miis() {
+    mii_pics_trim();
     if (!g_miis_loaded) { g_miis = mii_load(); g_miis_loaded = true; }
     topbar("Miis");
     ImVec2 ds = ImGui::GetIO().DisplaySize; float w = std::min(ds.x - px(112), px(1240));
@@ -806,9 +1128,9 @@ static void screen_miis() {
                            "default Miis, and the first one is the owner of your amiibo. Up to 100.");
     ImGui::PopTextWrapPos(); ImGui::PopStyleColor(); ImGui::PopFont(); ImGui::Dummy(ImVec2(0, px(8)));
     if (g_miis.size() < 100) {
-        link_row("New Mii", "Starts from one of the console's default Miis", w, [] { g_miis.push_back(mii_default((int)(g_miis.size() % 6), "Mii " + std::to_string(g_miis.size() + 1))); miis_save(); g_mii_at = (int)g_miis.size() - 1; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; });
+        link_row("New Mii", "Starts from one of the console's default Miis", w, [] { mii_edit_open(-1, mii_default((int)(g_miis.size() % 6), "Mii " + std::to_string(g_miis.size() + 1))); });
         focus_here();
-        link_row("Random Mii", "A surprise face to start from", w, [] { g_miis.push_back(mii_random("Mii " + std::to_string(g_miis.size() + 1))); miis_save(); g_mii_at = (int)g_miis.size() - 1; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; });
+        link_row("Random Mii", "A surprise face to start from", w, [] { mii_edit_open(-1, mii_random("Mii " + std::to_string(g_miis.size() + 1))); });
     }
     if (!g_miis.empty()) section("Your Miis");
     for (int i = 0; i < (int)g_miis.size(); i++) {
@@ -818,71 +1140,20 @@ static void screen_miis() {
         bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
         if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
-        dl->PushClipRect(p, ImVec2(p.x + w, p.y + h), true); draw_mii(dl, ImVec2(p.x + px(70), p.y + px(52)), px(40), g_miis[i]); dl->PopClipRect();
+        dl->PushClipRect(p, ImVec2(p.x + w, p.y + h), true);
+        SDL_Texture *pic = mii_parts_present() && mii_render_status().empty() ? mii_pic("l:" + mii_key(g_miis[i]), g_miis[i], 200, 0, 1.f, false) : nullptr;
+        if (pic) dl->AddImage((ImTextureID)(intptr_t)pic, ImVec2(p.x + px(16), p.y + px(4)), ImVec2(p.x + px(118), p.y + px(106)));
+        else draw_mii(dl, ImVec2(p.x + px(70), p.y + px(52)), px(40), g_miis[i]);
+        dl->PopClipRect();
         text_at(dl, F_SEMI, 27, ImVec2(p.x + px(140), p.y + px(22)), C_TEXT, g_miis[i].name.c_str());
         text_at(dl, F_REG, 20, ImVec2(p.x + px(140), p.y + px(62)), C_DIM, i == 0 ? "First: your amiibo's owner. A: edit" : "A: edit");
-        if (pressed) { g_mii_at = i; g_mii_section = "Profile"; go(Screen::MiiEdit); g_focus_first = true; }
+        if (pressed) { g_mii_at = i; mii_edit_open(i, g_miis[i]); }
         ImGui::PopID();
     }
     ImGui::Dummy(ImVec2(0, px(40)));
     ImGui::EndChild();
     if (back_pressed()) back();
     hints({{"A", "Open"}, {"B", "Back"}});
-}
-
-static void screen_mii_edit() {
-    if (g_mii_at < 0 || g_mii_at >= (int)g_miis.size()) { back(); return; }
-    Mii &m = g_miis[g_mii_at];
-    topbar(("Mii · " + m.name).c_str());
-    ImVec2 ds = ImGui::GetIO().DisplaySize; float W2 = std::min(ds.x - px(112), px(1500));
-    float left = (ds.x - W2) / 2, pw = px(420), w = W2 - pw - px(30);
-    // the picture and the sections
-    ImDrawList *bg = ImGui::GetWindowDrawList();
-    ImVec2 pa(left, px(124)), pb(left + pw, px(124) + px(420));
-    bg->AddRectFilled(pa, pb, C_PANEL, px(18));
-    draw_mii(bg, ImVec2(left + pw / 2, px(124) + px(180)), px(120), m);
-    text_at(bg, F_REG, 17, ImVec2(left + px(18), px(124) + px(392)), C_FAINT, "A sketch from its numbers (not the game's 3D look)");
-    static const char *const sections[] = {"Profile", "Face", "Hair", "Eyes", "Eyebrows", "Nose", "Mouth", "Facial hair", "Glasses", "Mole"};
-    ImGui::SetCursorPos(ImVec2(left, px(124) + px(440)));
-    ImGui::BeginChild("msec", ImVec2(pw, ds.y - px(124) - px(440) - px(100)), 0, ImGuiWindowFlags_NoBackground);
-    for (int si = 0; si < 10; si++) {
-        const char *sct = sections[si]; bool on = g_mii_section == sct;
-        ImGui::PushStyleColor(ImGuiCol_Button, v4(on ? C_ACCENT : C_CARD)); ImGui::PushStyleColor(ImGuiCol_Text, v4(on ? IM_COL32(13, 15, 20, 255) : C_TEXT));
-        ImGui::PushFont(F_SEMI, px(22));
-        if (ImGui::Button(sct, ImVec2(pw / 2 - px(6), px(52)))) { g_mii_section = sct; }
-        ImGui::PopFont(); ImGui::PopStyleColor(2);
-        if (si % 2 == 0) ImGui::SameLine();
-    }
-    ImGui::EndChild();
-    // the fields of the section
-    ImGui::SetCursorPos(ImVec2(left + pw + px(30), px(124)));
-    ImGui::BeginChild("mfields", ImVec2(w + px(20), ds.y - px(124) - px(100)), 0, ImGuiWindowFlags_NoBackground);
-    w -= px(4);
-    bool changed = false;
-    if (g_mii_section == "Profile") {
-        ImGui::PushFont(F_SEMI, px(24)); static char nb[64]; static int nb_for = -1;
-        if (nb_for != g_mii_at) { snprintf(nb, sizeof nb, "%s", m.name.c_str()); nb_for = g_mii_at; }
-        ImGui::SetNextItemWidth(w);
-        if (ImGui::InputTextWithHint("##name", "Name (10 characters)", nb, sizeof nb)) { m.name = mii_clean_name(nb); changed = true; }
-        ImGui::PopFont();
-        focus_here();
-    }
-    for (auto &f : mii_fields()) if (g_mii_section == f.section) { if (num_row(f, m, w)) changed = true; focus_here(); }
-    if (g_mii_section == "Profile") {
-        section("This Mii");
-        int at = g_mii_at;
-        if (at > 0) link_row("Make it the first", "The first Mii owns your amiibo and comes first in games", w, [at] { std::swap(g_miis[0], g_miis[at]); g_mii_at = 0; miis_save(); });
-        if (g_miis.size() < 100) link_row("Duplicate", "A copy to change", w, [at] { Mii c = g_miis[at]; Mii n = mii_default(0, c.name + " 2"); n.v = c.v; g_miis.push_back(n); miis_save(); g_mii_at = (int)g_miis.size() - 1; });
-        link_row("Delete", "Removes it from your Miis", w, [at] { confirm("Delete " + g_miis[at].name + "?", "Games will no longer list it.", "Delete", [at] { g_miis.erase(g_miis.begin() + at); miis_save(); g_mii_at = -1; back(); }); });
-    }
-    ImGui::Dummy(ImVec2(0, px(40)));
-    ImGui::EndChild();
-    if (changed) miis_save();
-    bool typing = ImGui::GetIO().WantTextInput;
-    if (!typing && (pad_pressed(ImGuiKey_GamepadL2) || pad_pressed(ImGuiKey_PageUp))) { for (int i = 0; i < 10; i++) if (g_mii_section == sections[i]) { g_mii_section = sections[(i + 9) % 10]; break; } g_focus_first = true; }
-    else if (!typing && (pad_pressed(ImGuiKey_GamepadR2) || pad_pressed(ImGuiKey_PageDown))) { for (int i = 0; i < 10; i++) if (g_mii_section == sections[i]) { g_mii_section = sections[(i + 1) % 10]; break; } g_focus_first = true; }
-    if (!typing && back_pressed()) back();
-    hints({{"L2", "Part"}, {"R2", "Part"}, {"<>", "Change"}, {"B", "Done"}});
 }
 
 // ---------- amiibo (a game's settings › amiibo): the player's own, added from the list or from .bin dumps ----------
@@ -1208,7 +1479,8 @@ int main(int argc, char **argv) {
         if (sc && !strcmp(sc, "setup")) { g_stack.clear(); go(Screen::Setup); }
         if (sc && !strcmp(sc, "miis")) go(Screen::Miis);
         if (sc && !strcmp(sc, "miiedit")) { g_miis = mii_load(); g_miis_loaded = true; if (g_miis.empty()) { g_miis.push_back(mii_default(0, "Christian")); g_miis.push_back(mii_random("Rex")); } g_mii_at = 0;
-                                            if (getenv("PNL_DEMO_SECTION")) g_mii_section = getenv("PNL_DEMO_SECTION"); go(Screen::MiiEdit); }
+                                            mii_edit_open(0, g_miis[0]);
+                                            if (const char *ts = getenv("PNL_DEMO_SECTION")) for (int i = 0; i < (int)mii_tabs().size(); i++) if (!strcmp(mii_tabs()[i].name, ts)) ed_set_tab(i); }
         if (sc && !strcmp(sc, "amiibo")) { g_amiibo_tid = "01006B601380E000"; for (auto &gg : LIB.games) if (gg.tid == "01006B601380E000") g_amiibo_tid = gg.tid; LIB.games[0].tid = g_amiibo_tid; go(Screen::Amiibo); }
         if (sc && !strcmp(sc, "amiiboadd")) { g_amiibo_tid = LIB.games[0].tid = "01006B601380E000"; go(Screen::AmiiboAdd); }
         if (sc && !strcmp(sc, "browser")) browse("Choose your games folder", "/usr", true, {}, [](const std::string &) {});
