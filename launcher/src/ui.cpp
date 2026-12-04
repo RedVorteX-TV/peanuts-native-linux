@@ -738,8 +738,8 @@ static void screen_settings() {
       if (choice_row("Game language", "Games lacking it use the closest one they have", opts, v, w)) C.set("language", v); }
     { std::string v = C.get("quit_combo", "1");
       if (choice_row("Quit a game", "Hold these buttons for 1.5 seconds while playing to close the game", {{"1", "Select + Start"}, {"2", "L + R + Select + Start"}, {"3", "L3 + R3"}, {"0", "Off"}}, v, w)) C.set("quit_combo", v); }
-    if (toggle_row("Max clocks while playing", clocks_helper_installed() ? "CPU and GPU held at their highest speed while a game runs" : "Needs a one-time setup with your password (below)", C.on("max_clocks", true), w)) C.set("max_clocks", C.on("max_clocks", true) ? "0" : "1");
-    if (!clocks_helper_installed()) link_row("Set up max clocks", "Installs a small helper so no password is asked each time", w, [] {
+    if (toggle_row("Max clocks while playing", clocks_armada() ? "ArmadaOS's Performance profile while a game runs, your own profile back after" : clocks_helper_installed() ? "CPU and GPU held at their highest speed while a game runs" : "Needs a one-time setup with your password (below)", C.on("max_clocks", true), w)) C.set("max_clocks", C.on("max_clocks", true) ? "0" : "1");
+    if (!clocks_ready()) link_row("Set up max clocks", "Installs a small helper so no password is asked each time", w, [] {
         std::string inst = clocks_installer_path(); std::string out; const char *user = getenv("USER");
         int rc = run_capture({"pkexec", "env", std::string("PN_USER=") + (user ? user : ""), "sh", inst}, {}, out);
         if (rc == 0 && clocks_helper_installed()) message("Max clocks are set up", "Games now run with the CPU and GPU at full speed. You can turn it off here or per game.");

@@ -539,7 +539,36 @@ std::string clocks_installer_path() {
     std::string dst = P.data + "/install-max-clocks.sh";
     write_file(dst, src); chmod(dst.c_str(), 0755); return dst;
 }
+// ArmadaOS: its power daemon (armada-powerd, org.armada.Power on the system bus) caps the CPU in its Eco and Balanced profiles (on an AYN Odin 3, SM8750:
+// 1.79/1.96 GHz in Eco, 2.23/2.25 GHz in Balanced, of 3.53/4.09 GHz) and the GPU in Eco, and puts the caps back over anything the pn-clocks helper writes.
+// Its Performance profile lifts them, and a user may set it without a password. So while a game plays the profile is Performance, and the one the player
+// had comes back when it ends (kept in a file too, so a launcher that died mid-game still gives it back next time). Kirby and the Forgotten Land went from
+// 26-30 fps to 41-46 fps on the Odin 3 with it
+static const char *ARMADA_POWER[] = {"org.armada.Power", "/org/armada/Power", "org.armada.Power1", "Profile"};   // service, object, interface, property
+static std::string armada_profile() {
+    std::string out;
+    if (run_capture({"busctl", "--system", "get-property", ARMADA_POWER[0], ARMADA_POWER[1], ARMADA_POWER[2], ARMADA_POWER[3]}, {}, out) != 0) return "";
+    size_t a = out.find('"'), b = a == std::string::npos ? a : out.find('"', a + 1);   // s "Eco"
+    return b == std::string::npos ? "" : out.substr(a + 1, b - a - 1);
+}
+static bool armada_profile_set(const std::string &p) {
+    std::string out;
+    return run_capture({"busctl", "--system", "set-property", ARMADA_POWER[0], ARMADA_POWER[1], ARMADA_POWER[2], ARMADA_POWER[3], "s", p}, {}, out) == 0;
+}
+bool clocks_armada() { static int has = -1; if (has < 0) has = !armada_profile().empty(); return has == 1; }
+bool clocks_ready() { return clocks_helper_installed() || clocks_armada(); }
 void clocks(bool on) {
+    if (clocks_armada()) {
+        std::string saved = P.cache + "/armada-power-profile";
+        if (on) {
+            std::string cur = armada_profile();
+            if (!cur.empty() && cur != "Performance" && !is_file(saved)) write_file(saved, cur + "\n");
+            armada_profile_set("Performance");
+        } else if (is_file(saved)) {
+            std::string was = trim(read_file(saved));
+            if (!was.empty() && armada_profile_set(was)) unlink(saved.c_str());
+        }
+    }
     if (!clocks_helper_installed()) return;
     std::string out; run_capture({"sudo", "-n", CLOCKS_HELPER, on ? "on" : "off"}, {}, out);
 }

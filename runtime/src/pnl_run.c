@@ -293,6 +293,18 @@ int main(int argc, char **argv) {
 
     SDL_SetHint(SDL_HINT_APP_NAME, "Peanuts Native");
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");
+    // PipeWire runs the whole graph at its quantum, and a system's clock.min-quantum (1024 on ArmadaOS: 99-armada-buffers.conf) wins over the 5 ms period asked
+    // above: SDL then takes 1024 frames a cycle as four 256-frame callbacks back to back, three of them finding nothing queued (Sparking! ZERO keeps ~1.5 blocks):
+    // 1500 underruns in every 2000 callbacks, broken-up sound. A forced quantum is not held to min-quantum, so the graph runs at the period while the game plays
+    // (0 underruns on an AYN Odin 3). PNL_AUDIO_FORCE_QUANTUM=0 leaves PipeWire alone; a PIPEWIRE_QUANTUM already set is kept
+    {
+        const char *f = getenv("PNL_AUDIO_FORCE_QUANTUM");
+        if (!(f && f[0] == '0') && !getenv("PIPEWIRE_QUANTUM")) {
+            const char *e = getenv("PNL_AUDIO_FRAMES"); int want = e && atoi(e) >= 32 ? atoi(e) : 256;
+            char q[32]; snprintf(q, sizeof q, "%d/48000", want); setenv("PIPEWIRE_QUANTUM", q, 0);
+            note("audio: PIPEWIRE_QUANTUM=%s (PNL_AUDIO_FORCE_QUANTUM=0 to leave the system's quantum)", q);
+        }
+    }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
