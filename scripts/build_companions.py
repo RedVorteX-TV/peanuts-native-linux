@@ -33,6 +33,29 @@ def build_ids(pkg_dir: Path):
     return ids or []
 
 
+def module_dirs(repo: Path):
+    """The folder (relative to the modules' build folder) each package's reader module is built into, by package folder name: the release script names a
+    package's module variable (TOTK_PURAHPAD_LINUX_SO), its header names that variable's CMake target (dsmod-totk-purahpad), and CMakeLists may put a
+    target's library in a folder of its own (LIBRARY_OUTPUT_DIRECTORY .../totk-purahpad) when two share a title ID and so a file name"""
+    script = (repo / 'tools' / 'build_release.sh').read_text(encoding='utf-8')
+    cm = (repo / 'native' / 'modules' / 'CMakeLists.txt').read_text(encoding='utf-8')
+    target_dir = {m.group(1): m.group(2) for m in re.finditer(r'set_target_properties\((dsmod-[a-z0-9-]+) PROPERTIES\s+LIBRARY_OUTPUT_DIRECTORY\s+"\$\{CMAKE_CURRENT_BINARY_DIR\}/([^"]+)"', cm)}
+    var_target, lines = {}, script.splitlines()
+    for i, l in enumerate(lines):
+        m = re.match(r'#\s+([A-Z0-9_]+)_LINUX_SO\b', l)
+        if not m: continue
+        t = re.search(r'\((dsmod-[a-z0-9-]+)', l) or (re.search(r'\((dsmod-[a-z0-9-]+)', lines[i + 1]) if i + 1 < len(lines) else None)
+        if t: var_target[m.group(1)] = t.group(1)
+    out = {}
+    for line in script.replace('\\\n', ' ').splitlines():
+        s = line.strip()
+        if not s.startswith('pkg ') or s.startswith('pkg()'): continue
+        d = shlex.split(s)[1] if len(shlex.split(s)) > 1 else ''
+        v = re.search(r'linux-x86_64=\$\{?([A-Z0-9_]+)_LINUX_SO', s)
+        if d and v and v.group(1) in var_target: out[d] = target_dir.get(var_target[v.group(1)], '')
+    return out
+
+
 def main():
     repo, mods, out = (Path(a).resolve() for a in sys.argv[1:4])
     sys.path.insert(0, str(repo / 'tools'))
@@ -63,6 +86,14 @@ def main():
         pj = json.loads((p / 'package.json').read_text(encoding='utf-8'))
         jobs[p.name] = (pj.get('version', '1.0.0'), bool(pj.get('requires_module') or pj.get('module')),
                         {'build_ids': (pj.get('module') or {}).get('build_ids') or build_ids(p), 'min_runtime': pj.get('min_runtime'), 'title_id': pj.get('title_id'), 'name': pj.get('name')})
+    mdirs = module_dirs(repo)
+    # More than one package for a title (Tears of the Kingdom and its Purah Pad edition): the first in name order whose name the others extend is the
+    # title's default (<out>/<title id>); each other goes to <out>/<title id>.variants/<package> and the launcher picks by the game's build ID
+    by_tid = {}
+    for d, (version, has_module, args) in jobs.items():
+        man = json.loads((repo / 'packages' / d / 'dualscreen' / 'manifest.json').read_text(encoding='utf-8'))
+        by_tid.setdefault((args['title_id'] or man.get('title_id') or '').upper(), []).append(d)
+    primary = {tid: sorted(ds, key=lambda x: (len(x), x))[0] for tid, ds in by_tid.items()}
     made, skipped = [], []
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -74,10 +105,11 @@ def main():
                 skipped.append(f'{d}: needs companion runtime {args["min_runtime"]}'); continue
             modules = []
             if has_module or man.get('requires_module'):
-                so = mods / f'{tid}.so'
+                sub = mdirs.get(d, '')
+                so = mods / sub / f'{tid}.so'
                 if not so.is_file():
-                    skipped.append(f'{d}: its reader module ({tid}.so) did not build'); continue
-                stripped = tmp / 'so' / f'{tid}.so'; stripped.parent.mkdir(exist_ok=True)
+                    skipped.append(f'{d}: its reader module ({sub + "/" if sub else ""}{tid}.so) did not build'); continue
+                stripped = tmp / 'so' / d / f'{tid}.so'; stripped.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(so, stripped)
                 subprocess.run([strip, '--strip-all', str(stripped)], check=True)
                 modules = [f'{PLATFORM}={stripped}']
@@ -86,11 +118,11 @@ def main():
                                       module_build_ids=args['build_ids'] or None, min_runtime=args['min_runtime'])
             except bdp.PackageError as e:
                 skipped.append(f'{d}: {e}'); continue
-            dst = out / tid
+            dst = out / tid if primary.get(tid) == d else out / f'{tid}.variants' / d
             shutil.rmtree(dst, ignore_errors=True)
             with zipfile.ZipFile(z) as zf: zf.extractall(dst)
             pj = json.loads((dst / 'package.json').read_text(encoding='utf-8'))
-            made.append(f'{tid}  {pj["name"]} {pj["version"]}' + ('  (module)' if modules else ''))
+            made.append(f'{tid}  {pj["name"]} {pj["version"]}' + ('  (module' + (f' {mdirs[d]}/' if mdirs.get(d) else '') + ')' if modules else '') + ('' if primary.get(tid) == d else '  (variant)'))
     print(f'{len(made)} companion packages:'); print('\n'.join('  ' + m for m in made))
     if skipped: print(f'{len(skipped)} left out:'); print('\n'.join('  ' + s for s in skipped))
 

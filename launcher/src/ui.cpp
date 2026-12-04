@@ -428,7 +428,7 @@ static void screen_game() {
     if (g.cat) {
         info_row("Supported", g.supported_versions().empty() ? "base game" : "update " + g.supported_versions());
         info_row("Builds with", version_label(g, g.version) + (g.version_supported ? "" : "  (not a supported update: it may not work)"), g.version_supported ? C_TEXT : C_WARN);
-        { std::string lab = companion_label(g.tid);
+        { std::string lab = companion_label(g);
           if (!lab.empty()) info_row("Bottom screen", C.game(g.tid, "bottom_screen", "1") == "1" ? lab : lab + " (off in Game settings)", C.game(g.tid, "bottom_screen", "1") == "1" ? C_OK : C_DIM);
           else if (g.cat->companion) info_row("Bottom screen", "Has an Eden Duo companion that is not bundled yet: import its .dsmod.zip in Game settings", C_DIM); }
     } else info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page.", C_DIM);
@@ -980,7 +980,7 @@ static void screen_game_settings() {
     { std::string v = gv("crt", "0");
       if (choice_row("CRT filter", "An old TV's scanlines, a handheld's dots or an LCD's stripes over the picture", {{"0", "Off"}, {"1", "Scanlines"}, {"2", "CRT"}, {"3", "Curved CRT"}, {"4", "Dot matrix"}, {"5", "LCD3x"}}, v, w)) C.set(key("crt"), v); }
     if (toggle_row("Max clocks while playing", nullptr, gv("max_clocks", "1") == "1", w)) C.set(key("max_clocks"), gv("max_clocks", "1") == "1" ? "0" : "1");
-    { std::string lab = companion_label(g.tid);
+    { std::string lab = companion_label(g);
       std::string d = lab.empty() ? "No companion package for this game yet (import one below)" : lab + ", on the Thor's bottom screen";
       if (toggle_row("Bottom screen companion", d.c_str(), gv("bottom_screen", "1") == "1", w)) C.set(key("bottom_screen"), gv("bottom_screen", "1") == "1" ? "0" : "1");
       if (gv("bottom_screen", "1") == "1" && toggle_row("Fast companion", "Reads the game's memory directly: a smooth bottom screen. Turn off if the game crashes only with it on", gv("companion_fast", "1") == "1", w)) C.set(key("companion_fast"), gv("companion_fast", "1") == "1" ? "0" : "1");
@@ -991,7 +991,16 @@ static void screen_game_settings() {
               std::string why; std::string got = companion_import(p, why);
               if (got.empty()) message("Not imported", why);
               else if (got != tid) message("Imported for another game", "That package is for title " + got + ", not this game. It is kept and used when you play that game.");
-              else message("Companion imported", companion_label(tid) + " is used on the bottom screen from the next time you play."); }); }); }
+              else { Game gg; C.set(tid + ".companion_pick", "");   // a new import: automatic again, so the import is used when it fits
+                     std::string lab = find_game(tid, gg) ? companion_label(gg) : "It";
+                     message("Companion imported", lab + " is used on the bottom screen from the next time you play."); } }); });
+      { auto cs = companion_choices(g);
+        if (cs.size() > 1) {
+            std::vector<std::pair<std::string, std::string>> opts = {{"", "Automatic"}};
+            for (auto &c : cs) opts.push_back({c.key, c.name + (c.key == "imported" ? " (imported)" : "") + (c.fits ? "" : " (other update)")});
+            std::string v = gv("companion_pick", "");
+            if (choice_row("Companion package", "This game has more than one. Automatic: your imported one, else the one made for your update", opts, v, w)) C.set(key("companion_pick"), v);
+        } } }
     { std::string tid = g.tid; bool fits = !amiibo_fitting(tid).empty();
       link_row("amiibo", std::string(amiibo_on(tid) ? "On" : "Off") + (fits ? " · this game uses amiibo" : "") + " · your amiibo and the stand", w, [tid] { g_amiibo_tid = tid; go(Screen::Amiibo); g_focus_first = true; }); }
     if (toggle_row("Background shader builds", nullptr, gv("pso_async", "1") == "1", w)) C.set(key("pso_async"), gv("pso_async", "1") == "1" ? "0" : "1");

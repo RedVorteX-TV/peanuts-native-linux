@@ -156,8 +156,11 @@ void clocks(bool on);
 
 // ---------- The bottom screen (Eden Duo companion packages) ----------
 // The package for a game: one you imported (<data>/companions/<title id>) wins over the one in this AppImage (<share>/companions/<title id>). Empty: none
-std::string companion_source(const std::string &tid);
-std::string companion_label(const std::string &tid);   // "Persona 5 Royal companion 1.2.0 (imported)" and so on
+struct CompanionChoice { std::string key, dir, name, version; bool converted = false, fits = true; };
+std::vector<CompanionChoice> companion_choices(const Game &g);   // imported, bundled, bundled variants
+std::string game_main_build(const Game &g);
+std::string companion_source(const Game &g);
+std::string companion_label(const Game &g);   // "Persona 5 Royal companion 1.2.0 (imported)" and so on
 // Puts the package where the game's host looks (builds/<id>/<id>-work/peanuts/DualScreen-<id>), when it is missing or different. false: no package
 bool companion_install(const Game &g, std::string *why = nullptr);
 // A .dsmod.zip from the Eden Duo companions releases: checked and unpacked into <data>/companions/<its title id>. Returns the title id, or "" with why

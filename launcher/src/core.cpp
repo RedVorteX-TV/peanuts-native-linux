@@ -622,26 +622,72 @@ static std::string json_str(const std::string &j, const std::string &key) {   //
     std::string out; for (size_t i = k + 1; i < j.size() && j[i] != '"'; i++) { if (j[i] == '\\' && i + 1 < j.size()) i++; out += j[i]; }
     return out;
 }
-std::string companion_source(const std::string &tid) {
-    std::string imp = P.data + "/companions/" + tid, bun = P.share + "/companions/" + tid;
-    auto ok = [](const std::string &d) { return is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json"); };
-    // an imported package whose module was converted from Android's gives way to a bundled one with a real Linux module
-    if (ok(imp) && ok(bun) && read_file(imp + "/dualscreen/manifest.json").find("\"converted_from\"") != std::string::npos) return bun;
-    if (ok(imp)) return imp;
-    if (ok(bun)) return bun;
+// The game's main build ID, from its build (pack.tsv's "build	main=<id>"), upper case; "" when not built
+std::string game_main_build(const Game &g) {
+    if (g.pack_dir.empty()) return "";
+    for (auto &l : split(read_file(g.pack_dir + "/pack.tsv"), '\n')) if (l.rfind("build\tmain=", 0) == 0) { std::string v = trim(l.substr(11)); for (auto &c : v) c = (char)toupper((unsigned char)c); return v; }
     return "";
 }
-std::string companion_label(const std::string &tid) {
-    std::string src = companion_source(tid); if (src.empty()) return "";
-    std::string pj = read_file(src + "/package.json");
-    std::string name = json_str(pj, "display_name"); if (name.empty()) name = json_str(pj, "name");
-    std::string ver = json_str(pj, "version");
-    std::string l = name.empty() ? "Companion" : name; if (!ver.empty()) l += " " + ver;
-    if (src.rfind(P.data, 0) == 0) l += " (imported)";
+// The companion packages a game can use: the imported one (Game settings › Import), the bundled one, and the bundled variants (another package for the same title,
+// <bundled>.variants/<package>: Tears of the Kingdom's companion and its Purah Pad edition). key: "imported", "bundled", "variant:<package>"
+std::vector<CompanionChoice> companion_choices(const Game &g) {
+    std::vector<CompanionChoice> r;
+    auto ok = [](const std::string &d) { return is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json"); };
+    std::string build = game_main_build(g);
+    auto add = [&](const std::string &key, const std::string &dir) {
+        if (!ok(dir)) return;
+        CompanionChoice c; c.key = key; c.dir = dir;
+        std::string pj = read_file(dir + "/package.json"), man = read_file(dir + "/dualscreen/manifest.json");
+        c.name = json_str(pj, "display_name"); if (c.name.empty()) c.name = json_str(pj, "name"); if (c.name.empty()) c.name = "Companion";
+        c.version = json_str(pj, "version");
+        c.converted = man.find("\"converted_from\"") != std::string::npos;
+        // the builds its reader module takes (manifest module.build_ids): fits when it lists none, the game's build is unknown, or one matches the first 16 digits
+        std::vector<std::string> ids; size_t k = man.find("\"build_ids\"");
+        if (k != std::string::npos) { size_t e = man.find(']', k); std::string list = man.substr(k, e == std::string::npos ? std::string::npos : e - k);
+            for (size_t q = list.find('"', 11); q != std::string::npos; q = list.find('"', q + 1)) { size_t q2 = list.find('"', q + 1); if (q2 == std::string::npos) break; ids.push_back(list.substr(q + 1, q2 - q - 1)); q = q2; } }
+        c.fits = ids.empty() || build.size() < 16;
+        for (auto id : ids) { for (auto &ch : id) ch = (char)toupper((unsigned char)ch); if (id.size() >= 16 && build.size() >= 16 && id.compare(0, 16, build, 0, 16) == 0) c.fits = true; }
+        r.push_back(c);
+    };
+    add("imported", P.data + "/companions/" + g.tid);
+    std::string bun = P.share + "/companions/" + g.tid;
+    add("bundled", bun);
+    if (DIR *d = opendir((bun + ".variants").c_str())) {
+        std::vector<std::string> names; while (struct dirent *e = readdir(d)) if (e->d_name[0] != '.') names.push_back(e->d_name);
+        closedir(d); std::sort(names.begin(), names.end());
+        for (auto &n : names) add("variant:" + n, bun + ".variants/" + n);
+    }
+    return r;
+}
+// The one the next start uses: the player's pick (Game settings › Companion package), else automatic: the imported one when it fits the game's build (an import is the
+// player's choice; issue #4: the bundled Purah Pad edition was used over an imported Tears of the Kingdom companion), unless it is an Android module converted here and a
+// bundled package of the same name, with a real Linux module, fits too; then the bundled one, then a bundled variant that fits; then anything there is
+static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs) {
+    std::string want = C.game(g.tid, "companion_pick", "");
+    for (size_t i = 0; i < cs.size(); i++) if (!want.empty() && cs[i].key == want) return (int)i;
+    int imp = -1; for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "imported") imp = (int)i;
+    if (imp >= 0 && cs[imp].fits) {
+        if (cs[imp].converted) for (size_t i = 0; i < cs.size(); i++) if ((int)i != imp && cs[i].fits && cs[i].name == cs[imp].name) return (int)i;
+        return imp;
+    }
+    for (size_t i = 0; i < cs.size(); i++) if (cs[i].key != "imported" && cs[i].fits) return (int)i;
+    for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "bundled") return (int)i;
+    return cs.empty() ? -1 : 0;
+}
+std::string companion_source(const Game &g) {
+    auto cs = companion_choices(g); int i = companion_pick(g, cs);
+    return i < 0 ? "" : cs[i].dir;
+}
+std::string companion_label(const Game &g) {
+    auto cs = companion_choices(g); int i = companion_pick(g, cs);
+    if (i < 0) return "";
+    std::string l = cs[i].name; if (!cs[i].version.empty()) l += " " + cs[i].version;
+    if (cs[i].key == "imported") l += " (imported)";
+    if (!cs[i].fits) l += " (made for another update of the game)";
     return l;
 }
 bool companion_install(const Game &g, std::string *why) {
-    std::string src = companion_source(g.tid);
+    std::string src = companion_source(g);
     if (src.empty()) { if (why) *why = "no companion package for this game"; return false; }
     std::string root = g.build_dir + "/" + g.tid + "-work/peanuts", dst = root + "/DualScreen-" + g.tid;
     std::string stamp = src + "\n" + read_file(src + "/package.json") + read_file(src + "/dualscreen/manifest.json");
