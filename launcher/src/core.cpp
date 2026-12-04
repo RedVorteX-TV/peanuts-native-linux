@@ -584,6 +584,13 @@ std::string game_language(const std::string &tid) {
     return v.empty() ? "system" : v;
 }
 
+// Uncached GPU memory (DM_VK_GUEST_UNCACHED=1) by default only where the cached type showed stale data on Turnip + mainline msm
+std::string guest_uncached_default(const std::string &tid) {
+    return tid == "01003D200BAA2000"     // Mystery Dungeon DX: posed models (spikes) and text torn, the GPU reading the game's pools stale
+        || tid == "01006B601380E000"     // Kirby's Return to Dream Land Deluxe: its shader programs' control sections read as garbage, then a crash
+        ? "1" : "0";
+}
+
 pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
@@ -618,15 +625,15 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // Pokémon fine; DM_VK_GPL=0 fixed it on the Thor). Whole pipelines instead, on Linux by default; "DM_VK_GPL=1" in a game's extra environment turns them back on
     env.push_back("DM_VK_GPL=0");
     // The game's GPU pools in CPU-cached memory, as on Android. Uncached memory (DM_VK_GUEST_UNCACHED=1) only for the games that showed stale data with the
-    // cached type on Turnip + mainline msm (list below): for every game it made each CPU read of the game's pools go to RAM, and CPU-bound games lost a third to
+    // cached type on Turnip + mainline msm (guest_uncached_default): for every game it made each CPU read of the game's pools go to RAM, and CPU-bound games lost a third to
     // more than half their frame rate (Odin 3, Eco profile: Kirby and the Forgotten Land 26.5 -> 60 fps, ASTRAL CHAIN 38 -> 60, same scene).
-    // "DM_VK_GUEST_UNCACHED=1" in a game's extra environment turns it on for that game
+    // Game settings › Uncached GPU memory turns it on or off for each game (on by default only for the games in guest_uncached_default); a
+    // "DM_VK_GUEST_UNCACHED" line in a game's extra environment comes later and wins
+    if (C.game(g.tid, "guest_uncached", guest_uncached_default(g.tid)) == "1") env.push_back("DM_VK_GUEST_UNCACHED=1");
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
     static const std::pair<const char *, const char *> game_env[] = {
         {"01003D200BAA2000", "DM_VK_POOL_FB=0"},   // Mystery Dungeon DX: menu art, the "!" emote and the sky scrambled with the texture pool reads on
         {"01003D200BAA2000", "DM_VK_CS_ASYNC=0"},  // Mystery Dungeon DX: models burst into spikes now and then with compute work (skinning) run beside the draws
-        {"01003D200BAA2000", "DM_VK_GUEST_UNCACHED=1"},   // Mystery Dungeon DX: posed models (spikes) and text torn, the GPU reading the game's pools stale
-        {"01006B601380E000", "DM_VK_GUEST_UNCACHED=1"},   // Kirby's Return to Dream Land Deluxe: its shader programs' control sections read as garbage, then a crash
     };
     for (auto &ge : game_env) if (g.tid == ge.first) env.push_back(ge.second);
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));

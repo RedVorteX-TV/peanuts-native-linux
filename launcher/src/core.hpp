@@ -159,6 +159,7 @@ std::string fps_choice(const std::string &tid);
 void fps_choice_set(const std::string &tid, const std::string &v);
 const FpsCaps &fps_caps(const std::string &tid);
 extern int g_display_hz;
+std::string guest_uncached_default(const std::string &tid);   // "1" for the games that start with uncached GPU memory (Game settings › Uncached GPU memory)
 std::string game_language(const std::string &tid);
 pid_t play_start(const Game &g, std::string &log_path, std::string &error);
 bool play_poll(pid_t pid, int &rc);   // true once it has ended
