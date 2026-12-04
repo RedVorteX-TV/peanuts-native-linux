@@ -145,8 +145,6 @@ std::shared_ptr<Job> prepare_engine_job();        // copies the engine (first st
 std::shared_ptr<Job> extract_fonts_job(const std::string &firmware);
 std::vector<std::string> detect_keys();           // prod.keys of emulators already on this system
 bool clocks_helper_installed();
-bool clocks_armada();                             // ArmadaOS's power daemon is there: max clocks = its Performance profile, no setup
-bool clocks_ready();                              // max clocks can work: the helper is installed or ArmadaOS's daemon is there
 std::string clocks_installer_path();              // writes the one-time installer script and returns its path
 
 // ---------- Build and play ----------
