@@ -583,6 +583,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
+    env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
     env.push_back("PNL_COMPANION_WRITES=" + C.game(g.tid, "companion_writes", "1"));   // off: the companion's writes are logged, not made (game settings)
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
