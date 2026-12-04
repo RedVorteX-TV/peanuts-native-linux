@@ -22,7 +22,7 @@
       An Eden Duo companion package, checked and unpacked into <companions folder>/<title id>/. Prints "title_id=<id>" and "name=<text>".
       A package whose module is built only for Android (android-arm64-v8a) gets a linux-aarch64 copy that runs on libpnl_bionic.so ("converted=...").
 """
-import json, os, struct, sys
+import json, os, shutil, struct, sys
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent
@@ -506,6 +506,143 @@ def import_dsmod(zpath, dest_root):
     print(f'name={pj.get("name", "")}')
 
 
+# ---------- saves: from and to Eden (and its relatives), as zips, and the backups made before each import ----------
+# Eden keeps a game's save in <eden data>/nand/user/save/0000000000000000/<user ID, 32 hex>/<title ID>/: the files the game wrote, as they are, the same files
+# Peanuts' DM_SAVE folder holds. The all-zero user ID holds a game's device save (Peanuts: <save>_device). Ryujinx keeps saves another way and is not read.
+SAVE_EMUS = ('eden', 'citron', 'sudachi', 'suyu', 'yuzu', 'torzu')
+
+def _emu_roots():
+    home = Path.home(); out = []
+    for e in SAVE_EMUS:
+        out.append((e, home / '.local/share' / e))
+        for v in (home / '.var/app').glob(f'*{e}*') if (home / '.var/app').is_dir() else []:
+            out.append((e + ' (Flatpak)', v / 'data' / e))
+    extra = os.environ.get('PNL_EDEN_DIRS', '')
+    for d in extra.split(':'):
+        if d: out.append(('custom', Path(d)))
+    for media in (Path('/run/media'), Path('/var/media'), Path('/media')):   # an Eden folder kept on an SD card ("user" beside a portable AppImage)
+        if media.is_dir():
+            for u in list(media.glob('*/*/user')) + list(media.glob('*/user')) + list(media.glob('*/*/*/user')):
+                if (u / 'nand/user/save').is_dir(): out.append(('portable', u))
+    return out
+
+def _newest(d):
+    t = d.stat().st_mtime
+    for f in d.rglob('*'):
+        try: t = max(t, f.stat().st_mtime)
+        except OSError: pass
+    return t
+
+def saves_emu(tid):
+    tid = tid.upper(); seen = set()
+    for emu, root in _emu_roots():
+        base = root / 'nand/user/save/0000000000000000'
+        if not base.is_dir(): continue
+        for u in base.iterdir():
+            d = u / tid
+            if not d.is_dir() or not any(d.iterdir()): continue
+            r = str(d.resolve())
+            if r in seen: continue
+            seen.add(r)
+            kind = 'device' if set(u.name) <= {'0'} else 'main'
+            print(f'{kind}\t{d}\t{emu}\t{int(_newest(d))}')
+
+def _unpacked(src, tmp):
+    """The folder to take a save from: src itself, or a zip unpacked into tmp; a zip of a single top folder (or a chain of them) is that folder"""
+    src = Path(src)
+    if src.is_file():
+        import zipfile
+        with zipfile.ZipFile(src) as z:
+            for n in z.namelist():
+                q = Path(n)
+                if q.is_absolute() or '..' in q.parts or '\\' in n: fail(f'{src.name}: an entry outside the zip ({n})')
+            z.extractall(tmp)
+        src = Path(tmp)
+    while True:
+        kids = [k for k in src.iterdir() if k.name not in ('__MACOSX', '.DS_Store')]
+        dirs = [k for k in kids if k.is_dir()]
+        if len(kids) == 1 and dirs and not dirs[0].name.endswith('_device'): src = dirs[0]; continue
+        return src
+
+def _layout(src):
+    """(main, device) folders in an unpacked save: a Peanuts export (<tid>/ and <tid>_device/, or main/ and device/), else the folder itself as the main save"""
+    kids = {k.name: k for k in src.iterdir() if k.is_dir()}
+    files = [k for k in src.iterdir() if k.is_file()]
+    if 'main' in kids and not files: return kids['main'], kids.get('device')
+    dev = [k for n, k in kids.items() if n.endswith('_device')]
+    if dev and not files:
+        m = kids.get(dev[0].name[:-7])
+        if m: return m, dev[0]
+    return src, None
+
+def _backup(data, tid, why):
+    import time
+    saves = Path(data) / 'saves'; b = Path(data) / 'save-backups' / tid / (time.strftime('%Y%m%d-%H%M%S') + '-' + why)
+    took = False
+    for name, sub in ((tid, 'main'), (tid + '_device', 'device')):
+        d = saves / name
+        if d.is_dir() and any(d.iterdir()):
+            b.mkdir(parents=True, exist_ok=True); shutil.copytree(d, b / sub); took = True
+    return b if took else None
+
+def _replace(src, dst):
+    dst = Path(dst); new = dst.with_name(dst.name + '.importing')
+    shutil.rmtree(new, ignore_errors=True); shutil.copytree(src, new)
+    for leftover in (dst.with_name(dst.name + '.work'), dst.with_name(dst.name + '.new')): shutil.rmtree(leftover, ignore_errors=True)
+    old = dst.with_name(dst.name + '.old'); shutil.rmtree(old, ignore_errors=True)
+    if dst.exists(): dst.rename(old)
+    new.rename(dst); shutil.rmtree(old, ignore_errors=True)
+
+def save_import(tid, data, src, device_src=None):
+    import tempfile
+    tid = tid.upper(); saves = Path(data) / 'saves'; saves.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=data) as tmp:
+        root = _unpacked(src, tmp)
+        main, dev = _layout(root)
+        if device_src: dev = Path(device_src)
+        if not any(main.iterdir()): fail('that save is empty')
+        b = _backup(data, tid, 'before-import')
+        _replace(main, saves / tid)
+        if dev and dev.is_dir() and any(dev.iterdir()): _replace(dev, saves / (tid + '_device'))
+    n = sum(1 for f in (saves / tid).rglob('*') if f.is_file())
+    print(f'files={n}')
+    if b: print(f'backup={b}')
+
+def save_export(tid, data, out):
+    """A zip of the save: <tid>/ (the files, as Eden keeps them) and <tid>_device/ when there is a device save. out: a .zip, or an emulator's save folder"""
+    import zipfile
+    tid = tid.upper(); saves = Path(data) / 'saves'; main = saves / tid
+    if not main.is_dir() or not any(main.iterdir()): fail('this game has no save yet: play it first')
+    out = Path(out)
+    if out.suffix.lower() == '.zip':
+        out.parent.mkdir(parents=True, exist_ok=True); tmp = out.with_name(out.name + '.part')
+        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as z:
+            for d in (main, saves / (tid + '_device')):
+                if d.is_dir():
+                    for f in sorted(d.rglob('*')):
+                        if f.is_file(): z.write(f, f'{d.name}/{f.relative_to(d)}')
+        tmp.rename(out); print(f'out={out}'); return
+    # straight into an emulator's save folder (…/<user ID>/<tid>): what was there is kept beside it as <tid>.peanuts-backup-<time>
+    import time
+    if out.name.upper() != tid: fail(f'{out} is not a save folder of {tid}')
+    if out.exists():
+        keep = out.with_name(out.name + '.peanuts-backup-' + time.strftime('%Y%m%d-%H%M%S')); shutil.copytree(out, keep); print(f'backup={keep}')
+    _replace(main, out)
+    dev = saves / (tid + '_device')
+    if dev.is_dir() and any(dev.iterdir()):
+        zero = out.parent.parent / ('0' * 32) / out.name
+        if zero.exists():
+            keep = zero.with_name(zero.name + '.peanuts-backup-' + time.strftime('%Y%m%d-%H%M%S')); shutil.copytree(zero, keep)
+        zero.parent.mkdir(parents=True, exist_ok=True); _replace(dev, zero)
+    print(f'out={out}')
+
+def save_backups(tid, data):
+    b = Path(data) / 'save-backups' / tid.upper()
+    if b.is_dir():
+        for d in sorted(b.iterdir(), reverse=True):
+            if (d / 'main').is_dir(): print(f'{d}\t{d.name}')
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
@@ -514,6 +651,10 @@ def main():
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'pchtxt': return pchtxt(a[1], a[2])
+    if len(a) == 2 and a[0] == 'saves-emu': return saves_emu(a[1])
+    if len(a) in (4, 5) and a[0] == 'save-import': return save_import(*a[1:])
+    if len(a) == 4 and a[0] == 'save-export': return save_export(a[1], a[2], a[3])
+    if len(a) == 3 and a[0] == 'save-backups': return save_backups(a[1], a[2])
     if len(a) >= 4 and a[0] == 'import-mod':
         g = a.index('--game') if '--game' in a else -1
         gn = a[g + 1] if g > 0 and g + 1 < len(a) else None

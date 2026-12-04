@@ -161,6 +161,16 @@ std::string companion_label(const std::string &tid);   // "Persona 5 Royal compa
 // Puts the package where the game's host looks (builds/<id>/<id>-work/peanuts/DualScreen-<id>), when it is missing or different. false: no package
 bool companion_install(const Game &g, std::string *why = nullptr);
 // A .dsmod.zip from the Eden Duo companions releases: checked and unpacked into <data>/companions/<its title id>. Returns the title id, or "" with why
+// saves: from and to Eden (and yuzu, citron, sudachi, suyu, torzu), as a .zip, and the backups made before each import (builder/pnl_tool.py save-*)
+struct EmuSave { std::string kind, path, emu; long long mtime = 0; };   // kind: main or device
+std::vector<EmuSave> saves_from_emus(const std::string &tid);
+bool save_import(const std::string &tid, const std::string &src, const std::string &device_src, std::string &msg);
+bool save_export(const std::string &tid, const std::string &out, std::string &msg);
+std::vector<std::pair<std::string, std::string>> save_backups(const std::string &tid);   // (folder, name), newest first
+bool save_exists(const std::string &tid);
+// the game's language (Game settings): a console language code passed as DM_LANG, "" for the system's language
+extern const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES;   // (code, name)
+std::string system_lang_code();   // the console's code for $LANG / $LC_ALL / $LC_MESSAGES, "" when it has none
 std::string companion_import(const std::string &zip, std::string &why);
 void companion_autoimport();
 bool amiibo_on(const std::string &tid);   // the game's amiibo switch (on by default for a game AmiiboAPI lists)   // .dsmod.zip files in the games / updates folders: imported on each scan

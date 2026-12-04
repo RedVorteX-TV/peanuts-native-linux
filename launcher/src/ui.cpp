@@ -963,6 +963,12 @@ static void screen_game_settings() {
     auto key = [&](const char *k) { return g.tid + "." + k; };
     auto gv = [&](const char *k, const char *def) { return C.game(g.tid, k, def); };
     { std::string v = gv("layout", "switch"); if (choice_row("Button layout", nullptr, {{"switch", "Switch"}, {"xbox", "Labels"}}, v, w)) C.set(key("layout"), v); focus_here(); }
+    { std::string sys = system_lang_code(), sysname = "English (US)";
+      for (auto &l : GAME_LANGUAGES) if (l.first == sys) sysname = l.second;
+      std::vector<std::pair<std::string, std::string>> opts = {{"", "System (" + sysname + ")"}};
+      for (auto &l : GAME_LANGUAGES) opts.push_back(l);
+      std::string v = gv("language", "");
+      if (choice_row("Game language", "The language the game is told the console uses. A game without it picks one of its own", opts, v, w)) C.set(key("language"), v); }
     { std::string v = gv("upscaler", "sgsr");
       if (choice_row("Upscaler", "How the picture is scaled up to the screen (and what replaces a game's own upscaler)", {{"sgsr", "SGSR 1"}, {"fsr", "FSR 1"}, {"bilinear", "Bilinear"}, {"nearest", "Nearest"}, {"native", "Game's own"}}, v, w)) C.set(key("upscaler"), v); }
     if (gv("upscaler", "sgsr") == "fsr") { std::string v = gv("upscaler_sharp", "0.25");
@@ -989,6 +995,42 @@ static void screen_game_settings() {
     if (toggle_row("Rumble", nullptr, gv("rumble", "1") == "1", w)) C.set(key("rumble"), gv("rumble", "1") == "1" ? "0" : "1");
     { std::string v = gv("display", "0"); if (choice_row("Screen", nullptr, {{"0", "First"}, {"1", "Second"}}, v, w)) C.set(key("display"), v); }
     if (toggle_row("Play in a window", nullptr, gv("windowed", "0") == "1", w)) C.set(key("windowed"), gv("windowed", "0") == "1" ? "0" : "1");
+    // saves: from and to Eden (and its relatives), as a .zip, and the backups made before each import
+    { section("Saves");
+      std::string tid = g.tid, name = g.name;
+      static std::string s_tid; static std::vector<EmuSave> s_emu; static std::vector<std::pair<std::string, std::string>> s_bk; static int s_gen = -1; static int s_dirty = 0;
+      if (s_tid != tid || s_gen != s_dirty) { s_tid = tid; s_gen = s_dirty; s_emu = saves_from_emus(tid); s_bk = save_backups(tid); }
+      bool have = save_exists(tid);
+      const EmuSave *emain = nullptr, *edev = nullptr;
+      for (auto &e : s_emu) { if (e.kind == "main" && !emain) emain = &e; }
+      if (emain) for (auto &e : s_emu) if (e.kind == "device" && e.emu == emain->emu && !edev) edev = &e;
+      auto when = [](long long t) { char b[64]; time_t tt = (time_t)t; strftime(b, sizeof b, "%Y-%m-%d %H:%M", localtime(&tt)); return std::string(b); };
+      if (emain) {
+          std::string emu = emain->emu; emu[0] = (char)toupper((unsigned char)emu[0]);
+          std::string src = emain->path, dev = edev ? edev->path : "";
+          link_row(("Import save from " + emu).c_str(), emu + "'s save of this game, last changed " + when(emain->mtime) + (have ? ". Yours is backed up first" : ""), w, [tid, src, dev, emu] {
+              confirm("Import " + emu + "'s save?", "This game's save here is replaced by " + emu + "'s (yours is backed up first, and can be restored below).", "Import", [tid, src, dev] {
+                  std::string m; bool ok = save_import(tid, src, dev, m); message(ok ? "Save imported" : "Not imported", m); s_dirty++; }); });
+          std::string dst = emain->path;
+          if (have) link_row(("Export save to " + emu).c_str(), "Puts this save in " + emu + " (" + emu + "'s is kept beside it as a backup)", w, [tid, dst, emu] {
+              confirm("Export to " + emu + "?", "Close " + emu + " first. Its save of this game is replaced by this one; the old one is kept beside it.", "Export", [tid, dst] {
+                  std::string m; bool ok = save_export(tid, dst, m); message(ok ? "Save exported" : "Not exported", m); s_dirty++; }); });
+      } else link_row("Import save from Eden", "No Eden save of this game found (Eden, yuzu, citron, sudachi, suyu, torzu). Play it once in Eden, or pick a .zip or folder below", w, [] {});
+      link_row("Import save from a .zip or folder", "An Eden save folder (right-click the game › Open Save Data Location), or a .zip exported here", w, [tid] {
+          browse("Choose a save .zip or folder", home(), false, {".zip", "/"}, [tid](const std::string &p) {
+              confirm("Import this save?", p + "\n\nThis game's save here is replaced (yours is backed up first).", "Import", [tid, p] {
+                  std::string m; bool ok = save_import(tid, p, "", m); message(ok ? "Save imported" : "Not imported", m); s_dirty++; }); }); });
+      if (have) link_row("Export save as a .zip", "To your Downloads folder. Unzip it into Eden's save folder of this game to use it there", w, [tid, name] {
+          char b[32]; time_t t = time(nullptr); strftime(b, sizeof b, "%Y%m%d-%H%M%S", localtime(&t));
+          std::string out = home() + "/Downloads/save-" + tid + "-" + b + ".zip";
+          std::string m; bool ok = save_export(tid, out, m); message(ok ? "Save exported" : "Not exported", m); });
+      for (size_t i = 0; i < s_bk.size() && i < 5; i++) {
+          std::string dir = s_bk[i].first, nm = s_bk[i].second;
+          link_row(("Restore backup " + std::to_string(i + 1)).c_str(), nm, w, [tid, dir, nm] {
+              confirm("Restore this backup?", nm + "\n\nThe save you have now is backed up first.", "Restore", [tid, dir] {
+                  std::string m; bool ok = save_import(tid, dir, "", m); message(ok ? "Backup restored" : "Not restored", m); s_dirty++; }); });
+      }
+    }
     // the game's version: which update the next build uses
     { auto vs = versions_available(g);
       if (!g.is_nup && vs.size() > 1) {

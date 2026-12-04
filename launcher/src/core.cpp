@@ -583,6 +583,8 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
+    { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code();   // Game settings › Game language: the system's by default
+      if (!l.empty()) env.push_back("DM_LANG=" + l); }
     env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
     env.push_back("PNL_COMPANION_WRITES=" + C.game(g.tid, "companion_writes", "1"));   // off: the companion's writes are logged, not made (game settings)
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
@@ -652,6 +654,65 @@ bool companion_install(const Game &g, std::string *why) {
     run_capture({"rm", "-rf", old}, {}, out);
     return true;
 }
+// ---------- saves ----------
+std::vector<EmuSave> saves_from_emus(const std::string &tid) {
+    std::string out; std::vector<EmuSave> r;
+    run_capture({P.python, P.engine + "/pnl_tool.py", "saves-emu", tid}, tool_env(), out);
+    for (auto &l : split(out, '\n')) { auto f = split(l, '\t'); if (f.size() >= 4 && (f[0] == "main" || f[0] == "device")) r.push_back({f[0], f[1], f[2], atoll(f[3].c_str())}); }
+    std::sort(r.begin(), r.end(), [](const EmuSave &a, const EmuSave &b) { return a.mtime > b.mtime; });
+    return r;
+}
+static bool save_tool(const std::vector<std::string> &args, std::string &msg) {
+    std::vector<std::string> a = {P.python, P.engine + "/pnl_tool.py"}; a.insert(a.end(), args.begin(), args.end());
+    std::string out; int rc = run_capture(a, tool_env(), out); msg.clear();
+    for (auto &l : split(out, '\n')) {
+        if (l.rfind("error: ", 0) == 0) { msg = l.substr(7); return false; }
+        if (l.rfind("backup=", 0) == 0) msg += "Your old save was backed up to " + l.substr(7) + ". ";
+        if (l.rfind("out=", 0) == 0) msg += "Saved to " + l.substr(4) + ". ";
+        if (l.rfind("files=", 0) == 0) msg += l.substr(6) + " files imported. ";
+    }
+    if (rc) { msg = "It did not work (" + std::to_string(rc) + "): " + trim(out); return false; }
+    return true;
+}
+bool save_import(const std::string &tid, const std::string &src, const std::string &dev, std::string &msg) {
+    std::vector<std::string> a = {"save-import", tid, P.data, src}; if (!dev.empty()) a.push_back(dev);
+    return save_tool(a, msg);
+}
+bool save_export(const std::string &tid, const std::string &out, std::string &msg) { return save_tool({"save-export", tid, P.data, out}, msg); }
+std::vector<std::pair<std::string, std::string>> save_backups(const std::string &tid) {
+    std::string out; std::vector<std::pair<std::string, std::string>> r;
+    run_capture({P.python, P.engine + "/pnl_tool.py", "save-backups", tid, P.data}, tool_env(), out);
+    for (auto &l : split(out, '\n')) { auto f = split(l, '\t'); if (f.size() >= 2) r.push_back({f[0], f[1]}); }
+    return r;
+}
+bool save_exists(const std::string &tid) {
+    DIR *d = opendir((P.data + "/saves/" + tid).c_str()); if (!d) return false;
+    bool any = false; while (struct dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { any = true; break; }
+    closedir(d); return any;
+}
+
+// ---------- the game's language ----------
+const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES = {
+    {"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "Japanese"}, {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"},
+    {"es", "Spanish (Spain)"}, {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"}, {"ru", "Russian"},
+    {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
+// As the Android app's GameLanguage.code: fr_CA.UTF-8 is fr-CA, en_GB is en-GB, pt_BR is pt-BR, es_MX is es-419, zh_TW is zh-Hant
+std::string system_lang_code() {
+    const char *v = nullptr;
+    for (const char *k : {"LC_ALL", "LC_MESSAGES", "LANG"}) { const char *e = getenv(k); if (e && *e && strcmp(e, "C") && strcmp(e, "POSIX")) { v = e; break; } }
+    if (!v) return "";
+    std::string t = v; t = t.substr(0, t.find('.')); t = t.substr(0, t.find('@'));
+    std::string lang = lower(t.substr(0, t.find('_'))), region = t.find('_') != std::string::npos ? lower(t.substr(t.find('_') + 1)) : "";
+    if (lang == "ja") return "ja";
+    if (lang == "en") return region.empty() || region == "us" || region == "ca" || region == "ph" ? "en-US" : "en-GB";
+    if (lang == "fr") return region == "ca" ? "fr-CA" : "fr";
+    if (lang == "de" || lang == "it" || lang == "nl" || lang == "ru" || lang == "ko" || lang == "pl" || lang == "th") return lang;
+    if (lang == "es") return region.empty() || region == "es" ? "es" : "es-419";
+    if (lang == "pt") return region == "br" ? "pt-BR" : "pt";
+    if (lang == "zh") return region == "tw" || region == "hk" || region == "mo" ? "zh-Hant" : "zh-Hans";
+    return "";
+}
+
 std::string companion_import(const std::string &zip, std::string &why) {
     std::string out;
     int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "import-dsmod", zip, P.data + "/companions"}, tool_env(), out);
