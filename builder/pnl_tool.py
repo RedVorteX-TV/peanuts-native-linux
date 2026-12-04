@@ -66,6 +66,32 @@ def selector_of(romfs_rel, version):
     return 'base' if v == 0 else f'update/{v}'
 
 
+def nacp_languages(n):
+    """The game's control.nacp SupportedLanguageFlag (bit i: the NACP's i-th language, en-US first), from the .nup's meta blocks (record type 2, the control data;
+    a packer from 2026-11-04 on writes every type one lower, so a type 0 record anywhere means the shifted numbers): the newest update's, else the base's; 0 unknown"""
+    import nup
+    def block(p):
+        f = nup.PKG.unpack_from(n.toc, n.o_pkg + nup.PKG.size * p.index); moff, msize = f[9], f[10]
+        if not moff or not msize or msize > 8 << 20: return b''
+        with open(n.path, 'rb') as fh: fh.seek(moff); return fh.read(msize)
+    def recs(b):
+        o = 0
+        while o + 8 <= len(b):
+            t, ln = struct.unpack_from('<H', b, o)[0], struct.unpack_from('<I', b, o + 4)[0]
+            if ln > len(b) - o - 8: break
+            yield t, b[o + 8:o + 8 + ln]; o += 8 + ln
+    base = next((p for p in n.packages if p.kind == nup.BASE), None)
+    upd = max((p for p in n.packages if p.kind == nup.UPDATE), key=lambda p: p.version, default=None)
+    blocks = [b for b in (block(upd) if upd else b'', block(base) if base else b'')]
+    shift = 1 if any(t == 0 for b in blocks for t, _ in recs(b)) else 0
+    for b in blocks:
+        for t, d in recs(b):
+            if t + shift == 2 and len(d) >= 0x3030:
+                v = struct.unpack_from('<I', d, 0x302C)[0]
+                if v: return v
+    return 0
+
+
 def launch(pack_dir, nup_path, data):
     import nup
     pack_dir, nup_path, data = Path(pack_dir).resolve(), Path(nup_path).resolve(), Path(data).resolve()
@@ -81,6 +107,8 @@ def launch(pack_dir, nup_path, data):
         pkg = next((p for p in n.packages if p.kind == nup.BASE), None); sel = 'base'
     if pkg is None or pkg.romfs == nup.NONE: fail(f'{nup_path.name} has no RomFS in {sel}: build the game again')
     out = [f'DM_ROMFS={nup_path}:{sel}/romfs', f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}']
+    try: out.append(f'PNL_NACP_LANGS={nacp_languages(n):x}')   # the game's languages: the launcher gives it one it has (Xenoblade Chronicles 3's European release crashed given en-US)
+    except Exception: pass
     app = one('application') or tid
     out.append(f'PNL_SAVE_ID={app.upper()}')
     # the main module's whole build ID (dev.peanuts.build.GameEnv.ensureBuildId): a companion's reader module may list whole IDs and refuse the 8-byte prefix the host has

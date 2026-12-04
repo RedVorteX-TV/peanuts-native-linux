@@ -584,7 +584,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
     { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code();   // Game settings › Game language: the system's by default
-      if (!l.empty()) env.push_back("DM_LANG=" + l); }
+      uint32_t flags = 0; for (auto &e : env) if (e.rfind("PNL_NACP_LANGS=", 0) == 0) flags = (uint32_t)strtoul(e.c_str() + 15, nullptr, 16);
+      if (l.empty() && flags) l = "en-US";   // the host's default must fit the game too
+      std::string r = game_language_supported(l, flags);   // a language the game lacks becomes one it has, as the console does (issue #3: XC3's European release has no en-US)
+      if (!r.empty()) env.push_back("DM_LANG=" + r); }
     { std::string crt = C.game(g.tid, "crt", "0");   // the CRT filter (Peanuts Native 0.1.11: DM_VK_CRT 1-5), and on the bottom screen too
       if (crt != "0" && !crt.empty()) { env.push_back("DM_VK_CRT=" + crt); if (C.get("crt_bottom", "0") == "1") env.push_back("PNL_BOTTOM_CRT=" + crt); } }
     env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
@@ -744,6 +747,19 @@ const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES = {
     {"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "Japanese"}, {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"},
     {"es", "Spanish (Spain)"}, {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"}, {"ru", "Russian"},
     {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
+// As the Android app's GameLanguage.supported: the code itself when the game's NACP SupportedLanguageFlag (bit i: NACP_LANGS[i]) has it, else the same language's other
+// variant (en-US → en-GB), else the game's first; flags 0 (unknown): as it is. Polish and Thai (outside the NACP's sixteen) only from a NACP that marks more than sixteen
+static const char *NACP_LANGS[16] = {"en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it", "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR"};
+std::string game_language_supported(const std::string &code, uint32_t flags) {
+    if (code.empty() || !flags) return code;
+    int i = -1; for (int j = 0; j < 16; j++) if (code == NACP_LANGS[j]) i = j;
+    if (i < 0 && (flags >> 16)) return code;
+    if (i >= 0 && (flags >> i & 1)) return code;
+    std::string lang = code.substr(0, code.find('-'));
+    for (int j = 0; j < 16; j++) if ((flags >> j & 1) && std::string(NACP_LANGS[j]).substr(0, std::string(NACP_LANGS[j]).find('-')) == lang) return NACP_LANGS[j];
+    for (int j = 0; j < 16; j++) if (flags >> j & 1) return NACP_LANGS[j];
+    return code;
+}
 // As the Android app's GameLanguage.code: fr_CA.UTF-8 is fr-CA, en_GB is en-GB, pt_BR is pt-BR, es_MX is es-419, zh_TW is zh-Hant
 std::string system_lang_code() {
     const char *v = nullptr;

@@ -173,7 +173,8 @@ std::vector<std::pair<std::string, std::string>> save_backups(const std::string 
 bool save_exists(const std::string &tid);
 // the game's language (Game settings): a console language code passed as DM_LANG, "" for the system's language
 extern const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES;   // (code, name)
-std::string system_lang_code();   // the console's code for $LANG / $LC_ALL / $LC_MESSAGES, "" when it has none
+std::string system_lang_code();
+std::string game_language_supported(const std::string &code, uint32_t nacp_flags);   // the console's code for $LANG / $LC_ALL / $LC_MESSAGES, "" when it has none
 std::string companion_import(const std::string &zip, std::string &why);
 void companion_autoimport();
 bool amiibo_on(const std::string &tid);   // the game's amiibo switch (on by default for a game AmiiboAPI lists)   // .dsmod.zip files in the games / updates folders: imported on each scan
