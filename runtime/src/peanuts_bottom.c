@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -111,6 +112,78 @@ static void claim_bottom(SDL_Window *win, int verbose) {
 }
 
 /* ---- main ------------------------------------------------------------------------------------- */
+
+// ---------- the CRT filter on the bottom screen (PNL_BOTTOM_CRT = DM_VK_CRT's look, 1 to 5; Peanuts Native 0.1.11's "Also on the bottom screen") ----------
+// The Android app draws upstream's crt.frag as an AGSL shader over the page (CompanionCrt). Here the SDL renderer does it: the look's per-pixel factor is worked
+// out once per window size (crt.frag's math, with the beam's width and the dot matrix's bloom at a mid grey, so the factor does not depend on the picture),
+// the page is drawn into a target (bent through a grid for the curved look), multiplied by the factor (MOD), and drawn brighter by the factor's gain (ADD).
+static const float CRT_LOOKS[6][7] = {{0}, {360, 0.55f, 0, 0, 0, 1.20f, 0}, {270, 0.70f, 0.30f, 0, 0.20f, 1.40f, 0}, {270, 0.70f, 0.30f, 0.035f, 0.40f, 1.45f, 0},
+                                      {270, 0, 0, 0, 0, 1, 1}, {180, 0, 0, 0, 0, 1, 2}};
+static float crt_fract(float x) { return x - floorf(x); }
+static void crt_warp(float curv, float lx, float ly, float *ox, float *oy) {   // crt.frag: c = l*2-1; c *= 1 + k.w * c.yx^2
+    float cx = lx * 2 - 1, cy = ly * 2 - 1, nx = cx * (1 + curv * cy * cy), ny = cy * (1 + curv * cx * cx);
+    *ox = nx * 0.5f + 0.5f; *oy = ny * 0.5f + 0.5f;
+}
+// The factor texture (RGB in 0..1) and the gain that multiplies it back
+static SDL_Texture *crt_factor(SDL_Renderer *ren, int mode, int W, int H, float *gain) {
+    const float *L = CRT_LOOKS[mode];
+    float rows = fmaxf(1, fminf(L[0], H / 3.0f)), pitch = W >= 2400 || H >= 1400 ? 4 : 3;
+    float *f = malloc((size_t)W * H * 3 * sizeof *f); if (!f) return NULL;
+    float mx = 0;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        float px_ = x + 0.5f, py = y + 0.5f, lx, ly, r, g, b;
+        crt_warp(L[3], px_ / W, py / H, &lx, &ly);
+        float ex = fminf(fmaxf((0.5f - fabsf(lx - 0.5f)) * W, 0), 1), ey = fminf(fmaxf((0.5f - fabsf(ly - 0.5f)) * H, 0), 1), edge = ex * ey;
+        if (L[6] > 1.5f) {   // LCD3x
+            float ax = px_ * (rows / H) * 6.2831853f, ay = py * (rows / H) * 6.2831853f, yf = (16 + sinf(ay)) / 17;
+            r = yf * (4 + sinf(ax + 3.1415927f * 0.5f)) / 5; g = yf * (4 + sinf(ax + 3.1415927f * (0.5f - 2.0f / 3))) / 5; b = yf * (4 + sinf(ax + 3.1415927f * (0.5f - 4.0f / 3))) / 5;
+        } else if (L[6] > 0.5f) {   // dot matrix
+            float fx = crt_fract(px_ * (rows / H)), fy = crt_fract(py * (rows / H)), w = 0;
+            for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float dx = fx - i - 0.5f, dy = fy - j - 0.5f; w += expf(-2.4f * sqrtf(dx * dx + dy * dy)); }
+            float mid = expf(-2.4f * sqrtf((fx - 0.5f) * (fx - 0.5f) + (fy - 0.5f) * (fy - 0.5f)));
+            r = g = b = 0.35f * 1.2f * mid + 0.65f * w;
+        } else {   // scanlines and the CRT looks: sqrt(col^2 * beam * mask * vignette * brightness) = col * sqrt(...)
+            float ff = crt_fract(ly * rows) - 0.5f, sigma = 0.32f, beam = expf(-0.5f * ff * ff / (sigma * sigma));
+            float k = 1 + (beam * 1.25f - 1) * L[1];
+            float mr = 1, mg = 1, mb = 1;
+            if (L[2] > 0) { float sp = crt_fract(px_ / pitch) * 3; mr = 1 + ((sp < 1 ? 2.25f : 0.25f) - 1) * L[2]; mg = 1 + ((sp >= 1 && sp < 2 ? 2.25f : 0.25f) - 1) * L[2]; mb = 1 + ((sp >= 2 ? 2.25f : 0.25f) - 1) * L[2]; }
+            float v = 16 * lx * ly * (1 - lx) * (1 - ly); v = powf(fminf(fmaxf(v, 0), 1), 0.35f); float vig = 1 + (v - 1) * L[4];
+            float c = k * vig * L[5];
+            r = sqrtf(fmaxf(c * mr, 0)); g = sqrtf(fmaxf(c * mg, 0)); b = sqrtf(fmaxf(c * mb, 0));
+        }
+        r *= edge; g *= edge; b *= edge;
+        float *o = f + ((size_t)y * W + x) * 3; o[0] = r; o[1] = g; o[2] = b;
+        if (r > mx) mx = r; if (g > mx) mx = g; if (b > mx) mx = b;
+    }
+    if (mx <= 0) mx = 1;
+    uint8_t *px = malloc((size_t)W * H * 4);
+    if (!px) { free(f); return NULL; }
+    for (size_t i = 0; i < (size_t)W * H; i++) { for (int c = 0; c < 3; c++) px[i * 4 + c] = (uint8_t)lrintf(fminf(f[i * 3 + c] / mx, 1) * 255); px[i * 4 + 3] = 255; }
+    free(f);
+    SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, W, H);
+    if (t) { SDL_UpdateTexture(t, NULL, px, W * 4); SDL_SetTextureBlendMode(t, SDL_BLENDMODE_MOD); SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST); }
+    free(px);
+    *gain = mx;
+    return t;
+}
+// The page drawn into the target: flat, or bent through a 48 x 48 grid for the curved look (each screen point shows the page at crt.frag's warped place)
+static void crt_page(SDL_Renderer *ren, SDL_Texture *page, float curv, int W, int H) {
+    if (curv <= 0) { SDL_RenderTexture(ren, page, NULL, NULL); return; }
+    enum { N = 48 };
+    static SDL_Vertex v[(N + 1) * (N + 1)]; static int idx[N * N * 6];
+    for (int j = 0; j <= N; j++) for (int i = 0; i <= N; i++) {
+        float lx = (float)i / N, ly = (float)j / N, ux, uy; crt_warp(curv, lx, ly, &ux, &uy);
+        SDL_Vertex *q = &v[j * (N + 1) + i];
+        q->position.x = lx * W; q->position.y = ly * H; q->tex_coord.x = fminf(fmaxf(ux, 0), 1); q->tex_coord.y = fminf(fmaxf(uy, 0), 1);
+        q->color.r = q->color.g = q->color.b = q->color.a = 1;
+    }
+    int n = 0;
+    for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) {
+        int a = j * (N + 1) + i, b = a + 1, c = a + N + 1, d = c + 1;
+        idx[n++] = a; idx[n++] = b; idx[n++] = c; idx[n++] = b; idx[n++] = d; idx[n++] = c;
+    }
+    SDL_RenderGeometry(ren, page, v, (N + 1) * (N + 1), idx, n);
+}
 
 static int env_int(const char *k, int def) {
     const char *v = getenv(k);
@@ -241,6 +314,8 @@ int main(int argc, char **argv) {
     int need_draw = 0;
     unsigned tick = 0;
     int mouse_down = 0;
+    int crt_mode = env_int("PNL_BOTTOM_CRT", 0); if (crt_mode < 0 || crt_mode > 5) crt_mode = 0;
+    SDL_Texture *crt_f = NULL, *crt_t = NULL; int crt_w = 0, crt_h = 0; float crt_gain = 1;
 
     while (!g_stop && !PNB_LOAD32(&h->quit)) {
         if (host > 0 && kill(host, 0) != 0 && errno == ESRCH) { LOG("game has exited"); break; }
@@ -261,9 +336,30 @@ int main(int argc, char **argv) {
             }
         }
         if (need_draw) {
+            // the CRT filter (PNL_BOTTOM_CRT): the factor texture is made again when the window's size changes
+            if (crt_mode > 0 && tex && (crt_w != pw || crt_h != ph)) {
+                if (crt_f) SDL_DestroyTexture(crt_f); if (crt_t) SDL_DestroyTexture(crt_t);
+                crt_f = crt_factor(ren, crt_mode, pw, ph, &crt_gain);
+                crt_t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, pw, ph);
+                crt_w = pw; crt_h = ph;
+                if (!crt_f || !crt_t) { LOG("CRT filter: could not be set up (%s): the page is shown without it", SDL_GetError()); crt_mode = 0; }
+                else LOG("CRT filter %d on the bottom screen (%dx%d, gain %.2f)", crt_mode, pw, ph, crt_gain);
+            }
+            if (crt_mode > 0 && tex && crt_f && crt_t) {
+                SDL_SetRenderTarget(ren, crt_t);
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren);
+                crt_page(ren, tex, CRT_LOOKS[crt_mode][3], pw, ph);
+                SDL_RenderTexture(ren, crt_f, NULL, NULL);   // MOD: the page times the factor
+                SDL_SetRenderTarget(ren, NULL);
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren);
+                SDL_SetTextureBlendMode(crt_t, SDL_BLENDMODE_NONE); SDL_SetTextureAlphaModFloat(crt_t, 1); SDL_RenderTexture(ren, crt_t, NULL, NULL);
+                SDL_SetTextureBlendMode(crt_t, SDL_BLENDMODE_ADD);   // and brighter by the gain: + (gain - 1) times itself
+                for (float left = crt_gain - 1; left > 0.004f; left -= 1) { SDL_SetTextureAlphaModFloat(crt_t, fminf(left, 1)); SDL_RenderTexture(ren, crt_t, NULL, NULL); }
+            } else {
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);
             if (tex) SDL_RenderTexture(ren, tex, NULL, NULL);
+            }
             SDL_RenderPresent(ren);
             PNB_STORE32(&h->shown_frames, PNB_LOAD32(&h->shown_frames) + 1);
             need_draw = 0;
