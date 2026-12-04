@@ -79,6 +79,14 @@ and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line i
 burst (`runtime/src/pnl_aaudio.c`): SDL on PipeWire called back with 21 ms at a time, more than games that keep a few 5 ms blocks queued had ready, and the
 gaps broke up the sound. A device that keeps a longer period turns on the host's own feeder ring. `PNL_AUDIO_FRAMES=<n>` (a game's extra environment) changes the period.
 
+**Build queue:** Build on another game while one builds adds it to a queue (as the Android app's Builds page); each starts when the one before it ends, also
+while you play. The build page lists what is next and how the queue's earlier builds ended; Stop stops that build (the queue goes on once you close it),
+*Clear the queue* empties it. *Screen off* turns the screen black (off, on an OLED panel) while it builds; any button, key, click or touch wakes it.
+
+**Built games without their files:** a build keeps its own copy of the game and its update, so removing the update (or every file) from your folders no
+longer turns the game into "build again" or hides it: it stays ready and plays, and *Build again* waits until the files are back. A game that needs a
+rebuild can still have its old build added to Steam (*Add the old build to Steam*). **Exit** (the library's top bar) closes the launcher.
+
 **Controller in the launcher:** every row, game card and file is reachable with the D-pad (ImGui 1.91+ leaves `InvisibleButton` out of controller
 navigation unless it has `ImGuiButtonFlags_EnableNav`: only the plain buttons could be reached before, and the library's D-pad did nothing).
 

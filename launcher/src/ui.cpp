@@ -104,6 +104,14 @@ static void back() { if (g_stack.size() > 1) g_stack.pop_back(); }
 static std::string g_sel_tid;              // the game the Game page shows
 static std::shared_ptr<Job> g_job;         // the build or setup job on screen
 static std::string g_job_tid;              // the game it builds
+// The build queue (as the Android app's Builds page): games waiting for the running build; each starts when the one before it ends, whatever its result
+struct QueuedBuild { std::string tid; bool force; };
+static std::deque<QueuedBuild> g_queue;
+static std::vector<std::pair<std::string, bool>> g_queue_results;   // the queue's finished builds while it ran: name, ok (shown on the build page)
+static bool queued(const std::string &tid) { for (auto &q : g_queue) if (q.tid == tid) return true; return false; }
+static void unqueue(const std::string &tid) { for (auto it = g_queue.begin(); it != g_queue.end(); ++it) if (it->tid == tid) { g_queue.erase(it); return; } }
+static bool g_dim = false;                 // the screen kept dark during a build (Screen off); any input wakes it
+static bool g_quit_request = false;        // Exit (the library's button)
 
 static std::string g_message, g_message_title; static bool g_message_open = false;
 static std::string g_log_path, g_log_text;
@@ -300,6 +308,19 @@ static void screen_library() {
     if (g_upd_state == 2 && !g_upd_offered && !g_message_open && !(g_job && g_job->running)) { g_upd_offered = true; update_offer(); }
     char sub[96]; auto games = LIB.snapshot(); int nsup = 0, nready = 0; for (auto &g : games) { if (g.cat) nsup++; if (g.state == GameState::Ready) nready++; }
     snprintf(sub, sizeof sub, "%d games · %d ready", (int)games.size(), nready); topbar(sub);
+    {   // Exit: closes the launcher (Desktop Mode has no other way than the window's own button); a running or queued build is asked about first
+        ImVec2 keep = ImGui::GetCursorPos(); float ew = px(120), vx = ImGui::GetWindowWidth() - px(56) - text_size(F_REG, 20, ("Linux · " + P.version).c_str()).x;
+        ImGui::SetCursorPos(ImVec2(vx - px(28) - ew, px(34)));
+        ImGui::PushFont(F_SEMI, px(22)); ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(10)); ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(10), px(8)));
+        ImGui::PushStyleColor(ImGuiCol_Button, v4(C_CARD)); ImGui::PushStyleColor(ImGuiCol_ButtonHovered, v4(alpha(C_ERR, 0.35f)));
+        if (ImGui::Button("Exit", ImVec2(ew, 0))) {
+            if ((g_job && g_job->running) || !g_queue.empty())
+                confirm("Exit Peanuts Native?", "A build is running" + std::string(g_queue.empty() ? "" : " and more are queued") + ". Exiting stops it; you can build again later.", "Exit", [] { g_quit_request = true; });
+            else g_quit_request = true;
+        }
+        ImGui::PopStyleColor(2); ImGui::PopStyleVar(2); ImGui::PopFont();
+        ImGui::SetCursorPos(keep);
+    }
     ImDrawList *dl = ImGui::GetWindowDrawList(); ImVec2 ds = ImGui::GetIO().DisplaySize;
     if (LIB.scanning) {
         char s[96]; snprintf(s, sizeof s, "Looking through your games… %d / %d", LIB.scan_done.load(), LIB.scan_total.load());
@@ -353,6 +374,7 @@ static void screen_library() {
             gdl->PopClipRect();
             ImU32 fg, bg; const char *st = state_text(g, fg, bg);
             if (g_job && g_job->running && g_job_tid == g.tid) { st = "Building"; fg = C_ACCENT_SOFT; bg = alpha(C_ACCENT, 0.16f); }
+            else if (queued(g.tid)) { st = "Queued"; fg = C_ACCENT_SOFT; bg = alpha(C_ACCENT, 0.10f); }
             pill(gdl, ImVec2(a.x + px(14), b.y - px(48)), st, fg, bg);
             if (pressed) { g_sel_tid = g.tid; go(Screen::Game); g_focus_first = true; }
             ImGui::PopID();
@@ -372,7 +394,26 @@ static std::string version_label(const Game &g, uint32_t v) {   // the catalog's
     return v ? "update v" + std::to_string(v) : "base game";
 }
 static bool find_game(const std::string &tid, Game &out) { for (auto &g : LIB.snapshot()) if (g.tid == tid) { out = g; return true; } return false; }
-static void start_build(const Game &g, bool force) { g_job = build_job(g, force); g_job_tid = g.tid; go(Screen::Build); g_focus_first = true; }
+static void start_build(const Game &g, bool force) {
+    if (g_job && g_job->running) {   // another build (or a setup job) is running: this one waits its turn
+        if (!queued(g.tid) && g_job_tid != g.tid) g_queue.push_back({g.tid, force});
+        message("Added to the build queue", g.name + " builds after " + (g_queue.size() > 1 ? "the " + std::to_string(g_queue.size() - 1) + " game" + (g_queue.size() > 2 ? "s" : "") + " before it in the queue and " : std::string()) +
+                "the build that is running now. You can keep using the handheld, or turn the screen off on the build page.");
+        return;
+    }
+    g_queue_results.clear();
+    g_job = build_job(g, force); g_job_tid = g.tid; go(Screen::Build); g_focus_first = true;
+}
+// Once a game's build ends, the next queued one starts (its result stays listed on the build page); a setup job or a Steam wait is left for the player to close
+static void queue_advance() {
+    if (g_queue.empty() || (g_job && (!g_job->done || g_job_tid.empty() || g_steam_run || g_job->cancelled))) return;   // a build you stopped: the queue goes on once you close it
+    if (g_job) { Game f; g_queue_results.push_back({find_game(g_job_tid, f) ? f.name : g_job_tid, g_job->rc == 0}); LIB.refresh_builds(); }
+    while (!g_queue.empty()) {
+        QueuedBuild q = g_queue.front(); g_queue.pop_front();
+        Game g; if (!find_game(q.tid, g) || !g.cat || (!g.is_nup && g.base.empty())) { g_queue_results.push_back({g.name.empty() ? q.tid : g.name, false}); continue; }
+        g_job = build_job(g, q.force); g_job_tid = g.tid; return;
+    }
+}
 static void start_play(const Game &g) {
     std::string err;
     pid_t pid = play_start(g, g_play_log, err);
@@ -420,7 +461,7 @@ static void screen_game() {
     ImGui::PushFont(F_DISP, px(44)); ImGui::PushTextWrapPos(w); ImGui::TextUnformatted(g.name.c_str()); ImGui::PopTextWrapPos(); ImGui::PopFont();
     ImU32 fg, bg; const char *st = state_text(g, fg, bg);
     bool building = g_job && g_job->running && g_job_tid == g.tid;
-    ImVec2 pp = ImGui::GetCursorScreenPos(); pill(ImGui::GetWindowDrawList(), pp, building ? "Building" : st, fg, bg); ImGui::Dummy(ImVec2(0, px(44)));
+    ImVec2 pp = ImGui::GetCursorScreenPos(); pill(ImGui::GetWindowDrawList(), pp, building ? "Building" : queued(g.tid) ? "Queued" : st, fg, bg); ImGui::Dummy(ImVec2(0, px(44)));
     std::string files = g.is_nup ? basename_of(g.base) : (g.base.empty() ? "no base game file" : "base game");
     if (!g.is_nup) { for (auto &u : g.updates) files += ", " + version_label(g, u.version); if (!g.dlcs.empty()) files += ", " + std::to_string(g.dlcs.size()) + " DLC"; }
     info_row("Title ID", g.tid);
@@ -433,6 +474,7 @@ static void screen_game() {
           else if (g.cat->companion) info_row("Bottom screen", "Has an Eden Duo companion that is not bundled yet: import its .dsmod.zip in Game settings", C_DIM); }
     } else info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page.", C_DIM);
     if (!g.pack_dir.empty()) info_row("Build", g.state == GameState::Ready ? "ready, made from your " + version_label(g, g.version) : "made by an older release or from another update: build again", g.state == GameState::Ready ? C_OK : C_WARN);
+    if (g.files_gone) info_row("Build files", "what this build was made from is no longer in your folders: it plays from its own copy. Put it back to build again", C_DIM);
     ImGui::Dummy(ImVec2(0, px(18)));
     float bw = std::min(w, px(560));
     if (g.cat) {
@@ -442,18 +484,22 @@ static void screen_game() {
             focus_here();
             if (big_button(steam_has(g) ? "Update Steam shortcut" : "Add to Steam", bw)) add_to_steam({g});
             if (big_button("Game settings", bw)) { go(Screen::GameSettings); g_focus_first = true; }
-            if (big_button("Build again", bw)) start_build(g, false);
+            if (queued(g.tid)) { if (big_button("Remove from the build queue", bw)) unqueue(g.tid); }
+            else if (big_button(g_job && g_job->running ? "Build again (add to the queue)" : "Build again", bw, false, !g.files_gone)) start_build(g, false);
             { std::string q = C.get("quit_combo", "1");
               const char *qt = q == "1" ? "To quit: hold Select + Start" : q == "2" ? "To quit: hold L + R + Select + Start" : q == "3" ? "To quit: hold L3 + R3 (press both sticks)" : "";
               std::string ts = std::string("In-game menu: press Select + Start together") + (*qt ? std::string("\n") + qt : std::string()); const char *t = ts.c_str();
               { ImGui::PushFont(F_REG, px(20)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + bw); ImGui::TextWrapped("%s", t); ImGui::PopTextWrapPos(); ImGui::PopStyleColor(); ImGui::PopFont(); } }
         } else {
-            bool can = !(g_job && g_job->running);
-            if (big_button(g.state == GameState::NeedsRebuild ? "Build again" : "Build", bw, true, can && (g.is_nup || !g.base.empty()))) start_build(g, g.state == GameState::NeedsRebuild);
+            bool busy = g_job && g_job->running, have = g.is_nup || !g.base.empty();
+            if (queued(g.tid)) { if (big_button("Remove from the build queue", bw, true)) unqueue(g.tid); }
+            else if (big_button(busy ? (g.state == GameState::NeedsRebuild ? "Build again (add to the queue)" : "Build (add to the queue)") : g.state == GameState::NeedsRebuild ? "Build again" : "Build", bw, true, have))
+                start_build(g, g.state == GameState::NeedsRebuild);
             focus_here();
-            if (!can) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextUnformatted("Another build is running."); ImGui::PopStyleColor(); }
+            if (busy) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextUnformatted(queued(g.tid) ? "Waiting for the build before it." : "Another build is running: this one can wait in the queue."); ImGui::PopStyleColor(); }
             if (!g.is_nup && g.base.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WARN)); ImGui::TextWrapped("The base game's file is not in your games folder. Add it and rescan."); ImGui::PopStyleColor(); }
             if (!g.pack_dir.empty() && big_button("Play the old build", bw)) start_play(g);
+            if (!g.pack_dir.empty() && big_button(steam_has(g) ? "Update Steam shortcut (old build)" : "Add the old build to Steam", bw)) add_to_steam({g});
             if (big_button("Game settings", bw)) { go(Screen::GameSettings); g_focus_first = true; }
             ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
             ImGui::TextWrapped("A build reads your game files, rewrites the game's code for this CPU and translates its shaders for this GPU. Most games take 5 to 40 minutes; you can keep using the handheld meanwhile.");
@@ -489,26 +535,42 @@ static void screen_build() {
     // the output, newest at the bottom
     ImGui::SetCursorPos(ImVec2(m, px(246)));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, v4(C_PANEL));
-    ImGui::BeginChild("log", ImVec2(w, ds.y - px(246) - px(200)), 0, 0);
+    bool qline = !g_queue.empty() || !g_queue_results.empty();
+    ImGui::BeginChild("log", ImVec2(w, ds.y - px(246) - px(200) - (qline ? px(44) : 0)), 0, 0);
     ImGui::PushFont(F_REG, px(19));
     { std::lock_guard<std::mutex> g(g_job->mu);
       for (auto &l : g_job->lines) { bool red = l.find("[RED]") != std::string::npos; if (red) ImGui::PushStyleColor(ImGuiCol_Text, v4(C_ERR)); else ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextWrapped("%s", l.c_str()); ImGui::PopStyleColor(); } }
     if (!done) ImGui::SetScrollHereY(1.0f);
     ImGui::PopFont(); ImGui::EndChild(); ImGui::PopStyleColor();
+    if (qline) {   // the build queue: what comes next, and how the queue's earlier builds ended
+        std::string q;
+        for (auto &r : g_queue_results) q += (q.empty() ? "" : " · ") + r.first + (r.second ? " (ready)" : " (stopped)");
+        if (!g_queue.empty()) {
+            q += q.empty() ? "Up next: " : "   Up next: ";
+            for (size_t i = 0; i < g_queue.size(); i++) { Game n; q += (i ? ", " : "") + (find_game(g_queue[i].tid, n) ? n.name : g_queue[i].tid); }
+        }
+        ImGui::PushFont(F_REG, px(22)); ImGui::SetCursorPos(ImVec2(m, ds.y - px(178) - px(46)));
+        ImGui::PushStyleColor(ImGuiCol_Text, v4(C_ACCENT_SOFT)); ImGui::PushTextWrapPos(m + w); ImGui::TextUnformatted(q.c_str()); ImGui::PopTextWrapPos(); ImGui::PopStyleColor(); ImGui::PopFont();
+    }
     ImGui::SetCursorPos(ImVec2(m, ds.y - px(178)));
-    if (!done) { if (big_button("Stop", px(300))) g_job->cancel(); focus_here(); ImGui::SameLine(); if (big_button("Back (keeps building)", px(420))) back(); }
+    if (!done) {
+        if (big_button("Stop", px(260))) g_job->cancel(); focus_here(); ImGui::SameLine(); if (big_button("Back (keeps building)", px(400))) back();
+        // Screen off (as the Android app's): the screen goes black, which on an OLED panel is off, and the launcher draws a few frames a second; any button wakes it
+        ImGui::SameLine(); if (big_button("Screen off", px(280))) g_dim = true;
+        if (!g_queue.empty()) { ImGui::SameLine(); if (big_button("Clear the queue", px(320))) g_queue.clear(); }
+    }
     else {
         if (ok && !g_job_tid.empty()) {
             static Job *refreshed = nullptr; if (refreshed != g_job.get()) { LIB.refresh_builds(); refreshed = g_job.get(); }   // once per finished build
             Game g;
             if (find_game(g_job_tid, g) && g.state == GameState::Ready) { if (big_button("Play now", px(300), true)) { g_job.reset(); back(); start_play(g); return; } focus_here(); ImGui::SameLine(); }
         }
-        if (big_button("Done", px(300), g_job_tid.empty() || !ok)) { if (!ok && !g_job->cancelled) {} g_job.reset(); back(); g_focus_first = true; return; }
+        if (big_button("Done", px(300), g_job_tid.empty() || !ok)) { if (g_queue.empty()) g_queue_results.clear(); g_job.reset(); back(); g_focus_first = true; return; }
         if (!ok || g_job_tid.empty()) focus_here();
         ImGui::SameLine(); if (big_button("Open the full log", px(380))) { g_log_path = g_job->log_path; g_log_text = read_file(g_log_path, 4 << 20); go(Screen::Log); g_focus_first = true; }
         if (!ok) { ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::Text("Log: %s", g_job->log_path.c_str()); ImGui::PopStyleColor(); ImGui::PopFont(); }
     }
-    if (back_pressed() && !g_stack.empty()) { if (done) g_job.reset(); back(); }
+    if (back_pressed() && !g_stack.empty()) { if (done) { g_job.reset(); if (g_queue.empty()) g_queue_results.clear(); } back(); }
     hints({{"A", "Select"}, {"B", done ? "Close" : "Back"}});
 }
 
@@ -694,7 +756,7 @@ static void screen_settings() {
     link_row("Your Miis", "Make Miis that games list as the console's own (Mario Kart, Tomodachi Life, ...)", w, [] { g_miis_loaded = false; go(Screen::Miis); g_focus_first = true; });
     section("Steam");
     link_row("Add all built games to Steam", steam_users().empty() ? "Steam is not set up on this handheld" : "Shortcuts with artwork, so they can be played from Game Mode", w, [] {
-        std::vector<Game> ready; for (auto &g : LIB.snapshot()) if (g.state == GameState::Ready) ready.push_back(g);
+        std::vector<Game> ready; for (auto &g : LIB.snapshot()) if (!g.pack_dir.empty()) ready.push_back(g);   // an older build plays too (its shortcut keeps working after a rebuild)
         if (ready.empty()) message("No games to add", "Build a game first; built games can then be added to Steam."); else add_to_steam(ready); });
     section("Updates");
     if (toggle_row("Check for updates when it starts", "Asks GitHub for a newer Peanuts Native for Linux; it never updates without asking you", C.get("update_check", "1") == "1", w))
@@ -1177,8 +1239,11 @@ int main(int argc, char **argv) {
             g_job = std::make_shared<Job>(); g_job->title = "Building " + LIB.games[2].name; g_job->running = true; g_job_tid = LIB.games[2].tid;
             g_job->started = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - 754; g_job->set_phase("Translating shaders (the longest step)"); g_job->progress = 0.62f;
             for (auto *l : {"+ nximport_cli --keys prod.keys nup ...", "import: 6.2 GiB in 41.3s", "pack_android.py: rewriting main (12.4 MiB)", "shaders: 41,228 of 66,410 translated", "[RED] example: one shader was skipped"}) g_job->add_line(l);
+            if (getenv("PNL_DEMO_QUEUE")) { g_queue.push_back({LIB.games[4].tid, false}); g_queue.push_back({LIB.games[6].tid, false}); g_queue_results.push_back({LIB.games[1].name, true}); }
             go(Screen::Build);
+            if (!strcmp(getenv("PNL_DEMO_DIM") ? getenv("PNL_DEMO_DIM") : "", "1")) g_dim = true;
         }
+        if (sc && !strcmp(sc, "rebuild")) { LIB.games[3].pack_dir = "/demo"; LIB.games[3].state = GameState::NeedsRebuild; g_sel_tid = LIB.games[3].tid; go(Screen::Game); }
     }
     bool quit = false;
     while (!quit) {
@@ -1196,15 +1261,41 @@ int main(int argc, char **argv) {
                 }
             }
             while (SDL_PollEvent(&e)) if (e.type == SDL_EVENT_QUIT) quit = true;
-            if (g_play_pid > 0) { SDL_Delay(100); continue; }
+            if (g_play_pid > 0) { queue_advance(); SDL_Delay(100); continue; }   // the queue goes on while a game plays
         }
         while (SDL_PollEvent(&e)) {
+            if (g_dim) {   // Screen off: the first button, key, click or touch only wakes the screen
+                bool input = e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_FINGER_DOWN ||
+                             e.type == SDL_EVENT_MOUSE_WHEEL || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value > 16000 || e.gaxis.value < -16000)) ||
+                             (e.type == SDL_EVENT_MOUSE_MOTION && (std::fabs(e.motion.xrel) + std::fabs(e.motion.yrel) > 8));
+                if (input) { g_dim = false; g_focus_first = true; continue; }
+                if (e.type != SDL_EVENT_QUIT && e.type != SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.type != SDL_EVENT_GAMEPAD_ADDED && e.type != SDL_EVENT_GAMEPAD_REMOVED &&
+                    e.type != SDL_EVENT_KEY_UP && e.type != SDL_EVENT_GAMEPAD_BUTTON_UP && e.type != SDL_EVENT_MOUSE_BUTTON_UP) continue;
+            }
             ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) quit = true;
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(W)) quit = true;
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F11) SDL_SetWindowFullscreen(W, !(SDL_GetWindowFlags(W) & SDL_WINDOW_FULLSCREEN));
         }
         if (SDL_GetWindowFlags(W) & SDL_WINDOW_MINIMIZED) { SDL_Delay(50); continue; }
+        if (g_quit_request) quit = true;
+        queue_advance();
+        if (g_dim) {   // black, a few frames a second; a faint line of where the build is, moving every minute so no pixel stays lit
+            SDL_SetRenderDrawColor(R, 0, 0, 0, 255); SDL_RenderClear(R);
+            ImGui_ImplSDLRenderer3_NewFrame(); ImGui_ImplSDL3_NewFrame(); ImGui::NewFrame();
+            {   std::string t;
+                if (g_job) { int pc = g_job->progress >= 0 ? (int)(g_job->progress * 100) : -1; Game jg;
+                    t = (find_game(g_job_tid, jg) ? jg.name + "  " : std::string()) + (g_job->done ? (g_job->rc == 0 ? "done" : "stopped") : pc >= 0 ? std::to_string(pc) + " %" : "building");
+                    if (!g_queue.empty()) t += "  ·  " + std::to_string(g_queue.size()) + " queued"; }
+                ImVec2 ds2 = io.DisplaySize; int slot = (int)(SDL_GetTicks() / 60000) % 7;
+                ImGui::GetForegroundDrawList()->AddText(F_REG, px(20), ImVec2(px(60) + slot * ds2.x / 9, px(40) + slot * ds2.y / 9), IM_COL32(60, 60, 60, 255), t.c_str()); }
+            ImGui::Render(); SDL_SetRenderScale(R, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+            ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), R);
+            if (shot && ++frame == shot_frames) { SDL_Surface *sf = SDL_RenderReadPixels(R, nullptr); if (sf) { SDL_SaveBMP(sf, shot); SDL_DestroySurface(sf); } quit = true; }
+            SDL_RenderPresent(R);
+            if (!shot) SDL_Delay(250);
+            continue;
+        }
         int ww, wh; SDL_GetRenderOutputSize(R, &ww, &wh);
         if (wh != last_h && wh > 0) {
             last_h = wh; S = std::max(0.6f, wh / 1080.f);

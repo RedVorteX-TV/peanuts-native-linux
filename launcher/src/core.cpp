@@ -400,7 +400,9 @@ void Library::rescan() {
             if (!g.is_nup && C.game(g.tid, "version_pick", "").empty() && !g.built_version.empty()) {
                 uint32_t bv = (uint32_t)strtoul(g.built_version.c_str(), nullptr, 10);
                 bool here = bv == 0 ? !g.base.empty() : std::any_of(g.updates.begin(), g.updates.end(), [&](const GameFile &u) { return u.version == bv; });
-                if (here && bv != g.version) {
+                // the build keeps its own copy of the game and the update (its .nup), so a removed update file does not make it older: it stays the build it is
+                if (!here && !g.pack_dir.empty()) g.files_gone = true;
+                if ((here || g.files_gone) && bv != g.version) {
                     g.version = bv; g.version_supported = false;
                     if (g.cat) for (auto &b : g.cat->builds) if (b.second == bv) g.version_supported = true;
                     refresh_build(g);
@@ -408,6 +410,22 @@ void Library::rescan() {
             }
             out.push_back(std::move(g));
         }
+        // built games whose files are all gone from the folders: they still play from the build's own copy (and from their Steam shortcut)
+        {   std::set<std::string> listed; for (auto &g : out) listed.insert(g.tid);
+            if (DIR *d = opendir(builds_root().c_str())) {
+                while (struct dirent *e = readdir(d)) {
+                    std::string tid = e->d_name; if (tid.size() != 16 || tid.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos) continue;
+                    for (auto &ch : tid) ch = (char)toupper((unsigned char)ch);
+                    if (listed.count(tid)) continue;
+                    Game g; g.tid = tid; g.cat = CAT.find(tid); if (!g.cat) continue;
+                    g.name = g.cat->name; refresh_build(g); if (g.pack_dir.empty()) continue;
+                    g.version = (uint32_t)strtoul(g.built_version.c_str(), nullptr, 10);
+                    for (auto &b : g.cat->builds) if (b.second == g.version) g.version_supported = true;
+                    g.files_gone = true; refresh_build(g);
+                    out.push_back(std::move(g));
+                }
+                closedir(d);
+            } }
         std::sort(out.begin(), out.end(), [](const Game &a, const Game &b) {
             if ((a.cat != nullptr) != (b.cat != nullptr)) return a.cat != nullptr;
             return lower(a.name) < lower(b.name); });

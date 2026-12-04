@@ -117,6 +117,7 @@ struct Game {
     // its build
     std::string build_dir, pack_dir, nup;   // pack_dir / nup empty: not built
     std::string built_version;
+    bool files_gone = false;         // built, but the file(s) the build was made from are no longer in the folders: it plays from its own copy, Build again needs them back
     std::string icon_path;
     GameState state = GameState::Unsupported;
     std::string supported_versions() const;
