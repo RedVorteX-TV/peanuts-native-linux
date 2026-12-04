@@ -545,13 +545,6 @@ void clocks(bool on) {
 }
 
 // ---------- play ----------
-const std::vector<std::pair<std::string, std::string>> &game_languages() {
-    static const std::vector<std::pair<std::string, std::string>> L = {
-        {"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "Japanese"}, {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"},
-        {"es", "Spanish (Spain)"}, {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"}, {"ru", "Russian"},
-        {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
-    return L;
-}
 // The frame rate cap (as the Android app's Game settings › Frame rate cap and its in-game panel): one file a game, <data>/fps/<title id>, holding the stored cap
 // (-2 = Game owned; on a frame-limit game 0 is 60 fps, on an fps_target game the game's own), absent for the default. peanuts-run's in-game menu writes it too
 // (PNL_FPS_SAVE), so a pick there is the next start's
@@ -578,12 +571,6 @@ const FpsCaps &fps_caps(const std::string &tid) {
     return cache[tid] = f;
 }
 
-std::string game_language(const std::string &tid) {
-    std::string v = C.game(tid, "language", "");
-    if (v.empty() || v == "default") v = C.get("language", "system");
-    return v.empty() ? "system" : v;
-}
-
 // Uncached GPU memory (DM_VK_GUEST_UNCACHED=1) by default only where the cached type showed stale data on Turnip + mainline msm
 std::string guest_uncached_default(const std::string &tid) {
     return tid == "01003D200BAA2000"     // Mystery Dungeon DX: posed models (spikes) and text torn, the GPU reading the game's pools stale
@@ -594,12 +581,9 @@ std::string guest_uncached_default(const std::string &tid) {
 pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
-    // the game language (as the Android app's Game settings › Game language): the game's own choice, else Settings' default, else the system's language;
-    // pnl_tool.py makes it one the game's NACP has (a European Xenoblade Chronicles 3 has no American English and crashed at boot given the host's en-US)
-    std::string lang = game_language(g.tid);
     // the frame rate: the game's stored cap (Game settings or the in-game menu), and the screen's refresh rate (caps above 60, display-paced games)
     mkdirs(P.data + "/fps");
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--lang", lang, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
@@ -654,6 +638,15 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
+    { std::string l = C.game(g.tid, "language", ""); if (l == "system" || l == "default") l = "";   // values this fork's 1.3.x launcher stored
+      if (l.empty()) l = system_lang_code();   // Game settings › Game language: the system's by default
+      uint32_t flags = 0; for (auto &e : env) if (e.rfind("PNL_NACP_LANGS=", 0) == 0) flags = (uint32_t)strtoul(e.c_str() + 15, nullptr, 16);
+      if (l.empty() && flags) l = "en-US";   // the host's default must fit the game too
+      std::string r = game_language_supported(l, flags);   // a language the game lacks becomes one it has, as the console does (issue #3: XC3's European release has no en-US)
+      if (!r.empty()) env.push_back("DM_LANG=" + r); }
+    { std::string crt = C.game(g.tid, "crt", "0");   // the CRT filter (Peanuts Native 0.1.11: DM_VK_CRT 1-5), and on the bottom screen too
+      if (crt != "0" && !crt.empty()) { env.push_back("DM_VK_CRT=" + crt); if (C.get("crt_bottom", "0") == "1") env.push_back("PNL_BOTTOM_CRT=" + crt); } }
+    env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
     env.push_back("PNL_COMPANION_WRITES=" + C.game(g.tid, "companion_writes", "1"));   // off: the companion's writes are logged, not made (game settings)
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
@@ -689,26 +682,72 @@ static std::string json_str(const std::string &j, const std::string &key) {   //
     std::string out; for (size_t i = k + 1; i < j.size() && j[i] != '"'; i++) { if (j[i] == '\\' && i + 1 < j.size()) i++; out += j[i]; }
     return out;
 }
-std::string companion_source(const std::string &tid) {
-    std::string imp = P.data + "/companions/" + tid, bun = P.share + "/companions/" + tid;
-    auto ok = [](const std::string &d) { return is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json"); };
-    // an imported package whose module was converted from Android's gives way to a bundled one with a real Linux module
-    if (ok(imp) && ok(bun) && read_file(imp + "/dualscreen/manifest.json").find("\"converted_from\"") != std::string::npos) return bun;
-    if (ok(imp)) return imp;
-    if (ok(bun)) return bun;
+// The game's main build ID, from its build (pack.tsv's "build	main=<id>"), upper case; "" when not built
+std::string game_main_build(const Game &g) {
+    if (g.pack_dir.empty()) return "";
+    for (auto &l : split(read_file(g.pack_dir + "/pack.tsv"), '\n')) if (l.rfind("build\tmain=", 0) == 0) { std::string v = trim(l.substr(11)); for (auto &c : v) c = (char)toupper((unsigned char)c); return v; }
     return "";
 }
-std::string companion_label(const std::string &tid) {
-    std::string src = companion_source(tid); if (src.empty()) return "";
-    std::string pj = read_file(src + "/package.json");
-    std::string name = json_str(pj, "display_name"); if (name.empty()) name = json_str(pj, "name");
-    std::string ver = json_str(pj, "version");
-    std::string l = name.empty() ? "Companion" : name; if (!ver.empty()) l += " " + ver;
-    if (src.rfind(P.data, 0) == 0) l += " (imported)";
+// The companion packages a game can use: the imported one (Game settings › Import), the bundled one, and the bundled variants (another package for the same title,
+// <bundled>.variants/<package>: Tears of the Kingdom's companion and its Purah Pad edition). key: "imported", "bundled", "variant:<package>"
+std::vector<CompanionChoice> companion_choices(const Game &g) {
+    std::vector<CompanionChoice> r;
+    auto ok = [](const std::string &d) { return is_file(d + "/package.json") && is_file(d + "/dualscreen/manifest.json"); };
+    std::string build = game_main_build(g);
+    auto add = [&](const std::string &key, const std::string &dir) {
+        if (!ok(dir)) return;
+        CompanionChoice c; c.key = key; c.dir = dir;
+        std::string pj = read_file(dir + "/package.json"), man = read_file(dir + "/dualscreen/manifest.json");
+        c.name = json_str(pj, "display_name"); if (c.name.empty()) c.name = json_str(pj, "name"); if (c.name.empty()) c.name = "Companion";
+        c.version = json_str(pj, "version");
+        c.converted = man.find("\"converted_from\"") != std::string::npos;
+        // the builds its reader module takes (manifest module.build_ids): fits when it lists none, the game's build is unknown, or one matches the first 16 digits
+        std::vector<std::string> ids; size_t k = man.find("\"build_ids\"");
+        if (k != std::string::npos) { size_t e = man.find(']', k); std::string list = man.substr(k, e == std::string::npos ? std::string::npos : e - k);
+            for (size_t q = list.find('"', 11); q != std::string::npos; q = list.find('"', q + 1)) { size_t q2 = list.find('"', q + 1); if (q2 == std::string::npos) break; ids.push_back(list.substr(q + 1, q2 - q - 1)); q = q2; } }
+        c.fits = ids.empty() || build.size() < 16;
+        for (auto id : ids) { for (auto &ch : id) ch = (char)toupper((unsigned char)ch); if (id.size() >= 16 && build.size() >= 16 && id.compare(0, 16, build, 0, 16) == 0) c.fits = true; }
+        r.push_back(c);
+    };
+    add("imported", P.data + "/companions/" + g.tid);
+    std::string bun = P.share + "/companions/" + g.tid;
+    add("bundled", bun);
+    if (DIR *d = opendir((bun + ".variants").c_str())) {
+        std::vector<std::string> names; while (struct dirent *e = readdir(d)) if (e->d_name[0] != '.') names.push_back(e->d_name);
+        closedir(d); std::sort(names.begin(), names.end());
+        for (auto &n : names) add("variant:" + n, bun + ".variants/" + n);
+    }
+    return r;
+}
+// The one the next start uses: the player's pick (Game settings › Companion package), else automatic: the imported one when it fits the game's build (an import is the
+// player's choice; issue #4: the bundled Purah Pad edition was used over an imported Tears of the Kingdom companion), unless it is an Android module converted here and a
+// bundled package of the same name, with a real Linux module, fits too; then the bundled one, then a bundled variant that fits; then anything there is
+static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs) {
+    std::string want = C.game(g.tid, "companion_pick", "");
+    for (size_t i = 0; i < cs.size(); i++) if (!want.empty() && cs[i].key == want) return (int)i;
+    int imp = -1; for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "imported") imp = (int)i;
+    if (imp >= 0 && cs[imp].fits) {
+        if (cs[imp].converted) for (size_t i = 0; i < cs.size(); i++) if ((int)i != imp && cs[i].fits && cs[i].name == cs[imp].name) return (int)i;
+        return imp;
+    }
+    for (size_t i = 0; i < cs.size(); i++) if (cs[i].key != "imported" && cs[i].fits) return (int)i;
+    for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "bundled") return (int)i;
+    return cs.empty() ? -1 : 0;
+}
+std::string companion_source(const Game &g) {
+    auto cs = companion_choices(g); int i = companion_pick(g, cs);
+    return i < 0 ? "" : cs[i].dir;
+}
+std::string companion_label(const Game &g) {
+    auto cs = companion_choices(g); int i = companion_pick(g, cs);
+    if (i < 0) return "";
+    std::string l = cs[i].name; if (!cs[i].version.empty()) l += " " + cs[i].version;
+    if (cs[i].key == "imported") l += " (imported)";
+    if (!cs[i].fits) l += " (made for another update of the game)";
     return l;
 }
 bool companion_install(const Game &g, std::string *why) {
-    std::string src = companion_source(g.tid);
+    std::string src = companion_source(g);
     if (src.empty()) { if (why) *why = "no companion package for this game"; return false; }
     std::string root = g.build_dir + "/" + g.tid + "-work/peanuts", dst = root + "/DualScreen-" + g.tid;
     std::string stamp = src + "\n" + read_file(src + "/package.json") + read_file(src + "/dualscreen/manifest.json");
@@ -723,6 +762,78 @@ bool companion_install(const Game &g, std::string *why) {
     run_capture({"rm", "-rf", old}, {}, out);
     return true;
 }
+// ---------- saves ----------
+std::vector<EmuSave> saves_from_emus(const std::string &tid) {
+    std::string out; std::vector<EmuSave> r;
+    run_capture({P.python, P.engine + "/pnl_tool.py", "saves-emu", tid}, tool_env(), out);
+    for (auto &l : split(out, '\n')) { auto f = split(l, '\t'); if (f.size() >= 4 && (f[0] == "main" || f[0] == "device")) r.push_back({f[0], f[1], f[2], atoll(f[3].c_str())}); }
+    std::sort(r.begin(), r.end(), [](const EmuSave &a, const EmuSave &b) { return a.mtime > b.mtime; });
+    return r;
+}
+static bool save_tool(const std::vector<std::string> &args, std::string &msg) {
+    std::vector<std::string> a = {P.python, P.engine + "/pnl_tool.py"}; a.insert(a.end(), args.begin(), args.end());
+    std::string out; int rc = run_capture(a, tool_env(), out); msg.clear();
+    for (auto &l : split(out, '\n')) {
+        if (l.rfind("error: ", 0) == 0) { msg = l.substr(7); return false; }
+        if (l.rfind("backup=", 0) == 0) msg += "Your old save was backed up to " + l.substr(7) + ". ";
+        if (l.rfind("out=", 0) == 0) msg += "Saved to " + l.substr(4) + ". ";
+        if (l.rfind("files=", 0) == 0) msg += l.substr(6) + " files imported. ";
+    }
+    if (rc) { msg = "It did not work (" + std::to_string(rc) + "): " + trim(out); return false; }
+    return true;
+}
+bool save_import(const std::string &tid, const std::string &src, const std::string &dev, std::string &msg) {
+    std::vector<std::string> a = {"save-import", tid, P.data, src}; if (!dev.empty()) a.push_back(dev);
+    return save_tool(a, msg);
+}
+bool save_export(const std::string &tid, const std::string &out, std::string &msg) { return save_tool({"save-export", tid, P.data, out}, msg); }
+std::vector<std::pair<std::string, std::string>> save_backups(const std::string &tid) {
+    std::string out; std::vector<std::pair<std::string, std::string>> r;
+    run_capture({P.python, P.engine + "/pnl_tool.py", "save-backups", tid, P.data}, tool_env(), out);
+    for (auto &l : split(out, '\n')) { auto f = split(l, '\t'); if (f.size() >= 2) r.push_back({f[0], f[1]}); }
+    return r;
+}
+bool save_exists(const std::string &tid) {
+    DIR *d = opendir((P.data + "/saves/" + tid).c_str()); if (!d) return false;
+    bool any = false; while (struct dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { any = true; break; }
+    closedir(d); return any;
+}
+
+// ---------- the game's language ----------
+const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES = {
+    {"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "Japanese"}, {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"},
+    {"es", "Spanish (Spain)"}, {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"}, {"ru", "Russian"},
+    {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"}, {"pl", "Polish"}, {"th", "Thai"}};
+// As the Android app's GameLanguage.supported: the code itself when the game's NACP SupportedLanguageFlag (bit i: NACP_LANGS[i]) has it, else the same language's other
+// variant (en-US → en-GB), else the game's first; flags 0 (unknown): as it is. Polish and Thai (outside the NACP's sixteen) only from a NACP that marks more than sixteen
+static const char *NACP_LANGS[16] = {"en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it", "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR"};
+std::string game_language_supported(const std::string &code, uint32_t flags) {
+    if (code.empty() || !flags) return code;
+    int i = -1; for (int j = 0; j < 16; j++) if (code == NACP_LANGS[j]) i = j;
+    if (i < 0 && (flags >> 16)) return code;
+    if (i >= 0 && (flags >> i & 1)) return code;
+    std::string lang = code.substr(0, code.find('-'));
+    for (int j = 0; j < 16; j++) if ((flags >> j & 1) && std::string(NACP_LANGS[j]).substr(0, std::string(NACP_LANGS[j]).find('-')) == lang) return NACP_LANGS[j];
+    for (int j = 0; j < 16; j++) if (flags >> j & 1) return NACP_LANGS[j];
+    return code;
+}
+// As the Android app's GameLanguage.code: fr_CA.UTF-8 is fr-CA, en_GB is en-GB, pt_BR is pt-BR, es_MX is es-419, zh_TW is zh-Hant
+std::string system_lang_code() {
+    const char *v = nullptr;
+    for (const char *k : {"LC_ALL", "LC_MESSAGES", "LANG"}) { const char *e = getenv(k); if (e && *e && strcmp(e, "C") && strcmp(e, "POSIX")) { v = e; break; } }
+    if (!v) return "";
+    std::string t = v; t = t.substr(0, t.find('.')); t = t.substr(0, t.find('@'));
+    std::string lang = lower(t.substr(0, t.find('_'))), region = t.find('_') != std::string::npos ? lower(t.substr(t.find('_') + 1)) : "";
+    if (lang == "ja") return "ja";
+    if (lang == "en") return region.empty() || region == "us" || region == "ca" || region == "ph" ? "en-US" : "en-GB";
+    if (lang == "fr") return region == "ca" ? "fr-CA" : "fr";
+    if (lang == "de" || lang == "it" || lang == "nl" || lang == "ru" || lang == "ko" || lang == "pl" || lang == "th") return lang;
+    if (lang == "es") return region.empty() || region == "es" ? "es" : "es-419";
+    if (lang == "pt") return region == "br" ? "pt-BR" : "pt";
+    if (lang == "zh") return region == "tw" || region == "hk" || region == "mo" ? "zh-Hant" : "zh-Hans";
+    return "";
+}
+
 std::string companion_import(const std::string &zip, std::string &why) {
     std::string out;
     int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "import-dsmod", zip, P.data + "/companions"}, tool_env(), out);

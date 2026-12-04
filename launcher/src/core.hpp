@@ -151,8 +151,6 @@ std::string clocks_installer_path();              // writes the one-time install
 std::shared_ptr<Job> build_job(const Game &g, bool force);
 struct PlayResult { int rc = 0; bool crashed = false; std::string log; double seconds = 0; };
 // Starts the game; the launcher waits on it with play_wait
-// the game language: the console codes and their names; a game's choice ("" = Settings' default), else Settings' ("system" = the system's language)
-const std::vector<std::pair<std::string, std::string>> &game_languages();
 // the frame rate cap: the stored choice ("" = the default), the choices pnl_tool.py fps-caps works out from the profile (cached), the screen's refresh rate (ui.cpp)
 struct FpsCaps { std::string list, dflt; std::vector<std::pair<std::string, std::string>> choices; };
 std::string fps_choice(const std::string &tid);
@@ -160,18 +158,31 @@ void fps_choice_set(const std::string &tid, const std::string &v);
 const FpsCaps &fps_caps(const std::string &tid);
 extern int g_display_hz;
 std::string guest_uncached_default(const std::string &tid);   // "1" for the games that start with uncached GPU memory (Game settings › Uncached GPU memory)
-std::string game_language(const std::string &tid);
 pid_t play_start(const Game &g, std::string &log_path, std::string &error);
 bool play_poll(pid_t pid, int &rc);   // true once it has ended
 void clocks(bool on);
 
 // ---------- The bottom screen (Eden Duo companion packages) ----------
 // The package for a game: one you imported (<data>/companions/<title id>) wins over the one in this AppImage (<share>/companions/<title id>). Empty: none
-std::string companion_source(const std::string &tid);
-std::string companion_label(const std::string &tid);   // "Persona 5 Royal companion 1.2.0 (imported)" and so on
+struct CompanionChoice { std::string key, dir, name, version; bool converted = false, fits = true; };
+std::vector<CompanionChoice> companion_choices(const Game &g);   // imported, bundled, bundled variants
+std::string game_main_build(const Game &g);
+std::string companion_source(const Game &g);
+std::string companion_label(const Game &g);   // "Persona 5 Royal companion 1.2.0 (imported)" and so on
 // Puts the package where the game's host looks (builds/<id>/<id>-work/peanuts/DualScreen-<id>), when it is missing or different. false: no package
 bool companion_install(const Game &g, std::string *why = nullptr);
 // A .dsmod.zip from the Eden Duo companions releases: checked and unpacked into <data>/companions/<its title id>. Returns the title id, or "" with why
+// saves: from and to Eden (and yuzu, citron, sudachi, suyu, torzu), as a .zip, and the backups made before each import (builder/pnl_tool.py save-*)
+struct EmuSave { std::string kind, path, emu; long long mtime = 0; };   // kind: main or device
+std::vector<EmuSave> saves_from_emus(const std::string &tid);
+bool save_import(const std::string &tid, const std::string &src, const std::string &device_src, std::string &msg);
+bool save_export(const std::string &tid, const std::string &out, std::string &msg);
+std::vector<std::pair<std::string, std::string>> save_backups(const std::string &tid);   // (folder, name), newest first
+bool save_exists(const std::string &tid);
+// the game's language (Game settings): a console language code passed as DM_LANG, "" for the system's language
+extern const std::vector<std::pair<std::string, std::string>> GAME_LANGUAGES;   // (code, name)
+std::string system_lang_code();
+std::string game_language_supported(const std::string &code, uint32_t nacp_flags);   // the console's code for $LANG / $LC_ALL / $LC_MESSAGES, "" when it has none
 std::string companion_import(const std::string &zip, std::string &why);
 void companion_autoimport();
 bool amiibo_on(const std::string &tid);   // the game's amiibo switch (on by default for a game AmiiboAPI lists)   // .dsmod.zip files in the games / updates folders: imported on each scan
