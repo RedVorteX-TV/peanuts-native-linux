@@ -53,6 +53,8 @@ static void SDLCALL feed(void *user, SDL_AudioStream *as, int need, int total) {
 
 aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **out) {
     *out = NULL;
+    // ask the sound server for small chunks (about 5 ms); PNL_AUDIO_FRAMES=N asks N instead
+    if (!getenv("SDL_AUDIO_DEVICE_SAMPLE_FRAMES")) { const char *e = getenv("PNL_AUDIO_FRAMES"); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, e && *e ? e : "256"); }
     if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) { fprintf(stderr, "[RED] audio: SDL audio does not start: %s\n", SDL_GetError()); return AAUDIO_ERROR_UNAVAILABLE; }
     if (b->ch < 1 || b->ch > 8) return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
     AAudioStream *s = calloc(1, sizeof *s); if (!s) return AAUDIO_ERROR_NO_MEMORY;
@@ -65,6 +67,14 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStr
     SDL_AudioSpec spec = {s->fmt == AAUDIO_FORMAT_PCM_FLOAT ? SDL_AUDIO_F32 : SDL_AUDIO_S16, s->ch, s->rate};
     s->as = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, s);
     if (!s->as) { fprintf(stderr, "[RED] audio: no output stream (%s)\n", SDL_GetError()); free(s); return AAUDIO_ERROR_UNAVAILABLE; }
+    // The burst is what the sound card really takes at once: the host keeps a ring of that much (plus 5 ms) filled from the game when it is 10 ms or more, so a game that
+    // queues little (Octopath Traveler 0, Final Fantasy) is not cut into silence and garbled when the server asks for a big chunk
+    SDL_AudioSpec dev; int dev_frames = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s->as), &dev, &dev_frames) && dev_frames > 0 && dev.freq > 0) {
+        int32_t f = (int32_t)((int64_t)dev_frames * s->rate / dev.freq);
+        if (f > s->burst) { s->burst = f; if (s->cap < 8 * s->burst) s->cap = 8 * s->burst; s->size = 4 * s->burst; }
+        fprintf(stderr, "[audio] device %d Hz, %d frames a chunk; burst %d frames\n", dev.freq, dev_frames, s->burst);
+    }
     *out = s; return AAUDIO_OK;
 }
 aaudio_result_t AAudioStream_close(AAudioStream *s) {
