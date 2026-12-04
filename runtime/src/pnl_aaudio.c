@@ -53,8 +53,8 @@ static void SDLCALL feed(void *user, SDL_AudioStream *as, int need, int total) {
 
 aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **out) {
     *out = NULL;
-    // ask the sound server for small chunks (about 5 ms); PNL_AUDIO_FRAMES=N asks N instead
-    if (!getenv("SDL_AUDIO_DEVICE_SAMPLE_FRAMES")) { const char *e = getenv("PNL_AUDIO_FRAMES"); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, e && *e ? e : "256"); }
+    // ask the sound server for 1024-frame chunks (about 21 ms; smaller garbled Octopath Traveler 0 and Final Fantasy on the Thor); PNL_AUDIO_FRAMES=N asks N instead
+    if (!getenv("SDL_AUDIO_DEVICE_SAMPLE_FRAMES")) { const char *e = getenv("PNL_AUDIO_FRAMES"); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, e && *e ? e : "1024"); }
     if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) { fprintf(stderr, "[RED] audio: SDL audio does not start: %s\n", SDL_GetError()); return AAUDIO_ERROR_UNAVAILABLE; }
     if (b->ch < 1 || b->ch > 8) return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
     AAudioStream *s = calloc(1, sizeof *s); if (!s) return AAUDIO_ERROR_NO_MEMORY;
