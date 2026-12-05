@@ -614,6 +614,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // Game settings › Uncached GPU memory turns it on or off for each game (on by default only for the games in guest_uncached_default); a
     // "DM_VK_GUEST_UNCACHED" line in a game's extra environment comes later and wins
     if (C.game(g.tid, "guest_uncached", guest_uncached_default(g.tid)) == "1") env.push_back("DM_VK_GUEST_UNCACHED=1");
+    // Game settings › Large audio chunks: the original port's way (1024-frame chunks, the host's feeder ring: Octopath Traveler 0 and Final Fantasy on the Thor)
+    // instead of this fork's default, PipeWire's quantum forced to 256 while the game plays (Sparking! ZERO on the Odin 3: 0 underruns). Off for every game
+    // unless turned on; a PNL_AUDIO_FORCE_QUANTUM line in a game's extra environment comes later and wins
+    if (C.game(g.tid, "audio_large_chunks", "0") == "1") env.push_back("PNL_AUDIO_FORCE_QUANTUM=0");
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
     static const std::pair<const char *, const char *> game_env[] = {
         {"01003D200BAA2000", "DM_VK_POOL_FB=0"},   // Mystery Dungeon DX: menu art, the "!" emote and the sky scrambled with the texture pool reads on

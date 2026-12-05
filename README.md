@@ -77,7 +77,7 @@ and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line i
 
 **Sound:** the audio device is asked for 5 ms periods, as Android's low-latency AAudio streams call back, and the period it really gets is reported as the stream's
 burst (`runtime/src/pnl_aaudio.c`): SDL on PipeWire called back with 21 ms at a time, more than games that keep a few 5 ms blocks queued had ready, and the
-gaps broke up the sound. A device that keeps a longer period turns on the host's own feeder ring. `PNL_AUDIO_FRAMES=<n>` (a game's extra environment) changes the period.
+gaps broke up the sound. A device that keeps a longer period turns on the host's own feeder ring. `PNL_AUDIO_FRAMES=<n>` (a game's extra environment) changes the period. Game settings › *Large audio chunks* (off by default) uses the original port's way for that game instead: 1024-frame chunks and the host's feeder ring.
 
 **Build queue:** Build on another game while one builds adds it to a queue (as the Android app's Builds page); each starts when the one before it ends, also
 while you play. The build page lists what is next and how the queue's earlier builds ended; Stop stops that build (the queue goes on once you close it),
