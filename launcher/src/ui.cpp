@@ -1347,9 +1347,9 @@ static void screen_game_settings() {
     if (toggle_row("Background shader builds", nullptr, gv("pso_async", "1") == "1", w)) C.set(key("pso_async"), gv("pso_async", "1") == "1" ? "0" : "1");
     if (toggle_row("RAM saver", "Keeps big texture pools in a file instead of memory (for the largest games)", gv("ram_saver", "0") == "1", w)) C.set(key("ram_saver"), gv("ram_saver", "0") == "1" ? "0" : "1");
     { std::string d = guest_uncached_default(g.tid);
-      if (toggle_row("Uncached GPU memory", "On only if the game shows torn models, garbled text or crashes; off is much faster (Kirby, ASTRAL CHAIN: 60 fps instead of 26-38)", gv("guest_uncached", d.c_str()) == "1", w))
+      if (toggle_row("Uncached GPU memory", "Try it if the game shows torn models, garbled text or crashes. Off is faster", gv("guest_uncached", d.c_str()) == "1", w))
           C.set(key("guest_uncached"), gv("guest_uncached", d.c_str()) == "1" ? "0" : "1"); }
-    if (toggle_row("Large audio chunks", "On only if the sound breaks up: the original port's way (1024-frame chunks and the host's buffer) instead of 5 ms ones", gv("audio_large_chunks", "0") == "1", w))
+    if (toggle_row("Large audio chunks", "Try it if the game's sound breaks up", gv("audio_large_chunks", "0") == "1", w))
         C.set(key("audio_large_chunks"), gv("audio_large_chunks", "0") == "1" ? "0" : "1");
     if (toggle_row("Motion controls", nullptr, gv("gyro", "1") == "1", w)) C.set(key("gyro"), gv("gyro", "1") == "1" ? "0" : "1");
     if (toggle_row("Rumble", nullptr, gv("rumble", "1") == "1", w)) C.set(key("rumble"), gv("rumble", "1") == "1" ? "0" : "1");
