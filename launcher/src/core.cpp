@@ -559,12 +559,12 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // the GPU and the game write reached the other one stale (Mystery Dungeon DX: spikes and torn text; Kirby's Return to Dream Land Deluxe: its shader programs'
     // control sections read as garbage, then a crash). "DM_VK_GUEST_UNCACHED=0" in a game's extra environment goes back
     env.push_back("DM_VK_GUEST_UNCACHED=1");
+    // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
+    // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
+    // in a game's extra environment turn them back on
+    env.push_back("DM_VK_POOL_FB=0");
+    env.push_back("DM_VK_CS_ASYNC=0");
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
-    static const std::pair<const char *, const char *> game_env[] = {
-        {"01003D200BAA2000", "DM_VK_POOL_FB=0"},   // Mystery Dungeon DX: menu art, the "!" emote and the sky scrambled with the texture pool reads on
-        {"01003D200BAA2000", "DM_VK_CS_ASYNC=0"},  // Mystery Dungeon DX: models burst into spikes now and then with compute work (skinning) run beside the draws
-    };
-    for (auto &ge : game_env) if (g.tid == ge.first) env.push_back(ge.second);
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
