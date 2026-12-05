@@ -59,6 +59,16 @@ static void SDLCALL feed(void *user, SDL_AudioStream *as, int need, int total) {
 
 aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **out) {
     *out = NULL;
+    // The chunk the sound server is asked for (read when SDL opens the physical device, the first stream's open). peanuts-run forces PipeWire's quantum
+    // (PIPEWIRE_QUANTUM, pnl_run.c: 256 unless PNL_AUDIO_FORCE_QUANTUM=0), so the graph really runs at 5 ms, as Android's low-latency streams call back
+    // (Sparking! ZERO on an AYN Odin 3: 0 underruns). Without a forced quantum the server keeps its own minimum (1024 on ArmadaOS), so 1024 is asked and
+    // reported as the burst, which turns on the host's feeder ring (the original port's way: Octopath Traveler 0 and Final Fantasy on the Thor).
+    // PNL_AUDIO_FRAMES=N (or SDL_AUDIO_DEVICE_SAMPLE_FRAMES) asks N instead
+    if (!getenv("SDL_AUDIO_DEVICE_SAMPLE_FRAMES")) {
+        const char *e = getenv("PNL_AUDIO_FRAMES"), *q = getenv("PIPEWIRE_QUANTUM");
+        int want = e && atoi(e) >= 32 ? atoi(e) : q && atoi(q) >= 32 ? atoi(q) : 1024;
+        char v[16]; snprintf(v, sizeof v, "%d", want); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, v);
+    }
     if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) { fprintf(stderr, "[RED] audio: SDL audio does not start: %s\n", SDL_GetError()); return AAUDIO_ERROR_UNAVAILABLE; }
     if (b->ch < 1 || b->ch > 8) return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
     AAudioStream *s = calloc(1, sizeof *s); if (!s) return AAUDIO_ERROR_NO_MEMORY;
@@ -69,20 +79,16 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStr
     s->data = b->data; s->data_user = b->data_user; s->err = b->err; s->err_user = b->err_user;
     atomic_store(&s->state, AAUDIO_STREAM_STATE_OPEN);
     SDL_AudioSpec spec = {s->fmt == AAUDIO_FORMAT_PCM_FLOAT ? SDL_AUDIO_F32 : SDL_AUDIO_S16, s->ch, s->rate};
-    {   // the device's period: 5 ms unless the player set one (read when SDL opens the physical device, the first stream's open)
-        const char *e = getenv("PNL_AUDIO_FRAMES"); int want = e && atoi(e) >= 32 ? atoi(e) : 256;
-        char v[16]; snprintf(v, sizeof v, "%d", want); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, v);
-    }
     s->as = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, s);
     if (!s->as) { fprintf(stderr, "[RED] audio: no output stream (%s)\n", SDL_GetError()); free(s); return AAUDIO_ERROR_UNAVAILABLE; }
-    {   // the burst: the device's real period, in frames of this stream's rate
-        SDL_AudioSpec dev; int frames = 0;
-        if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s->as), &dev, &frames) && frames > 0 && dev.freq > 0) {
-            int32_t b = (int32_t)((int64_t)frames * s->rate / dev.freq);
-            if (b >= 32 && b <= 16384) { s->burst = b; if (s->cap < 4 * b) s->cap = 8 * b; s->size = 4 * b; }
-            fprintf(stderr, "[peanuts-run] audio: %s, device %d Hz, period %d frames (%.1f ms): burst %d frames at %d Hz\n", SDL_GetCurrentAudioDriver(), dev.freq, frames,
-                    1000.0 * frames / dev.freq, s->burst, s->rate);
-        }
+    // The burst is what the sound card really takes at once (the device's chunk, in this stream's frames): the host keeps a feeder ring of that much filled from
+    // the game when it is 10 ms or more, so a game that queues little is not cut into silence when the server asks for a big chunk
+    SDL_AudioSpec dev; int dev_frames = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s->as), &dev, &dev_frames) && dev_frames > 0 && dev.freq > 0) {
+        int32_t f = (int32_t)((int64_t)dev_frames * s->rate / dev.freq);
+        if (f >= 32 && f <= 16384 && f > s->burst) { s->burst = f; if (s->cap < 8 * s->burst) s->cap = 8 * s->burst; s->size = 4 * s->burst; }
+        fprintf(stderr, "[peanuts-run] audio: %s, device %d Hz, %d frames a chunk (%.1f ms): burst %d frames at %d Hz\n", SDL_GetCurrentAudioDriver(), dev.freq, dev_frames,
+                1000.0 * dev_frames / dev.freq, s->burst, s->rate);
     }
     *out = s; return AAUDIO_OK;
 }

@@ -1,7 +1,7 @@
 // The in-game menu (Start + Select). peanuts-run draws it into an RGBA picture and hands it to the host's overlay (nxhost_overlay_set slot 0), which the
 // present draws over every game frame. The game keeps running behind it; while the menu is open the controller's buttons go to the menu only.
 //
-//   Resume · Bottom screen Shown/Hidden · Frame rate cap (the game's / 30 / 60 ...) · Frame rate counter On/Off · Quit game
+//   Resume · Bottom screen Shown/Hidden · Frame rate cap (the game's / 30 / 60 ...) · Frame rate counter On/Off · CRT filter · Quit game
 //
 // Text: Inter (the launcher's font, in the AppImage's share/peanuts-native/fonts) through stb_truetype.
 //
@@ -29,8 +29,18 @@ extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom scree
 int pnl_companion_active(void);
 #include "pnl_amiibo.h"
 
-enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_AMIIBO, IT_QUIT, IT_N };
+enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_CRT, IT_AMIIBO, IT_QUIT, IT_N };
 static void cap_init(void);
+// The CRT filter, changed live: the host reads DM_VK_CRT again at the next frame (vka_ctl.c dm_gfx_ctl_env; vka_present.c crt_mode)
+__attribute__((weak)) void dm_gfx_ctl_env(const char *key, const char *val);
+static const char *const CRT_NAMES[] = {"Off", "Scanlines", "CRT", "Curved CRT", "Dot matrix", "LCD3x"};
+static int crt_now = -1;
+static int crt_get(void) { if (crt_now < 0) { const char *e = getenv("DM_VK_CRT"); crt_now = e ? atoi(e) : 0; if (crt_now < 0 || crt_now > 5) crt_now = 0; } return crt_now; }
+static void crt_step(int dir) {
+    if (!dm_gfx_ctl_env) return;
+    crt_now = (crt_get() + dir + 6) % 6; char v[8]; snprintf(v, sizeof v, "%d", crt_now);
+    dm_gfx_ctl_env("DM_VK_CRT", v); fprintf(stderr, "[peanuts-run] CRT filter: %s\n", CRT_NAMES[crt_now]);
+}
 
 static struct {
     int ok, open, sel, w, h, show_fps, cap, rates;
@@ -203,6 +213,7 @@ static void cap_step(int dir) {
 static int item_shown(int it) {
     if (it == IT_BOTTOM) return pnl_companion_active();
     if (it == IT_AMIIBO) return pnl_amiibo_enabled();
+    if (it == IT_CRT) return dm_gfx_ctl_env != NULL;
     return 1;
 }
 
@@ -232,18 +243,19 @@ void pnl_menu_redraw(void) {
     for (int r = 0; r < n; r++) {
         int it = items[r]; float ry = y + top + r * row; int on = M.sel == it;
         if (on) rrect(px, W, H, x + 24 * s, ry + 6 * s, pw - 48 * s, row - 12 * s, 16 * s, accent);
-        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_AMIIBO ? "amiibo" : "Quit game";
+        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_CRT ? "CRT filter" : it == IT_AMIIBO ? "amiibo" : "Quit game";
         char val[64] = "";
         if (it == IT_AMIIBO) { int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
             if (*on) snprintf(val, sizeof val, "%.40s", on); else snprintf(val, sizeof val, "%s", sr ? "The game is looking" : "Choose one"); }
         if (it == IT_BOTTOM) snprintf(val, sizeof val, "%s", atomic_load(&pnl_bottom_blank) ? "Hidden" : "Shown");
         if (it == IT_CAP) cap_label(val, sizeof val);
         if (it == IT_FPS) snprintf(val, sizeof val, "%s", M.show_fps ? "On" : "Off");
+        if (it == IT_CRT) snprintf(val, sizeof val, "%s", CRT_NAMES[crt_get()]);
         col tc = on ? dark : white, vc = on ? dark : dim;
         float base = ry + row / 2 + 11 * s;
         text(px, W, H, &M.bold, 32 * s, x + 56 * s, base, label, tc);
         if (*val) {
-            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || (it == IT_CAP && (F.list ? F.n > 1 : M.rates)));
+            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || it == IT_CRT || (it == IT_CAP && (F.list ? F.n > 1 : M.rates)));
             char v2[96]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
             text(px, W, H, &M.reg, 30 * s, x + pw - 56 * s - text_w(&M.reg, 30 * s, v2), base, v2, vc);
         }
@@ -300,6 +312,7 @@ static int change(int dir) {
     switch (M.sel) {
     case IT_BOTTOM: atomic_store(&pnl_bottom_blank, !atomic_load(&pnl_bottom_blank)); return 1;
     case IT_CAP: cap_step(dir); return 1;
+    case IT_CRT: crt_step(dir); return 1;
     case IT_FPS: M.show_fps = !M.show_fps; if (!M.show_fps) { nxhost_overlay_set(1, NULL, 0, 0, 0); M.fps_shown = -1; } return 1;
     default: return 0;
     }
