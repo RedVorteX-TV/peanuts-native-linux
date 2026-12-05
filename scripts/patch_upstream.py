@@ -307,6 +307,10 @@ EDITS = [
     ('dm/gfx/vk_android/vka_shader.c',
      "    vka_prog_put(p->serial, out);\n    return 1;\n}\n// A task / mesh shader's base words",
      "#ifdef PEANUTS_LINUX\n    if (!pnl_miss)\n#endif\n    vka_prog_put(p->serial, out);\n    return 1;\n}\n// A task / mesh shader's base words"),
+    # No CPU-cached host-visible memory at all with DM_VK_GUEST_UNCACHED=1 (staging and readback too)
+    ("dm/gfx/vk_android/vka_dev.c",
+     'uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {\n    for (uint32_t i = 0; i < V.memp.memoryTypeCount; i++)\n',
+     'uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {\n#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py): with DM_VK_GUEST_UNCACHED=1 (the Linux default) no CPU-cached host-visible type at all: on the Thor\n    // (mainline msm + Turnip) the cached "coherent" type is not coherent. The guest pools were moved off it, but the staging blocks (the copies of the CPU\'s texel\n    // buffers, uniforms, expanded indices, instance tables) and the readback buffers still took it: what the CPU wrote reached the GPU stale (text and sprites\n    // scrambled, models spiking and flickering, in every game). Asked for HOST_CACHED: none, so every caller takes its fallback without it\n    { static int unc = -1; if (unc < 0) { const char *e = getenv("DM_VK_GUEST_UNCACHED"); unc = e && atoi(e) && !getenv("PNL_STAGING_CACHED"); }\n      if (unc && (want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) return UINT32_MAX;\n      if (unc && (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) avoid |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT; }\n#endif\n    for (uint32_t i = 0; i < V.memp.memoryTypeCount; i++)\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
