@@ -12,11 +12,11 @@ mkdir -p "$W" "$OUT"
 MESA=https://gitlab.freedesktop.org/mesa/mesa.git
 J=$(nproc)
 SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
-$SUDO apt-get install -y -q --no-install-recommends bison flex python3-pip python3-venv libexpat1-dev libzstd-dev zlib1g-dev \
+$SUDO apt-get install -y -q --no-install-recommends bison flex glslang-tools libwayland-bin pkg-config libdrm-dev python3-pip python3-venv libexpat1-dev libzstd-dev zlib1g-dev \
   libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev \
   libwayland-dev wayland-protocols >/dev/null || exit 0
 python3 -m venv "$W/mvenv" && "$W/mvenv/bin/pip" install -q meson mako pyyaml packaging ply || exit 0
-export PATH="$W/mvenv/bin:$PATH"
+export PATH="$W/mvenv/bin:$PATH" CC=gcc CXX=g++
 DEPS=$W/mesa-deps; mkdir -p "$DEPS"
 export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig:$DEPS/lib/aarch64-linux-gnu/pkgconfig:$DEPS/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 
@@ -25,11 +25,11 @@ if [ ! -f "$DEPS/.done" ]; then
   rm -rf "$W/libdrm" "$W/wlp"
   git clone -q --depth 1 https://gitlab.freedesktop.org/mesa/drm.git "$W/libdrm" &&
   meson setup "$W/libdrm/b" "$W/libdrm" --prefix="$DEPS" -Dbuildtype=release -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled \
-    -Dvmwgfx=disabled -Dfreedreno=enabled -Dtests=false -Dman-pages=disabled -Dvalgrind=disabled -Dcairo-tests=disabled >/dev/null &&
-  ninja -C "$W/libdrm/b" install >/dev/null &&
+    -Dvmwgfx=disabled -Dfreedreno=enabled -Dtests=false -Dman-pages=disabled -Dvalgrind=disabled -Dcairo-tests=disabled >"$W/libdrm.log" 2>&1 &&
+  ninja -C "$W/libdrm/b" install >>"$W/libdrm.log" 2>&1 &&
   git clone -q --depth 1 https://gitlab.freedesktop.org/wayland/wayland-protocols.git "$W/wlp" &&
   meson setup "$W/wlp/b" "$W/wlp" --prefix="$DEPS" -Dtests=false >/dev/null && ninja -C "$W/wlp/b" install >/dev/null &&
-  touch "$DEPS/.done" || echo "(turnip: newer libdrm / wayland-protocols did not build: the system's are used)"
+  touch "$DEPS/.done" || { echo "(turnip: newer libdrm / wayland-protocols did not build: the system's are used)"; tail -15 "$W/libdrm.log" 2>/dev/null; }
 fi
 
 build() {   # <name> <git ref>
@@ -41,7 +41,7 @@ build() {   # <name> <git ref>
     -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm -Dgallium-drivers= -Dplatforms=x11,wayland \
     -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
     -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=enabled >"$W/turnip-$name.log" 2>&1 &&
-  ninja -C "$src/b" -j"$J" install >>"$W/turnip-$name.log" 2>&1 || { echo "(turnip $name did not build: left out)"; tail -30 "$W/turnip-$name.log"; return 0; }
+  ninja -C "$src/b" -j"$J" install >>"$W/turnip-$name.log" 2>&1 || { echo "(turnip $name did not build: left out)"; grep -E "ERROR|error:" "$W/turnip-$name.log" | grep -v mtls-dialect | head -20; tail -15 "$W/turnip-$name.log"; return 0; }
   local so; so=$(find "$src/inst" -name libvulkan_freedreno.so | head -1)
   [ -n "$so" ] || { echo "(turnip $name: no libvulkan_freedreno.so)"; return 0; }
   mkdir -p "$OUT/$name"
