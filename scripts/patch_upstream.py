@@ -331,6 +331,10 @@ EDITS = [
     ('dm/host/hle_svc.c',
      '        dm_guest_write_prepare((void *)src, size);\n        memcpy((void *)src, (void *)dst, size);\n        map_del(k - 1);\n',
      '#ifdef PEANUTS_LINUX\n        if (pnl_src_freed(src, size)) { static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16) LOG("PNL: UnmapMemory %#llx -> %#llx +%#llx: its source was freed meanwhile: nothing copied back", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); }\n        else\n#endif\n        { dm_guest_write_prepare((void *)src, size);\n        memcpy((void *)src, (void *)dst, size); }\n        map_del(k - 1);\n'),
+    # PNL: room for the write watch's fault hook (probe.c DM_PROBE_WATCH): the four slots were all taken (FATAL too many page fault hooks)
+    ('dm/host/crash.c',
+     '#define MAX_FAULT_HOOK 4\n',
+     '#define MAX_FAULT_HOOK 8   // PNL (scripts/patch_upstream.py): was 4; the write watch needs a fifth\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
