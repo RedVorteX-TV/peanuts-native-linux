@@ -571,6 +571,11 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
+    // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
+    { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
+      std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
+      if (drv != "system" && is_file(icd)) { env.push_back("VK_DRIVER_FILES=" + icd); env.push_back("VK_ICD_FILENAMES=" + icd); } }
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");

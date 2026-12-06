@@ -121,6 +121,9 @@ ninja -C "$W/dsm" -k 0 $T || echo "(some companion modules did not build; their 
 rm -rf "$W/companions"
 USER=x LOGNAME=x STRIP=strip python3 -I "$HERE/scripts/build_companions.py" "$W/edc" "$W/dsm" "$W/companions" | tee "$W/companions.txt"
 
+say "Turnip drivers to bundle (Mesa: the newest release and main)"
+rm -rf "$W/turnip"; bash "$HERE/ci/build_turnip.sh" "$W/tb" "$W/turnip" || true
+
 say "the AppImage $VER"
 B=$W RUNTIME=$DL/runtime-aarch64 SYSROOT=$PFX INTER=$W/inter STRIP=strip PYTHON_DIR=$PY \
   DOTNET_DIR=$W/conda/dotnet-runtime-10.0.15-h4dd03ba_1/lib/dotnet SPIRV_DIR=$W/conda/spirv-tools-2026.4-hde6636f_2 \
