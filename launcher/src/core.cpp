@@ -618,12 +618,24 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // instead of this fork's default, PipeWire's quantum forced to 256 while the game plays (Sparking! ZERO on the Odin 3: 0 underruns). Off for every game
     // unless turned on; a PNL_AUDIO_FORCE_QUANTUM line in a game's extra environment comes later and wins
     if (C.game(g.tid, "audio_large_chunks", "0") == "1") env.push_back("PNL_AUDIO_FORCE_QUANTUM=0");
+    // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
+    // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
+    // in a game's extra environment turn them back on
+    env.push_back("DM_VK_POOL_FB=0");
+    env.push_back("DM_VK_CS_ASYNC=0");
+    // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
+    // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
+    // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
+    env.push_back("DM_VK_B2T_MIRROR=0");
+    // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
+    // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
+    if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
+    // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
+    { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
+      std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
+      if (drv != "system" && is_file(icd)) { env.push_back("VK_DRIVER_FILES=" + icd); env.push_back("VK_ICD_FILENAMES=" + icd); } }
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
-    static const std::pair<const char *, const char *> game_env[] = {
-        {"01003D200BAA2000", "DM_VK_POOL_FB=0"},   // Mystery Dungeon DX: menu art, the "!" emote and the sky scrambled with the texture pool reads on
-        {"01003D200BAA2000", "DM_VK_CS_ASYNC=0"},  // Mystery Dungeon DX: models burst into spikes now and then with compute work (skinning) run beside the draws
-    };
-    for (auto &ge : game_env) if (g.tid == ge.first) env.push_back(ge.second);
     env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }

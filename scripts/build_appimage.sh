@@ -65,6 +65,8 @@ javac --release 17 -nowarn -d "$MP/cls" "$MP"/src/dev/peanuts/mods/*.java
 jar --create --file "$S/modport.jar" -C "$MP/cls" .
 jlink --add-modules java.base --strip-debug --no-man-pages --no-header-files --compress=2 --output "$A/usr/lib/jre"
 echo "$VER" > "$S/VERSION"
+# bundled Turnip drivers (ci/build_turnip.sh), picked in Settings › Graphics driver (core.cpp sets VK_DRIVER_FILES)
+[ -d "$B/turnip" ] && [ -n "$(ls -A "$B/turnip" 2>/dev/null)" ] && cp -a "$B/turnip" "$S/turnip" || true
 cp "$INTER/Inter-Regular.ttf" "$INTER/Inter-SemiBold.ttf" "$INTER/InterDisplay-Bold.ttf" "$S/fonts/"
 cp "$INTER/LICENSE.txt" "$S/fonts/Inter-LICENSE.txt"
 cp "$B/fonts/standard.ttf" "$B/fonts/nintendo_ext.ttf" "$S/fonts/"
