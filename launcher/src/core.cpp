@@ -527,6 +527,8 @@ void clocks(bool on) {
 }
 
 // ---------- play ----------
+// Games whose own Unreal allocator the build keeps (scripts/patch_upstream.py, patch_nso.py PNL_UE_OWN_MALLOC): part of the build's stamp, so a game built before asks for a build
+static bool ue_own_malloc(const std::string &tid) { return tid == "0100606026F12000"; }
 pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
@@ -571,6 +573,12 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
+    // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
+    if (ue_own_malloc(g.tid)) {
+        std::string fx = read_file(g.pack_dir + "/main.fixups.tsv");
+        if (!fx.empty() && fx.find("UE_MALLOC_VT") == std::string::npos) env.push_back("DM_ALIAS_SIZE=0x1040000000");
+    }
     // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
     // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
@@ -873,7 +881,13 @@ static void tree_sig(const std::string &dir, uint64_t &h) {   // names, sizes an
         }
     }
 }
+static std::string code_mods_key_(const std::string &tid);
 std::string code_mods_key(const std::string &tid) {
+    std::string k = code_mods_key_(tid);
+    if (ue_own_malloc(tid)) k += k.empty() ? "ue-own-malloc" : " ue-own-malloc";
+    return k;
+}
+static std::string code_mods_key_(const std::string &tid) {
     uint64_t h = 1469598103934665603ull; bool any = false;
     for (auto &m : mods_of(tid)) {
         if (!m.enabled || !m.code) continue;
