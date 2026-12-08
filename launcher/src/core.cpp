@@ -529,7 +529,14 @@ void clocks(bool on) {
 // ---------- play ----------
 // Games whose own Unreal allocator the build keeps (scripts/patch_upstream.py, patch_nso.py PNL_UE_OWN_MALLOC): part of the build's stamp, so a game built before asks for a build
 static bool ue_own_malloc(const std::string &tid) { return tid == "0100606026F12000"; }
-pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
+std::string latest_capture(const std::string &tid) {
+    std::string dir = P.data + "/captures", best; time_t bt = 0;
+    if (DIR *d = opendir(dir.c_str())) { while (dirent *e = readdir(d)) { std::string n = e->d_name;
+        if (n.rfind(tid + "-", 0) != 0 || n.size() < 8 || n.compare(n.size() - 7, 7, ".nvncap") != 0) continue;
+        struct stat st; std::string f = dir + "/" + n; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; best = f; } } closedir(d); }
+    return best;
+}
+pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
     int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data}, tool_env(), out);
@@ -631,13 +638,14 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
-    log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
+    if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
+    log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
     std::string head = "Peanuts Native " + P.version + " (engine " + P.engine_version + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
     for (auto &e : env) head += "  " + e + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
-    if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    if (replay.empty() && C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
     std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
     pid_t pid = spawn({P.bin + "/peanuts-run", g.pack_dir}, e2, fd, true);
     close(fd);

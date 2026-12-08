@@ -10,6 +10,7 @@
 //   PNL_QUIT_COMBO=<n>     the buttons held 1.5 s to quit: 1 Back + Start (default), 2 L + R + Back + Start, 3 L3 + R3 (both sticks pressed), 0 none                                       PNL_MOUSE_TOUCH=1 the mouse's left button is a finger
 //   PNL_COMPANION=off      no companion page on the bottom screen (pnl_companion.c has the bottom-screen settings)
 #define _GNU_SOURCE
+#include <sys/stat.h>
 #include "pnl.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -280,6 +281,15 @@ int main(int argc, char **argv) {
     int tls = pnl_tls_check();
     if (tls) { note("[RED] this build's thread slot is at tpidr_el0 %+d, not +16: games would crash. Please report this with your system details.", tls); return 3; }
     if (argc < 2) { fprintf(stderr, "usage: peanuts-run <pack folder>   (normally started by Peanuts Native)\n"); return 2; }
+    // PNL_REPLAY=<capture>: replay a debug capture (Save a debug capture in the in-game menu) instead of playing: the frame redrawn by this build without the game, its
+    // colour targets written as PNGs beside it (vka_replay.c nxhost_replay; started by the launcher with the game's own settings). PNL_REPLAY_ARGS: more of its options
+    { const char *rp = getenv("PNL_REPLAY");
+      if (rp && *rp) { extern int nxhost_replay(int, char **); static char *ra[32]; int na = 0; static char outd[1100]; snprintf(outd, sizeof outd, "%s.out", rp);
+        ra[na++] = "nxreplay"; ra[na++] = (char *)rp; ra[na++] = "--dump-rt"; ra[na++] = "--out"; ra[na++] = outd;
+        static char extra[512]; const char *ea = getenv("PNL_REPLAY_ARGS"); if (ea) { snprintf(extra, sizeof extra, "%s", ea); for (char *tok = strtok(extra, " "); tok && na < 30; tok = strtok(NULL, " ")) ra[na++] = tok; }
+        ra[na] = NULL; mkdir(outd, 0755);
+        note("replaying the debug capture %s (pictures into %s)", rp, outd);
+        int r = nxhost_replay(na, ra); note("replay ended (%d)", r); fflush(stdout); fflush(stderr); _exit(r); } }
     g_labelled = getenv("PNL_LAYOUT") && !strcmp(getenv("PNL_LAYOUT"), "xbox");
 
     // libpnl_bionic.so (soname "libc.so"), for a companion module converted from Android's: its "libc.so" need finds this one already loaded
