@@ -590,10 +590,6 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
     // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
     if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
-    // FINAL FANTASY RESONANCE makes and finalizes memory pools all the time (13,500 give-backs of placed memory in 5 minutes, mostly over the same memory again), and its floor,
-    // models and shader code were damaged now and then, with no writer found. Placed memory is parked when its pool goes (up to 512 MB, oldest given back first) and taken
-    // again by the next pool over it: most give-backs, and the swaps under the game's threads, are gone. "PNL_PARK_MB=0" in the game's extra environment turns it off
-    if (!aw && g.tid == "0100606026F12000") env.push_back("PNL_PARK_MB=512");
     // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
     // (DM_VK_WORKER=0): with the replay thread the game wrote its next frame's commands over command memory the thread had not read yet ("command record of size 0 ...
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
