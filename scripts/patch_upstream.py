@@ -389,6 +389,25 @@ EDITS = [
     ('dm/gfx/vk_android/vka_capture.c',
      'static uint64_t cap_hash_block(const uint8_t *p, size_t n) {\n',
      '#ifdef PEANUTS_LINUX\n// PNL (scripts/patch_upstream.py): a capture asked while the game runs (the in-game menu\'s Save a debug capture, peanuts-run pnl_menu.c): the next frame, into path, as\n// DM_NVN_CAPTURE=@<seconds> chooses it. One at a time; a later ask starts another (its own file)\n__attribute__((visibility("default"))) int pnl_capture_request(const char *path) {\n    if (!path || !*path) return 0;\n    (void)nvn_cap_enabled();   // DM_NVN_CAPTURE read once (g_cap_frame no longer -1)\n    if (g_cap_active) { CRED("a capture is being written: the ask for %s is left out", path); return 0; }\n    strlcpy(g_cap_path, path, sizeof g_cap_path); g_cap_done = 0; g_cap_failed = 0; g_cap_presents = 0; g_cap_at_s = 1e-6; g_cap_frame = 0;\n    CLOG("asked from the in-game menu: the next frame into %s", path);\n    return 1;\n}\n#endif\n' + 'static uint64_t cap_hash_block(const uint8_t *p, size_t n) {\n'),
+    # FINAL FANTASY RESONANCE's black strobing: DM_VK_IMG_FLOAT (#489) makes bdb8115dd17093e7 (the translucency lighting volume) read its RGBA16F volumes as float images of
+    # unknown format, in the texture's own format, packing the halves itself. The declared-format view (DM_VK_IMG_DECL, added later) still answered binding 7 (declared R32G32Uint,
+    # the same texel size) with an R32G32_UINT view, so the float module read words where it wanted halves: NaN in both 32x32x32 volumes (DM_VK_NANSCAN, frame 1890), the
+    # whole picture black for a frame. A binding img_retype made float keeps the texture's own view.
+    ('dm/gfx/vk_android/vka_draw.c',
+     'static _Atomic uint64_t g_idecl_fb;\n',
+     'static _Atomic uint64_t g_idecl_fb;\nstatic uint64_t g_img_flm;   // PNL (scripts/patch_upstream.py): this dispatch\'s bindings img_retype read as float images (DM_VK_IMG_FLOAT): no declared-format view for them\n'),
+    ('dm/gfx/vk_android/vka_draw.c',
+     '                else if (tid && storage && vkid_find(&sh->idecl, r[i].binding) && (',
+     '                else if (tid && storage && !(st == 5 && r[i].binding < 64 && (g_img_flm >> r[i].binding & 1)) && vkid_find(&sh->idecl, r[i].binding) && ('),
+    ('dm/gfx/vk_android/vka_draw.c',
+     'static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {\n',
+     'static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {\n    g_img_flm = 0;   // PNL\n'),
+    ('dm/gfx/vk_android/vka_draw.c',
+     '    if (!(um | sm | flm)) return p;\n',
+     '    g_img_flm = flm;   // PNL: bind_sets keeps these out of the declared-format views\n    if (!(um | sm | flm)) return p;\n'),
+    ('dm/gfx/vk_android/vka_draw.c',
+     'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0;',
+     'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0; g_img_flm = 0;'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
