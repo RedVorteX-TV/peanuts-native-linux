@@ -907,7 +907,7 @@ static void tree_sig(const std::string &dir, uint64_t &h) {   // names, sizes an
 static std::string code_mods_key_(const std::string &tid);
 std::string code_mods_key(const std::string &tid) {
     std::string k = code_mods_key_(tid);
-    if (ue_own_malloc(tid)) k += k.empty() ? "ue-own-malloc-2" : " ue-own-malloc-2";   // -2: FINAL FANTASY RESONANCE's Free cut (patch_upstream.py ffr_patches)
+    if (ue_own_malloc(tid)) k += k.empty() ? "ue-own-malloc-3" : " ue-own-malloc-3";   // -2: FINAL FANTASY RESONANCE's Free cut (patch_upstream.py ffr_patches); -3: its shaders made again with Maxwell .FMZ (ryu_fmz)
     return k;
 }
 static std::string code_mods_key_(const std::string &tid) {

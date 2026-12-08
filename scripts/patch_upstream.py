@@ -446,6 +446,42 @@ def ffr_patches(root):
                  "  ],\n}\n", encoding='utf-8')
     print(f'wrote {p.relative_to(root)}')
 
+# The shader translator: Maxwell's .FMZ on FMUL / FFMA (FP32). With it a product with a zero factor is zero whatever the other factor (Inf or NaN times 0 is 0, Direct3D 9's
+# rule); the vendored translator read the bits (op.Fmz) and dropped them, so on the Vulkan replay 0 * Inf made NaN where the Switch makes 0 (upstream handles the Switch 2's
+# .FMZ, AFmz in InstEmitAmpereAlu.cs, not the Switch's). FINAL FANTASY RESONANCE's depth-of-field and bloom passes wrote NaN outside the view (DM_VK_NANSCAN), and the picture
+# flashed black, with black squares on the floor. ci/build.sh builds the translator again from this source and updates the lock and the chain headers
+RYU_FA = 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitFloatArithmetic.cs'
+def ryu_fmz(root):
+    p = root / RYU_FA
+    s = p.read_text(encoding='utf-8')
+    if 'PNL: Maxwell .FMZ' in s: return
+    reps = [
+        ('EmitFfma(context, Instruction.FP32, srcA, srcB, srcC, op.Dest, op.NegA, op.NegC, op.Sat, op.WriteCC);',
+         'EmitFfma(context, Instruction.FP32, srcA, srcB, srcC, op.Dest, op.NegA, op.NegC, op.Sat, op.WriteCC, ((int)op.Fmz & 2) != 0);', 5),
+        ('EmitFmul(context, Instruction.FP32, op.Scale, srcA, srcB, op.Dest, op.NegA, op.Sat, op.WriteCC);',
+         'EmitFmul(context, Instruction.FP32, op.Scale, srcA, srcB, op.Dest, op.NegA, op.Sat, op.WriteCC, ((int)op.Fmz & 2) != 0);', 3),
+        ('EmitFmul(context, Instruction.FP32, MultiplyScale.NoScale, srcA, srcB, op.Dest, false, op.Sat, op.WriteCC);',
+         'EmitFmul(context, Instruction.FP32, MultiplyScale.NoScale, srcA, srcB, op.Dest, false, op.Sat, op.WriteCC, ((int)op.Fmz & 2) != 0);', 1),
+        ('            bool saturate,\n            bool writeCC)\n        {\n            bool isFP64 = fpType == Instruction.FP64;\n\n            srcB = context.FPNegate(srcB, negateB, fpType);\n            srcC = context.FPNegate(srcC, negateC, fpType);\n\n            Operand res = context.FPSaturate(context.FPFusedMultiplyAdd(srcA, srcB, srcC, fpType), saturate, fpType);\n',
+         '            bool saturate,\n            bool writeCC,\n            bool fmz = false)\n        {\n            bool isFP64 = fpType == Instruction.FP64;\n\n            srcB = context.FPNegate(srcB, negateB, fpType);\n            srcC = context.FPNegate(srcC, negateC, fpType);\n\n            Operand fma = context.FPFusedMultiplyAdd(srcA, srcB, srcC, fpType);\n\n'
+         '            if (fmz)   // PNL: Maxwell .FMZ: a zero factor makes the product 0, so the result is the addend (scripts/patch_upstream.py ryu_fmz)\n            {\n'
+         '                fma = context.ConditionalSelect(context.BitwiseOr(context.FPCompareEqual(srcA, ConstF(0)), context.FPCompareEqual(srcB, ConstF(0))), srcC, fma);\n            }\n\n'
+         '            Operand res = context.FPSaturate(fma, saturate, fpType);\n', 1),
+        ('            bool saturate,\n            bool writeCC)\n        {\n            bool isFP64 = fpType == Instruction.FP64;\n\n            srcB = context.FPNegate(srcB, negateB, fpType);\n\n            if (scale != MultiplyScale.NoScale)\n',
+         '            bool saturate,\n            bool writeCC,\n            bool fmz = false)\n        {\n            bool isFP64 = fpType == Instruction.FP64;\n\n            srcB = context.FPNegate(srcB, negateB, fpType);\n\n            if (scale != MultiplyScale.NoScale)\n', 1),
+        ('            Operand res = context.FPSaturate(context.FPMultiply(srcA, srcB, fpType), saturate, fpType);\n',
+         '            Operand mul = context.FPMultiply(srcA, srcB, fpType);\n\n'
+         '            if (fmz)   // PNL: Maxwell .FMZ: a zero factor makes the product 0 (scripts/patch_upstream.py ryu_fmz)\n            {\n'
+         '                mul = context.ConditionalSelect(context.BitwiseOr(context.FPCompareEqual(srcA, ConstF(0)), context.FPCompareEqual(srcB, ConstF(0))), ConstF(0), mul);\n            }\n\n'
+         '            Operand res = context.FPSaturate(mul, saturate, fpType);\n', 1),
+    ]
+    for old, new, n in reps:
+        c = s.count(old)
+        if c != n: sys.exit(f'[RED] {RYU_FA}: {c} places for the .FMZ edit, not {n} (upstream changed):\n{old}')
+        s = s.replace(old, new)
+    p.write_text(s, encoding='utf-8')
+    print(f'patched {RYU_FA} (Maxwell .FMZ)')
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -462,6 +498,7 @@ def main():
         print(f'patched {rel}')
     rtdx_102(root)
     ffr_patches(root)
+    ryu_fmz(root)
 
 if __name__ == '__main__':
     main()
