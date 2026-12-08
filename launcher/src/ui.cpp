@@ -1280,6 +1280,7 @@ static void screen_game_settings() {
       link_row("amiibo", std::string(amiibo_on(tid) ? "On" : "Off") + (fits ? " · this game uses amiibo" : "") + " · your amiibo and the stand", w, [tid] { g_amiibo_tid = tid; go(Screen::Amiibo); g_focus_first = true; }); }
     if (toggle_row("Background shader builds", nullptr, gv("pso_async", "1") == "1", w)) C.set(key("pso_async"), gv("pso_async", "1") == "1" ? "0" : "1");
     if (toggle_row("RAM saver", "Keeps big texture pools in a file instead of memory (for the largest games)", gv("ram_saver", "0") == "1", w)) C.set(key("ram_saver"), gv("ram_saver", "0") == "1" ? "0" : "1");
+    if (toggle_row("Android's way", "Runs the game with Peanuts Native's Android settings instead of this port's Linux fixes (for comparing)", gv("android_way", "0") == "1", w)) C.set(key("android_way"), gv("android_way", "0") == "1" ? "0" : "1");
     if (toggle_row("Motion controls", nullptr, gv("gyro", "1") == "1", w)) C.set(key("gyro"), gv("gyro", "1") == "1" ? "0" : "1");
     if (toggle_row("Rumble", nullptr, gv("rumble", "1") == "1", w)) C.set(key("rumble"), gv("rumble", "1") == "1" ? "0" : "1");
     { std::string v = gv("display", "0"); if (choice_row("Screen", nullptr, {{"0", "First"}, {"1", "Second"}}, v, w)) C.set(key("display"), v); }

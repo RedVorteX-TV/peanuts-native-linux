@@ -554,22 +554,27 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     if (is_file(P.data + "/firmware/miimodel/ShapeHigh.dat")) env.push_back("DM_MII_MODEL=" + P.data + "/firmware/miimodel");
     // the game's settings (Game settings in the launcher), each with its global default
+    // "Android's way" (a game setting, off by default): none of this port's own graphics and memory defaults below, and the host's Linux-only changes that have a
+    // switch turned back to upstream's behavior (texel buffers read as upstream reads them, pool memory given back as upstream gives it back), so a game runs as
+    // Peanuts Native runs it on Android, as far as Linux allows: the GPU driver (Turnip, not Qualcomm's), the C library's malloc and Unreal's allocator (kept: the
+    // host heap on glibc is not Android's either) stay this port's
+    const bool aw = C.game(g.tid, "android_way", "0") == "1";
+    if (aw) { env.push_back("PNL_TBUF_OPAQUE=0"); env.push_back("PNL_UNPLACE_OPEN=1"); }
     // Mesa 26.3's Turnip draws some games' scenery wrong from pipelines linked out of graphics pipeline libraries (Mystery Dungeon DX: the world broken, the
     // Pokémon fine; DM_VK_GPL=0 fixed it on the Thor). Whole pipelines instead, on Linux by default; "DM_VK_GPL=1" in a game's extra environment turns them back on
-    env.push_back("DM_VK_GPL=0");
+    if (!aw) env.push_back("DM_VK_GPL=0");
     // The game's GPU pools in uncached memory, every game: on the Thor (Turnip, mainline msm) the "coherent" CPU-cached memory type is not coherent, and what
     // the GPU and the game write reached the other one stale (Mystery Dungeon DX: spikes and torn text; Kirby's Return to Dream Land Deluxe: its shader programs'
     // control sections read as garbage, then a crash). "DM_VK_GUEST_UNCACHED=0" in a game's extra environment goes back
-    env.push_back("DM_VK_GUEST_UNCACHED=1");
+    if (!aw) env.push_back("DM_VK_GUEST_UNCACHED=1");
     // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
     // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
     // in a game's extra environment turn them back on
-    env.push_back("DM_VK_POOL_FB=0");
-    env.push_back("DM_VK_CS_ASYNC=0");
+    if (!aw) { env.push_back("DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
     // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
     // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
     // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    env.push_back("DM_VK_B2T_MIRROR=0");
+    if (!aw) env.push_back("DM_VK_B2T_MIRROR=0");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
@@ -577,12 +582,12 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
     // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
-    if (g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
+    if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
     // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
     // (DM_VK_WORKER=0): with the replay thread the game wrote its next frame's commands over command memory the thread had not read yet ("command record of size 0 ...
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
     // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
-    if (g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
+    if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
