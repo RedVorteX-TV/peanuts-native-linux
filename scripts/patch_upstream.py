@@ -429,6 +429,23 @@ def rtdx_102(root):
     p.write_text(s[:end + 1] + block + s[end + 1:], encoding='utf-8')
     print(f'patched {p.relative_to(root)} (1.0.2 cuts)')
 
+# FINAL FANTASY RESONANCE (0100606026F12000) 1.0.1, main 84e182f72ee1da4f477804bd05b54c15, with Unreal's own allocator (patch_nso.py PNL_UE_OWN_MALLOC): the render thread
+# (main+0x164da08) sometimes frees a pointer FMallocBinned3 does not know, and Free's check (MallocBinned3.cpp, "Attempt to free an unrecognized pointer") ends the game
+# (FATAL from main+0xb0a34, two minutes into play). The fatal block at main+0xb0a1c is entered only by a branch; it now goes to Free's own epilogue (main+0xb0878, the one
+# the block before it branches to): the block is not freed (leaked) and the game goes on
+FFR_MAIN = '84e182f72ee1da4f477804bd05b54c15'
+def ffr_patches(root):
+    p = root / 'dm/games/0100606026F12000/patches.py'
+    if p.exists():
+        if FFR_MAIN in p.read_text(encoding='utf-8'): return
+        sys.exit(f'[RED] {p} exists upstream now: the free-of-an-unknown-pointer cut is not added')
+    p.write_text("# FINAL FANTASY RESONANCE (0100606026F12000): the rewriter's patches of this game's own builds (written by peanuts-native-linux scripts/patch_upstream.py ffr_patches)\n"
+                 "CUTS = {\n"
+                 f"  '{FFR_MAIN}': [\n"
+                 "    (0xb0a1c, 'c0170390', '97ffff17', \"FMallocBinned3::Free of an unrecognized pointer: adrp x0 (the fatal error's file) → b main+0xb0878 (Free's epilogue): the block is leaked, not fatal\"),\n"
+                 "  ],\n}\n", encoding='utf-8')
+    print(f'wrote {p.relative_to(root)}')
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -444,6 +461,7 @@ def main():
         p.write_text(s.replace(old, new), encoding='utf-8')
         print(f'patched {rel}')
     rtdx_102(root)
+    ffr_patches(root)
 
 if __name__ == '__main__':
     main()
