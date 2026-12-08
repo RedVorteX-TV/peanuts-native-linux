@@ -58,6 +58,8 @@ with the texture pool reads on), `DM_VK_CS_ASYNC=0` and `DM_VK_GUEST_UNCACHED=1`
 (an iPhone has no room for the 38 GB of address space it reserves; Linux does). The game runs in a Switch-sized address space (`DM_ALIAS_SIZE`, address space only, no
 extra RAM). A game built before asks for **Build again**. It also starts with `DM_VK_SB_GW=1` (models no longer burst into huge stretched shapes) and `DM_VK_OCCLUSION=0` (no HUD flicker).
 
+**Pokémon Mystery Dungeon: Rescue Team DX:** starts with `DM_VK_SB_GW=1` (no exploding models) and `DM_VK_WORKER=0` (no static-box effects or replay crash).
+
 **Miis:** Settings › Your Miis makes Miis (from a default or a random face, every part of the console's Mii editor as numbers, with a sketch of the
 face). Games that ask for a Mii list them as the console's own (`DM_MII_DB`), as in the Android app.
 
