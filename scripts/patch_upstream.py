@@ -408,6 +408,29 @@ EDITS = [
     ('dm/gfx/vk_android/vka_draw.c',
      'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0;',
      'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0; g_img_flm = 0;'),
+    # Out-of-bounds image access as on the Switch (PNL_ROBUST_IMG=1, the launcher's default for FINAL FANTASY RESONANCE). A Maxwell surface load past an image's edge reads
+    # 0 and a store past it is dropped; the replay turned robust image access off, so on Turnip a compute shader's threads past a size that is not a multiple of its group
+    # (Unreal's passes at dynamic resolution: 218, 45, 5 texels...) read what lay there and wrote into whatever memory followed the image: NaN at image edges
+    # (DM_VK_NANSCAN: the bottom row of a 384x218 target, the strip past the view of a 640x360 one), damage with no writer the logs could name (floor, models,
+    # shader code), black frames. robustImageAccess2 (else robustImageAccess) when the device has it
+    ('dm/gfx/vk_android/vka_dev.c',
+     '    frob.robustBufferAccess2 = VK_FALSE; frob.robustImageAccess2 = VK_FALSE;   // only nullDescriptor: unbound slots read a null descriptor\n',
+     '    frob.robustBufferAccess2 = VK_FALSE; frob.robustImageAccess2 = VK_FALSE;   // only nullDescriptor: unbound slots read a null descriptor\n'
+     '#ifdef PEANUTS_LINUX\n'
+     '    {   // PNL (scripts/patch_upstream.py): out-of-bounds image access as on the Switch: loads past an image read 0, stores past it are dropped\n'
+     '        const char *ri = getenv("PNL_ROBUST_IMG");\n'
+     '        if (ri && atoi(ri) > 0) {\n'
+     '            VkPhysicalDeviceRobustness2FeaturesKHR qr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR};\n'
+     '            VkPhysicalDeviceVulkan13Features q13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = x_rob ? (void *)&qr : NULL};\n'
+     '            VkPhysicalDeviceFeatures2 q2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q13};\n'
+     '            vk.vkGetPhysicalDeviceFeatures2(V.pd, &q2);\n'
+     '            if (x_rob && qr.robustImageAccess2) frob.robustImageAccess2 = VK_TRUE;\n'
+     '            if (q13.robustImageAccess) f13.robustImageAccess = VK_TRUE;\n'
+     '            VLOG("PNL: robust image access %s: an image load past the edge reads 0 and a store past it is dropped, as on the Switch (PNL_ROBUST_IMG=0: off)",\n'
+     '                 frob.robustImageAccess2 ? "on (robustImageAccess2)" : f13.robustImageAccess ? "on (robustImageAccess)" : "not on this device");\n'
+     '        }\n'
+     '    }\n'
+     '#endif\n'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
