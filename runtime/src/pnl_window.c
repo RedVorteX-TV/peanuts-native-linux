@@ -30,6 +30,7 @@ int32_t ANativeWindow_setFrameRate(ANativeWindow *w, float rate, int8_t compat) 
 float pnl_window_refresh_hz(ANativeWindow *w) { return w ? atomic_load(&w->hz) : 0.f; }
 
 const char *const *pnl_window_instance_extensions(uint32_t *n) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) { *n = 0; return NULL; }   // no window (a debug capture's replay, PNL_REPLAY): no surface extensions; SDL would crash without its video
     Uint32 c = 0; const char *const *e = SDL_Vulkan_GetInstanceExtensions(&c);
     *n = e ? c : 0; return e;
 }

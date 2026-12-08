@@ -1355,6 +1355,12 @@ static void screen_game_settings() {
           C.set(key("guest_uncached"), gv("guest_uncached", d.c_str()) == "1" ? "0" : "1"); }
     if (toggle_row("Large audio chunks", "Try it if the game's sound breaks up", gv("audio_large_chunks", "0") == "1", w))
         C.set(key("audio_large_chunks"), gv("audio_large_chunks", "0") == "1" ? "0" : "1");
+    { std::string cap = latest_capture(g.tid);   // a debug capture saved from the in-game menu (PNL_CAPTURE_MENU=1): replayed here, pictures of each drawing step beside it
+      if (!cap.empty()) { Game gg = g; link_row("Replay the debug capture", basename_of(cap) + " · writes a picture of each drawing step", w, [gg, cap] {
+          std::string log, err; pid_t pid = play_start(gg, log, err, cap);
+          if (pid < 0) message("The replay could not start", err);
+          else message("Replaying the capture", "This takes a few minutes. When the game's log in the logs folder ends with \"replay ended\", send that log and the folder " + basename_of(cap) + ".out (zip it) from the captures folder."); }); } }
+    if (toggle_row("Android's way", "Runs the game with Peanuts Native's Android settings instead of this port's Linux fixes (for comparing)", gv("android_way", "0") == "1", w)) C.set(key("android_way"), gv("android_way", "0") == "1" ? "0" : "1");
     if (toggle_row("Motion controls", nullptr, gv("gyro", "1") == "1", w)) C.set(key("gyro"), gv("gyro", "1") == "1" ? "0" : "1");
     if (toggle_row("Rumble", nullptr, gv("rumble", "1") == "1", w)) C.set(key("rumble"), gv("rumble", "1") == "1" ? "0" : "1");
     { std::string v = gv("display", "0"); if (choice_row("Screen", nullptr, {{"0", "First"}, {"1", "Second"}}, v, w)) C.set(key("display"), v); }

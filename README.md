@@ -54,6 +54,12 @@ build uses (Automatic: the update the game was last built from, else the newest 
 some games' scenery wrong. `DM_VK_GPL=1` in a game's extra environment turns them back on. Mystery Dungeon DX also starts with `DM_VK_POOL_FB=0` (its menu art and effects were scrambled
 with the texture pool reads on), `DM_VK_CS_ASYNC=0` and `DM_VK_GUEST_UNCACHED=1` (its models burst into spikes and its labels garbled now and then: the GPU read the game's memory through the CPU cache), and Kirby's Return to Dream Land Deluxe starts with `DM_VK_GUEST_UNCACHED=1` too (its shader programs read as garbage, then a crash). Every other game keeps its GPU pools in CPU-cached memory, as on Android: uncached memory makes the game's own reads of those pools slow, and on an Odin 3 it held Kirby and the Forgotten Land at 26 fps and ASTRAL CHAIN at 38 where they run at 60. Game settings › **Uncached GPU memory** turns it on or off for each game (on by default only for those two); turn it on if a game shows torn models, garbled text or crashes. If another game shows scrambled menus or effects, also try the other lines in its extra environment.
 
+**FINAL FANTASY RESONANCE:** built with Unreal's own memory allocator (FMallocBinned3), as on the Switch, instead of the host heap upstream uses
+(an iPhone has no room for the 38 GB of address space it reserves; Linux does). The game runs in a Switch-sized address space (`DM_ALIAS_SIZE`, address space only, no
+extra RAM). A game built before asks for **Build again**. It also starts with `DM_VK_SB_GW=1` (models no longer burst into huge stretched shapes) and `DM_VK_OCCLUSION=0` (no HUD flicker).
+
+**Pokémon Mystery Dungeon: Rescue Team DX:** starts with `DM_VK_SB_GW=1` (no exploding models) and `DM_VK_WORKER=0` (no static-box effects or replay crash).
+
 **Miis:** Settings › Your Miis makes Miis (from a default or a random face, every part of the console's Mii editor as numbers, with a sketch of the
 face). Games that ask for a Mii list them as the console's own (`DM_MII_DB`), as in the Android app.
 

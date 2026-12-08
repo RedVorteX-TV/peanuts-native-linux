@@ -7,6 +7,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
+#include <time.h>
 #include "pnl_menu.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -29,8 +30,11 @@ extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom scree
 int pnl_companion_active(void);
 #include "pnl_amiibo.h"
 
-enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_CRT, IT_AMIIBO, IT_QUIT, IT_N };
+enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_CRT, IT_AMIIBO, IT_CAPTURE, IT_QUIT, IT_N };
 static void cap_init(void);
+// Save a debug capture (the frame on screen, for the replay: PNL_CAPTURE_MENU=1 in the game's extra environment shows it; vka_capture.c pnl_capture_request)
+extern int pnl_capture_request(const char *path) __attribute__((weak));
+static int g_capture_said;
 // The CRT filter, changed live: the host reads DM_VK_CRT again at the next frame (vka_ctl.c dm_gfx_ctl_env; vka_present.c crt_mode)
 __attribute__((weak)) void dm_gfx_ctl_env(const char *key, const char *val);
 static const char *const CRT_NAMES[] = {"Off", "Scanlines", "CRT", "Curved CRT", "Dot matrix", "LCD3x"};
@@ -214,6 +218,7 @@ static int item_shown(int it) {
     if (it == IT_BOTTOM) return pnl_companion_active();
     if (it == IT_AMIIBO) return pnl_amiibo_enabled();
     if (it == IT_CRT) return dm_gfx_ctl_env != NULL;
+    if (it == IT_CAPTURE) return pnl_capture_request && getenv("PNL_CAPTURE_MENU") && atoi(getenv("PNL_CAPTURE_MENU")) > 0;
     return 1;
 }
 
@@ -243,7 +248,7 @@ void pnl_menu_redraw(void) {
     for (int r = 0; r < n; r++) {
         int it = items[r]; float ry = y + top + r * row; int on = M.sel == it;
         if (on) rrect(px, W, H, x + 24 * s, ry + 6 * s, pw - 48 * s, row - 12 * s, 16 * s, accent);
-        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_CRT ? "CRT filter" : it == IT_AMIIBO ? "amiibo" : "Quit game";
+        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_CRT ? "CRT filter" : it == IT_AMIIBO ? "amiibo" : it == IT_CAPTURE ? "Save a debug capture" : "Quit game";
         char val[64] = "";
         if (it == IT_AMIIBO) { int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
             if (*on) snprintf(val, sizeof val, "%.40s", on); else snprintf(val, sizeof val, "%s", sr ? "The game is looking" : "Choose one"); }
@@ -251,6 +256,7 @@ void pnl_menu_redraw(void) {
         if (it == IT_CAP) cap_label(val, sizeof val);
         if (it == IT_FPS) snprintf(val, sizeof val, "%s", M.show_fps ? "On" : "Off");
         if (it == IT_CRT) snprintf(val, sizeof val, "%s", CRT_NAMES[crt_get()]);
+        if (it == IT_CAPTURE) snprintf(val, sizeof val, "%s", g_capture_said ? "Asked: see the log" : "The next frame");
         col tc = on ? dark : white, vc = on ? dark : dim;
         float base = ry + row / 2 + 11 * s;
         text(px, W, H, &M.bold, 32 * s, x + 56 * s, base, label, tc);
@@ -341,6 +347,11 @@ int pnl_menu_input(int what) {
         if (M.sel == IT_RESUME) { pnl_menu_close(); return PNL_MENU_NONE; }
         if (M.sel == IT_QUIT) { pnl_menu_close(); return PNL_MENU_QUIT; }
         if (M.sel == IT_AMIIBO) { M.mode = 1; M.asel = 1; M.atop = 0; break; }
+        if (M.sel == IT_CAPTURE) {   // the frame after the menu closes is captured (the game waits about 20 s while it is written)
+            const char *h = getenv("HOME"), *t = getenv("PNL_TITLE_ID"); char path[1024]; time_t now = time(NULL); struct tm tmv; localtime_r(&now, &tmv); char st[32]; strftime(st, sizeof st, "%Y%m%d-%H%M%S", &tmv);
+            snprintf(path, sizeof path, "%s/.local/share/peanuts-native/captures/%s-%s.nvncap", h ? h : ".", t ? t : "game", st);
+            if (pnl_capture_request(path)) { g_capture_said = 1; fprintf(stderr, "[peanuts-run] debug capture asked: %s\n", path); }
+            pnl_menu_close(); return PNL_MENU_NONE; }
         change(1); break;
     default: return PNL_MENU_NONE;
     }

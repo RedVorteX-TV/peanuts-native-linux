@@ -578,7 +578,16 @@ std::string guest_uncached_default(const std::string &tid) {
         ? "1" : "0";
 }
 
-pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
+// Games whose own Unreal allocator the build keeps (scripts/patch_upstream.py, patch_nso.py PNL_UE_OWN_MALLOC): part of the build's stamp, so a game built before asks for a build
+static bool ue_own_malloc(const std::string &tid) { return tid == "0100606026F12000"; }
+std::string latest_capture(const std::string &tid) {
+    std::string dir = P.data + "/captures", best; time_t bt = 0;
+    if (DIR *d = opendir(dir.c_str())) { while (dirent *e = readdir(d)) { std::string n = e->d_name;
+        if (n.rfind(tid + "-", 0) != 0 || n.size() < 8 || n.compare(n.size() - 7, 7, ".nvncap") != 0) continue;
+        struct stat st; std::string f = dir + "/" + n; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; best = f; } } closedir(d); }
+    return best;
+}
+pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
     // the frame rate: the game's stored cap (Game settings or the in-game menu), and the screen's refresh rate (caps above 60, display-paced games)
@@ -605,15 +614,21 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     if (is_file(P.data + "/firmware/miimodel/ShapeHigh.dat")) env.push_back("DM_MII_MODEL=" + P.data + "/firmware/miimodel");
     // the game's settings (Game settings in the launcher), each with its global default
+    // "Android's way" (a game setting, off by default): none of this port's own graphics and memory defaults below, and the host's Linux-only changes that have a
+    // switch turned back to upstream's behavior (texel buffers read as upstream reads them, pool memory given back as upstream gives it back), so a game runs as
+    // Peanuts Native runs it on Android, as far as Linux allows: the GPU driver (Turnip, not Qualcomm's), the C library's malloc and Unreal's allocator (kept: the
+    // host heap on glibc is not Android's either) stay this port's
+    const bool aw = C.game(g.tid, "android_way", "0") == "1";
+    if (aw) { env.push_back("PNL_TBUF_OPAQUE=0"); env.push_back("PNL_UNPLACE_OPEN=1"); }
     // Mesa 26.3's Turnip draws some games' scenery wrong from pipelines linked out of graphics pipeline libraries (Mystery Dungeon DX: the world broken, the
     // Pokémon fine; DM_VK_GPL=0 fixed it on the Thor). Whole pipelines instead, on Linux by default; "DM_VK_GPL=1" in a game's extra environment turns them back on
-    env.push_back("DM_VK_GPL=0");
+    if (!aw) env.push_back("DM_VK_GPL=0");
     // The game's GPU pools in CPU-cached memory, as on Android. Uncached memory (DM_VK_GUEST_UNCACHED=1) only for the games that showed stale data with the
     // cached type on Turnip + mainline msm (guest_uncached_default): for every game it made each CPU read of the game's pools go to RAM, and CPU-bound games lost a third to
     // more than half their frame rate (Odin 3, Eco profile: Kirby and the Forgotten Land 26.5 -> 60 fps, ASTRAL CHAIN 38 -> 60, same scene).
-    // Game settings › Uncached GPU memory turns it on or off for each game (on by default only for the games in guest_uncached_default); a
+    // Game settings › Uncached GPU memory (not with Android's way) turns it on or off for each game (on by default only for the games in guest_uncached_default); a
     // "DM_VK_GUEST_UNCACHED" line in a game's extra environment comes later and wins
-    if (C.game(g.tid, "guest_uncached", guest_uncached_default(g.tid)) == "1") env.push_back("DM_VK_GUEST_UNCACHED=1");
+    if (!aw && C.game(g.tid, "guest_uncached", guest_uncached_default(g.tid)) == "1") env.push_back("DM_VK_GUEST_UNCACHED=1");
     // Game settings › Large audio chunks: the original port's way (1024-frame chunks, the host's feeder ring: Octopath Traveler 0 and Final Fantasy on the Thor)
     // instead of this fork's default, PipeWire's quantum forced to 256 while the game plays (Sparking! ZERO on the Odin 3: 0 underruns). Off for every game
     // unless turned on; a PNL_AUDIO_FORCE_QUANTUM line in a game's extra environment comes later and wins
@@ -621,15 +636,30 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
     // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
     // in a game's extra environment turn them back on
-    env.push_back("DM_VK_POOL_FB=0");
-    env.push_back("DM_VK_CS_ASYNC=0");
+    if (!aw) { env.push_back("DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
     // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
     // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
     // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    env.push_back("DM_VK_B2T_MIRROR=0");
+    if (!aw) env.push_back("DM_VK_B2T_MIRROR=0");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // FINAL FANTASY RESONANCE on the Thor: storage buffers that compute work writes count as GPU writes (DM_VK_SB_GW, the profile key sb_gw), so a draw does not read
+    // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
+    // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
+    // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
+    if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
+    // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
+    // (DM_VK_WORKER=0): with the replay thread the game wrote its next frame's commands over command memory the thread had not read yet ("command record of size 0 ...
+    // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
+    // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
+    if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
+    // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
+    // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
+    if (ue_own_malloc(g.tid)) {
+        std::string fx = read_file(g.pack_dir + "/main.fixups.tsv");
+        if (!fx.empty() && fx.find("UE_MALLOC_VT") == std::string::npos) env.push_back("DM_ALIAS_SIZE=0x1040000000");
+    }
     // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
     // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
@@ -669,13 +699,14 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error) {
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
     env.push_back("PNL_FPS_SAVE=" + fps_file(g.tid));   // the in-game menu's cap pick, kept for the next start
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
-    log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
+    if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
+    log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
     std::string head = "Peanuts Native " + P.version + " (engine " + P.engine_version + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
     for (auto &e : env) head += "  " + e + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
-    if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    if (replay.empty() && C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
     std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
     pid_t pid = spawn({P.bin + "/peanuts-run", g.pack_dir}, e2, fd, true);
     close(fd);
@@ -934,7 +965,13 @@ static void tree_sig(const std::string &dir, uint64_t &h) {   // names, sizes an
         }
     }
 }
+static std::string code_mods_key_(const std::string &tid);
 std::string code_mods_key(const std::string &tid) {
+    std::string k = code_mods_key_(tid);
+    if (ue_own_malloc(tid)) k += k.empty() ? "ue-own-malloc" : " ue-own-malloc";
+    return k;
+}
+static std::string code_mods_key_(const std::string &tid) {
     uint64_t h = 1469598103934665603ull; bool any = false;
     for (auto &m : mods_of(tid)) {
         if (!m.enabled || !m.code) continue;
