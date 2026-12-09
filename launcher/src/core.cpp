@@ -592,6 +592,8 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
     // and image loads and stores past an image's edge as on the Switch (read 0, dropped): scripts/patch_upstream.py, vka_dev.c (PNL_ROBUST_IMG=0 in the extra environment: off)
     if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_IMG=1");
+    // Its game and render threads take turns (never run at the same moment): the render thread read objects the game thread had freed (patch_upstream.py PNL_SERIAL_THREADS)
+    if (g.tid == "0100606026F12000") env.push_back("PNL_SERIAL_THREADS=GameThread,RenderThread");
     // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
     // (DM_VK_WORKER=0): with the replay thread the game wrote its next frame's commands over command memory the thread had not read yet ("command record of size 0 ...
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
