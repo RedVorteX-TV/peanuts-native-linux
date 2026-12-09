@@ -593,6 +593,8 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // and image loads and stores past an image's edge as on the Switch (read 0, dropped): scripts/patch_upstream.py, vka_dev.c (PNL_ROBUST_IMG=0 in the extra environment: off)
     if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_IMG=1");
     if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_BUF=1");   // vertex fetches past a buffer read 0, as on the Switch (patch_upstream.py; PNL_ROBUST_BUF=0: off)
+    // Buffer textures read where they are, never through a snapshot of the CPU's bytes taken before the GPU's own copies into them ran (patch_upstream.py PNL_TBUF_GW_ALL)
+    if (g.tid == "0100606026F12000") { env.push_back("PNL_TBUF_GW_ALL=1"); env.push_back("DM_VK_TBUF_COPY=0"); }
     // Its game and render threads take turns (never run at the same moment): the render thread read objects the game thread had freed (patch_upstream.py PNL_SERIAL_THREADS)
     if (g.tid == "0100606026F12000") env.push_back("PNL_SERIAL_THREADS=GameThread,RenderThread");
     // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
