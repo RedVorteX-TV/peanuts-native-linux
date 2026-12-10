@@ -279,8 +279,8 @@ EDITS = [
      'static void uncover(seglist *l, segvec *v) {\n    for (int j = 0; j < l->n; j++) { int k = sg_find(l->lo[j]); if (k >= 0 && g_sg[k].lo == l->lo[j] && --g_sg[k].refs <= 0) detach(k, v); }\n',
      '#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py): segments no pool needs are parked (left placed, in the table with no references) and given back\n// oldest first once more than PNL_PARK_MB are parked (default 0, off: with 256 the text of FINAL FANTASY RESONANCE drew as blocks, its glyphs not uploaded again). FINAL FANTASY RESONANCE makes and finalizes pools all the time\n// (13,500 give-backs, 19 GB swapped in 5 minutes), mostly over the same memory again: cover() takes a parked segment back with a reference, no swap at all, and\n// fewer swaps run under the game\'s threads (its crashes came during them)\nstatic struct { uintptr_t lo; size_t n; } *g_park; static int g_npark, g_parkcap, g_park0; static size_t g_park_bytes; static long g_park_max = -1; static uint64_t g_park_n; uint64_t pnl_park_reused;\nstatic void park_reap(segvec *v) {\n    while (g_park0 < g_npark && g_park_bytes > (size_t)g_park_max) {\n        uintptr_t lo = g_park[g_park0].lo; g_park_bytes -= g_park[g_park0].n; g_park0++;\n        int k = sg_find(lo); if (k >= 0 && g_sg[k].lo == lo && g_sg[k].refs <= 0) detach(k, v);\n    }\n    if (g_park0 > 64 && g_park0 * 2 > g_npark) { memmove(g_park, g_park + g_park0, (size_t)(g_npark - g_park0) * sizeof *g_park); g_npark -= g_park0; g_park0 = 0; }\n}\nstatic int park(int k) {\n    if (g_park_max < 0) { const char *e = getenv("PNL_PARK_MB"); g_park_max = (e && *e ? atol(e) : 0) << 20; }\n    size_t n = g_sg[k].hi - g_sg[k].lo;\n    if (!g_park_max || g_sg[k].fd_alias || n > (size_t)g_park_max / 2 || (atomic_load(&g_nhole) && vkh_over(&g_hole, g_sg[k].lo, g_sg[k].hi))) return 0;\n    if (g_npark == g_parkcap) { int c = g_parkcap ? g_parkcap * 2 : 256; void *q = realloc(g_park, (size_t)c * sizeof *g_park); if (!q) return 0; g_park = q; g_parkcap = c; }\n    g_sg[k].refs = 0; g_park[g_npark].lo = g_sg[k].lo; g_park[g_npark++].n = n; g_park_bytes += n;\n    if (!(g_park_n++ % 4096)) VLOG("PNL: placed memory parked when its pool goes: %llu parked, %llu taken again by a new pool, %.1f MiB parked now (PNL_PARK_MB %ld)",\n                                 (unsigned long long)g_park_n, (unsigned long long)pnl_park_reused, g_park_bytes / 1048576.0, g_park_max >> 20);\n    return 1;\n}\nstatic void uncover(seglist *l, segvec *v) {\n    for (int j = 0; j < l->n; j++) { int k = sg_find(l->lo[j]); if (k >= 0 && g_sg[k].lo == l->lo[j] && --g_sg[k].refs <= 0 && !park(k)) detach(k, v); }\n    park_reap(v);\n#else\nstatic void uncover(seglist *l, segvec *v) {\n    for (int j = 0; j < l->n; j++) { int k = sg_find(l->lo[j]); if (k >= 0 && g_sg[k].lo == l->lo[j] && --g_sg[k].refs <= 0) detach(k, v); }\n#endif\n'),
     ("dm/gfx/vk_android/vka_mem.c",
-     '            if (!sl_has(l, g_sg[k].lo)) { if (!lock_whole()) pthread_rwlock_wrlock(&g_rw); g_sg[k].refs++; if (!lock_whole()) pthread_rwlock_unlock(&g_rw); sl_add(l, g_sg[k].lo); }\n',
-     '#ifdef PEANUTS_LINUX\n            { extern uint64_t pnl_park_reused; if (!sl_has(l, g_sg[k].lo) && g_sg[k].refs <= 0) pnl_park_reused++; }   // PNL: a parked segment taken again (above)\n#endif\n            if (!sl_has(l, g_sg[k].lo)) { if (!lock_whole()) pthread_rwlock_wrlock(&g_rw); g_sg[k].refs++; if (!lock_whole()) pthread_rwlock_unlock(&g_rw); sl_add(l, g_sg[k].lo); }\n'),
+     '            if (!sl_has(l, g_sg[k].lo)) { pthread_rwlock_wrlock(&g_rw); g_sg[k].refs++; pthread_rwlock_unlock(&g_rw); sl_add(l, g_sg[k].lo); }\n',
+     '#ifdef PEANUTS_LINUX\n            { extern uint64_t pnl_park_reused; if (!sl_has(l, g_sg[k].lo) && g_sg[k].refs <= 0) pnl_park_reused++; }   // PNL: a parked segment taken again (above)\n#endif\n            if (!sl_has(l, g_sg[k].lo)) { pthread_rwlock_wrlock(&g_rw); g_sg[k].refs++; pthread_rwlock_unlock(&g_rw); sl_add(l, g_sg[k].lo); }\n'),
     # Giving back placed memory with no access until its bytes are in (no window of zeros / lost writes)
     ("dm/gfx/vk_android/vka_mem.c",
      'static void unplace(const seg_t *sp) {\n',
@@ -332,10 +332,6 @@ EDITS = [
     ('dm/host/hle_svc.c',
      '        dm_guest_write_prepare((void *)src, size);\n        memcpy((void *)src, (void *)dst, size);\n        map_del(k - 1);\n',
      '#ifdef PEANUTS_LINUX\n        if (pnl_src_freed(src, size)) { static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16) LOG("PNL: UnmapMemory %#llx -> %#llx +%#llx: its source was freed meanwhile: nothing copied back", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); }\n        else\n#endif\n        { dm_guest_write_prepare((void *)src, size);\n        memcpy((void *)src, (void *)dst, size); }\n        map_del(k - 1);\n'),
-    # PNL: room for the write watch's fault hook (probe.c DM_PROBE_WATCH): the four slots were all taken (FATAL too many page fault hooks)
-    ('dm/host/crash.c',
-     '#define MAX_FAULT_HOOK 4\n',
-     '#define MAX_FAULT_HOOK 8   // PNL (scripts/patch_upstream.py): was 4; the write watch needs a fifth\n'),
     ('dm/gfx/vk_android/vka_tex.c',
      'static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *data) {\n    if (kind != GW_UPDATE)',
      '#ifdef PEANUTS_LINUX\n// PNL (scripts/patch_upstream.py): the last 16384 writes into guest memory that the replay recorded for the GPU (copies, fills, updates, storage buffer and texel buffer\n// stores), with the frame and the caller, so a crash over game data in GPU-visible memory can name the GPU writes that landed near it (crash.c, pnl_gw_dump)\n#include <dlfcn.h>\ntypedef struct { uint64_t dst, n, frame, src; const void *ra; uint32_t value; uint8_t kind; } pnl_gwr;\n#define PNL_GWR 16384\nstatic pnl_gwr g_pnl_gwr[PNL_GWR]; static _Atomic uint64_t g_pnl_gwn;\nuint64_t vka_frame(void);\nstatic void pnl_gwr_note(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *ra) {\n    uint64_t i = atomic_fetch_add_explicit(&g_pnl_gwn, 1, memory_order_relaxed); pnl_gwr *e = &g_pnl_gwr[i % PNL_GWR];\n    e->dst = dst; e->n = n; e->src = src; e->value = value; e->kind = (uint8_t)kind; e->ra = ra; e->frame = vka_frame();\n}\nvoid pnl_gw_dump(uint64_t lo, uint64_t hi) {\n    static const char *kn[] = {"copy", "fill", "update", "store"};\n    uint64_t t = atomic_load(&g_pnl_gwn); int shown = 0;\n    fprintf(stderr, "[dm]   (the replay is at frame %llu)\\n", (unsigned long long)vka_frame());\n    for (uint64_t k = 0; k < PNL_GWR && k < t && shown < 40; k++) {\n        pnl_gwr *e = &g_pnl_gwr[(t - 1 - k) % PNL_GWR];\n        if (!(e->dst < hi && e->dst + e->n > lo)) continue;\n        char sb[48] = ""; if (e->kind == 0) snprintf(sb, sizeof sb, " source %#llx", (unsigned long long)e->src);\n        Dl_info di; long off = dladdr(e->ra, &di) && di.dli_fbase ? (long)((const char *)e->ra - (const char *)di.dli_fbase) : 0;\n        fprintf(stderr, "[dm]   write #%llu frame %llu %s%s %#llx +%#llx (from +%#lx)%s\\n", (unsigned long long)(t - 1 - k), (unsigned long long)e->frame, kn[e->kind & 3],\n                e->kind == 3 && e->value == 1 ? " (texel buffer)" : "", (unsigned long long)e->dst, (unsigned long long)e->n, off, sb);\n        shown++;\n    }\n    if (!shown) fprintf(stderr, "[dm]   none in the last %d\\n", PNL_GWR);\n}\n#endif\nstatic void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *data) {\n#ifdef PEANUTS_LINUX\n    pnl_gwr_note(kind, dst, n, src, value, __builtin_return_address(0));\n#endif\n    if (kind != GW_UPDATE)'),
@@ -389,25 +385,6 @@ EDITS = [
     ('dm/gfx/vk_android/vka_capture.c',
      'static uint64_t cap_hash_block(const uint8_t *p, size_t n) {\n',
      '#ifdef PEANUTS_LINUX\n// PNL (scripts/patch_upstream.py): a capture asked while the game runs (the in-game menu\'s Save a debug capture, peanuts-run pnl_menu.c): the next frame, into path, as\n// DM_NVN_CAPTURE=@<seconds> chooses it. One at a time; a later ask starts another (its own file)\n__attribute__((visibility("default"))) int pnl_capture_request(const char *path) {\n    if (!path || !*path) return 0;\n    (void)nvn_cap_enabled();   // DM_NVN_CAPTURE read once (g_cap_frame no longer -1)\n    if (g_cap_active) { CRED("a capture is being written: the ask for %s is left out", path); return 0; }\n    strlcpy(g_cap_path, path, sizeof g_cap_path); g_cap_done = 0; g_cap_failed = 0; g_cap_presents = 0; g_cap_at_s = 1e-6; g_cap_frame = 0;\n    CLOG("asked from the in-game menu: the next frame into %s", path);\n    return 1;\n}\n#endif\n' + 'static uint64_t cap_hash_block(const uint8_t *p, size_t n) {\n'),
-    # FINAL FANTASY RESONANCE's black strobing: DM_VK_IMG_FLOAT (#489) makes bdb8115dd17093e7 (the translucency lighting volume) read its RGBA16F volumes as float images of
-    # unknown format, in the texture's own format, packing the halves itself. The declared-format view (DM_VK_IMG_DECL, added later) still answered binding 7 (declared R32G32Uint,
-    # the same texel size) with an R32G32_UINT view, so the float module read words where it wanted halves: NaN in both 32x32x32 volumes (DM_VK_NANSCAN, frame 1890), the
-    # whole picture black for a frame. A binding img_retype made float keeps the texture's own view.
-    ('dm/gfx/vk_android/vka_draw.c',
-     'static _Atomic uint64_t g_idecl_fb;\n',
-     'static _Atomic uint64_t g_idecl_fb;\nstatic uint64_t g_img_flm;   // PNL (scripts/patch_upstream.py): this dispatch\'s bindings img_retype read as float images (DM_VK_IMG_FLOAT): no declared-format view for them\n'),
-    ('dm/gfx/vk_android/vka_draw.c',
-     '                else if (tid && storage && vkid_find(&sh->idecl, r[i].binding) && (',
-     '                else if (tid && storage && !(st == 5 && r[i].binding < 64 && (g_img_flm >> r[i].binding & 1)) && vkid_find(&sh->idecl, r[i].binding) && ('),
-    ('dm/gfx/vk_android/vka_draw.c',
-     'static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {\n',
-     'static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {\n    g_img_flm = 0;   // PNL\n'),
-    ('dm/gfx/vk_android/vka_draw.c',
-     '    if (!(um | sm | flm)) return p;\n',
-     '    g_img_flm = flm;   // PNL: bind_sets keeps these out of the declared-format views\n    if (!(um | sm | flm)) return p;\n'),
-    ('dm/gfx/vk_android/vka_draw.c',
-     'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0;',
-     'int ok = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0); g_tbuf_disp = 0; g_csa_n = 0; g_img_flm = 0;'),
     # Out-of-bounds image access as on the Switch (PNL_ROBUST_IMG=1, the launcher's default for FINAL FANTASY RESONANCE). A Maxwell surface load past an image's edge reads
     # 0 and a store past it is dropped; the replay turned robust image access off, so on Turnip a compute shader's threads past a size that is not a multiple of its group
     # (Unreal's passes at dynamic resolution: 218, 45, 5 texels...) read what lay there and wrote into whatever memory followed the image: NaN at image edges
@@ -455,23 +432,6 @@ EDITS = [
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
 ]
 
-# Mystery Dungeon DX (01003D200BAA2000) update 1.0.2, main 3ab632dee82d59448599b2291f30994a: the 131 ThreadedStreamBuffer load-acquire cuts of 1.0.0's main
-# (patches.py), found again in 1.0.2's main by the same shape (stlr of one stream field, add + plain ldr of its partner field from the same base: reader-sleeping
-# +0x118 / write position +0x80, writer-sleeping +0xd8 / read position +0x40). Exactly 131 sites, the same 91 writers / 38 readers / 2 going-to-sleep sides, each
-# at its 1.0.0 offset + 0x40, each holding the same original word. Without them 1.0.2 starts hang as 1.0.0's did (the profile's README, "Found on this game")
-RTDX_102 = '3ab632dee82d59448599b2291f30994a'
-def rtdx_102(root):
-    p = root / 'dm/games/01003D200BAA2000/patches.py'
-    s = p.read_text(encoding='utf-8')
-    if RTDX_102 in s: return
-    import re
-    rows = re.findall(r"\n    \((0x[0-9a-f]+), ('[0-9a-f]{8}'), ('[0-9a-f]{8}'), ('[^'\n]*')\),", s)
-    if len(rows) != 131: sys.exit(f'[RED] {p}: {len(rows)} cuts of 1.0.0, not 131 (upstream changed): the 1.0.2 cuts are not added')
-    block = f"  '{RTDX_102}': [   # PNL: 1.0.2's main, the same 131 sites at 1.0.0's offsets + 0x40 (scripts/patch_upstream.py rtdx_102)\n" + \
-            ''.join(f'    ({int(o, 16) + 0x40:#x}, {a}, {b}, {d}),\n' for o, a, b, d in rows) + '  ],\n'
-    end = s.index('\n}\n', s.index('CUTS = {'))
-    p.write_text(s[:end + 1] + block + s[end + 1:], encoding='utf-8')
-    print(f'patched {p.relative_to(root)} (1.0.2 cuts)')
 
 # FINAL FANTASY RESONANCE (0100606026F12000) 1.0.1, main 84e182f72ee1da4f477804bd05b54c15, with Unreal's own allocator (patch_nso.py PNL_UE_OWN_MALLOC): the render thread
 # (main+0x164da08) sometimes frees a pointer FMallocBinned3 does not know, and Free's check (MallocBinned3.cpp, "Attempt to free an unrecognized pointer") ends the game
@@ -540,7 +500,6 @@ def main():
             sys.exit(f'[RED] {rel}: the text to patch is there {n} times, not once (upstream changed):\n{old}')
         p.write_text(s.replace(old, new), encoding='utf-8')
         print(f'patched {rel}')
-    rtdx_102(root)
     ffr_patches(root)
     ryu_fmz(root)
 
