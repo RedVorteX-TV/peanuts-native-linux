@@ -110,3 +110,9 @@ pid_t pthread_gettid_np(pthread_t t) {
     if (off < 0) return -1;
     pid_t v; memcpy(&v, (const unsigned char *)t + off, sizeof v); return v;
 }
+
+// Peanuts Online (dm/peanuts/net, upstream 0.2.0): loader.c's force_lookup asks pn_force_lookup for an online implementation first. That code
+// is built into the Android host only (it needs mbedtls, and upstream ships it off by default); here online is off: no implementation, the
+// offline hooks stand (the same answer as upstream's own host test, dm/host/tests/t_pn_force_none.c)
+void *pn_force_lookup(const char *name);
+void *pn_force_lookup(const char *name) { (void)name; return 0; }
