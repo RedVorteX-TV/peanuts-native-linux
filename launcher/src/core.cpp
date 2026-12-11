@@ -556,7 +556,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
       if (!ov.empty()) env.push_back("DM_ROMFS_OVERLAY=" + ov); }
     // the bottom screen: the game's companion package in place, or off
     if (C.game(g.tid, "bottom_screen", "1") == "1" && companion_install(g)) env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
-    else env.push_back("PN_COMPANION=off");
+    else {
+        env.push_back("PN_COMPANION=off");
+        // no companion: the stats page there instead (Settings > Bottom screen stats; the game's own Bottom screen switch off leaves the screen alone)
+        if (C.game(g.tid, "bottom_screen", "1") == "1" && C.get("bottom_stats", "1") == "1") {
+            env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
+        }
+    }
     std::string fw = P.data + "/firmware/fonts";
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     if (is_file(P.data + "/firmware/miimodel/ShapeHigh.dat")) env.push_back("DM_MII_MODEL=" + P.data + "/firmware/miimodel");
