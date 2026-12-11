@@ -50,7 +50,7 @@ PNV=$(cat "$B/pn/peanuts/VERSION" 2>/dev/null | tr -d '\n')
 [ -n "${ENGINE_VERSION:-}" ] || ENGINE_VERSION="pn-$PNV"
 echo "$ENGINE_VERSION" > "$E/PNL_ENGINE_VERSION"
 # files brought into an installed engine copy without a new identity (core.cpp engine_ok): launcher helpers and patches for builds the identity did not cover
-printf '%s\n' dm/games/01003D200BAA2000/patches.py > "$E/PNL_ENGINE_SYNC"
+printf '%s\n' dm/games/0100606026F12000/patches.py > "$E/PNL_ENGINE_SYNC"
 echo "${UPSTREAM_COMMIT:-unknown}" | cut -c1-12 > "$E/PNL_UPSTREAM_COMMIT"
 # the copy's content, for an installed copy to know it is older (core.cpp engine_ok)
 ( cd "$E" && find . -type f ! -name PNL_ENGINE_STAMP -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) | sha256sum | cut -c1-16 > "$E/PNL_ENGINE_STAMP"

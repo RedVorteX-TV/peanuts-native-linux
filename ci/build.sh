@@ -37,6 +37,33 @@ UP=$(cd "$W/pn" && git rev-parse HEAD); UP_DATE=$(cd "$W/pn" && git log -1 --for
 echo "Peanuts Native $PNV, $UP ($UP_DATE)"
 python3 "$HERE/scripts/patch_upstream.py" "$W/pn"
 
+say "the shader translator again, from the port's edits of its source (scripts/patch_upstream.py ryu_fmz)"
+# The translator's dlls in dm/gfx/tools/dmsh_xlate_bin are built from the vendored Ryujinx source, which the port edits (Maxwell .FMZ): built here with the .NET 10 SDK,
+# the dlls put in place, their fingerprints written into dmsh_chain.lock, and the chain headers made again, so the host and the shader libraries name the new chain
+# (a game's shader library is made again at its next Prepare; the old one plays meanwhile, same ABI)
+if ! grep -q "PNL: Maxwell .FMZ" "$W/pn/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitFloatArithmetic.cs"; then echo "the translator edit is not in the tree"; exit 1; fi
+fetch https://dot.net/v1/dotnet-install.sh dotnet-install.sh
+rm -rf "$W/dotnet-sdk"; bash "$DL/dotnet-install.sh" --channel 10.0 --install-dir "$W/dotnet-sdk" --no-path >/dev/null
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+XB=$W/pn/dm/gfx/tools/dmsh_xlate_bin
+rm -rf "$W/xlate_out"
+"$W/dotnet-sdk/dotnet" build "$W/pn/dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj" -c Release -nologo -v quiet -o "$W/xlate_out"
+for f in "$W/xlate_out"/*.dll "$W/xlate_out"/dmsh_xlate.deps.json "$W/xlate_out"/dmsh_xlate.runtimeconfig.json; do cp -f "$f" "$XB/"; done
+python3 - "$W/pn/dm/gfx/tools" <<'PY'
+import sys, os, hashlib
+t = sys.argv[1]; lock = os.path.join(t, 'dmsh_chain.lock'); xb = os.path.join(t, 'dmsh_xlate_bin')
+sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()[:16]
+out = []
+for l in open(lock):
+    k = l.split('\t', 1)[0]
+    if k in ('dmsh_xlate.dll', 'Ryujinx.Graphics.Shader.dll', 'Ryujinx.Common.dll'): l = f'{k}\t{sha(os.path.join(xb, k))}\n'
+    out.append(l)
+open(lock, 'w').writelines(out); print(''.join(out))
+PY
+"$W/dotnet-sdk/dotnet" "$XB/dmsh_xlate.dll" --source-sha
+( cd "$W/pn/dm/gfx/tools" && python3 dmsh_chain.py --header && python3 vk_android_build.py --header )
+cat "$W/pn/dm/gfx/nvn/dmsh_chain.h" "$W/pn/dm/gfx/nvn/dmsh_chain_vk.h" | grep define
+
 say "SDL 3.2.26"
 fetch https://github.com/libsdl-org/SDL/releases/download/release-3.2.26/SDL3-3.2.26.tar.gz SDL3-3.2.26.tar.gz
 rm -rf "$W/sdl" && mkdir -p "$W/sdl" && tar xzf "$DL/SDL3-3.2.26.tar.gz" -C "$W/sdl" --strip-components=1
