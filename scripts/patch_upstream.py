@@ -520,6 +520,23 @@ EDITS = [
      '            return 1;\n'
      '        }\n'
      '    }\n'),
+    # Mario Tennis Aces (and any game drawing text the same way): the glyph cache, a 4096x4096 R8 texture the CPU rasterizes letters into, sits in a CPU_UNCACHED pool.
+    # storage_mode took it as ST_FILL (uploaded once at its first use, never again), so letters added later never reached the screen: missing letters, old ones showing
+    ("dm/gfx/vk_android/vka_tex.c",
+     '    else if (!(d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->pool && ((pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) || nvn_flushed(t->mem, t->L.size))\n',
+     '#ifdef PEANUTS_LINUX\n'
+     '    // PNL (scripts/patch_upstream.py): a texture the follow rule would take at its first use (follow_first: a pool the CPU writes, no GPU-written image over it) but that\n'
+     '    // the branch below fills once because its pool is CPU_UNCACHED or was flushed: when it has the shape of a CPU-drawn texture (uncompressed, one level, one layer, 2D),\n'
+     '    // it follows its storage instead. Mario Tennis Aces rasterizes letters into its 4096x4096 R8 glyph cache (nn::font) after that first use: uploaded once, its text\n'
+     '    // lost every letter added later and showed the old ones. A GPU write over it later still ends the following (tf_skip_locked). PNL_TEX_FOLLOW_FILL=0: as before\n'
+     '    else if (follow_first && !comp && d->levels <= 1 && d->depth <= 1 && (d->target == NVN_TEXTURE_TARGET_2D || d->target == NVN_TEXTURE_TARGET_RECTANGLE) && t->pool &&\n'
+     '             !(d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(pf & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && ((pf & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) || nvn_flushed(t->mem, t->L.size)) &&\n'
+     '             VKA_ENV("PNL_TEX_FOLLOW_FILL", 1) != 0 && mem_any_mapped(c, t)) {\n'
+     '        want = ST_TRACK; by_df = 1;\n'
+     '        static _Atomic int npf; if (atomic_fetch_add(&npf, 1) < 4) VLOG("texture serial %llu %ux%u format %#x pool flags %#x: CPU-written storage, follows it (not filled once; PNL_TEX_FOLLOW_FILL)", (unsigned long long)t->serial, d->width, d->height, d->format, pf);\n'
+     '    }\n'
+     '#endif\n'
+     '    else if (!(d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->pool && ((pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) || nvn_flushed(t->mem, t->L.size))\n'),
 ]
 
 
