@@ -1260,7 +1260,9 @@ static void screen_game_settings() {
       std::string d = lab.empty() ? (C.on("bottom_stats", true) ? "No companion yet (import one below): the bottom screen shows the stats page" : "No companion package for this game yet (import one below)") : lab + ", on the Thor's bottom screen";
       if (toggle_row("Bottom screen companion", d.c_str(), gv("bottom_screen", "1") == "1", w)) C.set(key("bottom_screen"), gv("bottom_screen", "1") == "1" ? "0" : "1");
       if (gv("bottom_screen", "1") == "1" && toggle_row("Fast companion", "Reads the game's memory directly: a smooth bottom screen. Turn off if the game crashes only with it on", gv("companion_fast", "1") == "1", w)) C.set(key("companion_fast"), gv("companion_fast", "1") == "1" ? "0" : "1");
-      if (gv("bottom_screen", "1") == "1" && toggle_row("Companion can change the game", "Lets the companion write into the game (some hide the game's HUD). Turn off if a game crashes only with the companion on", gv("companion_writes", "1") == "1", w)) C.set(key("companion_writes"), gv("companion_writes", "1") == "1" ? "0" : "1");
+      // a companion made for another update of the game: off unless turned on (core.cpp play_start, PNL_COMPANION_ANY_BUILD)
+      const char *wdef = lab.find("(made for another update") != std::string::npos ? "0" : "1";
+      if (gv("bottom_screen", "1") == "1" && toggle_row("Companion can change the game", wdef[0] == '0' ? "This companion was made for another update of the game: what it writes may land in the wrong place. Off unless you turn it on" : "Lets the companion write into the game (some hide the game's HUD). Turn off if a game crashes only with the companion on", gv("companion_writes", wdef) == "1", w)) C.set(key("companion_writes"), gv("companion_writes", wdef) == "1" ? "0" : "1");
       std::string tid = g.tid;
       link_row("Import a companion package", "An Eden Duo .dsmod.zip (Android-only ones are converted). Tip: a .dsmod.zip put in your games folder imports itself", w, [tid] {
           browse("Choose a .dsmod.zip", home() + "/Downloads", false, {".zip"}, [tid](const std::string &p) {

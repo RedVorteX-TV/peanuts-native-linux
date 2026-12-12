@@ -430,6 +430,51 @@ EDITS = [
     ('dm/gfx/vk_android/vka_tex.c', '            if (w->kind == GW_OPAQUE && w->value) atomic_fetch_sub_explicit(&g_gw_tb, 1,', '            if (PNL_GWTB(w->kind, w->value)) atomic_fetch_sub_explicit(&g_gw_tb, 1,'),
     ('dm/gfx/vk_android/vka_tex.c', '            if (g_gw[i].kind == GW_OPAQUE && g_gw[i].value) gwf_add(&g_gwtbf, g_gw[i].lo, g_gw[i].hi);', '            if (PNL_GWTB(g_gw[i].kind, g_gw[i].value)) gwf_add(&g_gwtbf, g_gw[i].lo, g_gw[i].hi);'),
     # ANativeWindow_setFrameRate is not in libnativewindow on Linux: the dlopen of it simply fails (no edit). The frame rate of the panel is the compositor's.
+    # PNL_COMPANION_ANY_BUILD=1 (the launcher's default): a companion package made for another update of the game is loaded on this one. The running build is
+    # taken as the newest build the package's module lists (the last of module.build_ids), for the module's check, its host API and the per-build data file; a package
+    # with no module and no data file for this build takes its last <build>.json. The game's own code patches (load plans) still follow the real build
+    ("dm/peanuts/rt/mods/mod_manifest.cpp",
+     '            manifest.running_build_id = Common::HexToString(build_id, true);\n',
+     '            manifest.running_build_id = Common::HexToString(build_id, true);\n'
+     '            std::string pnl_short = build_id_short;   // PNL (scripts/patch_upstream.py): PNL_COMPANION_ANY_BUILD\n'
+     '            if (const char* pnl_e = std::getenv("PNL_COMPANION_ANY_BUILD"); pnl_e && pnl_e[0] == \'1\') {\n'
+     '                std::string last; bool listed = false;\n'
+     '                if (manifest_json->contains("module") && (*manifest_json)["module"].is_object() && (*manifest_json)["module"].contains("build_ids") &&\n'
+     '                    (*manifest_json)["module"]["build_ids"].is_array())\n'
+     '                    for (const auto& j : (*manifest_json)["module"]["build_ids"]) {\n'
+     '                        if (!j.is_string()) continue;\n'
+     '                        std::string b = j.get<std::string>();\n'
+     '                        std::ranges::transform(b, b.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });\n'
+     '                        if (b.size() < 16 || b.size() > 64) continue;\n'
+     '                        last = b;\n'
+     '                        if (b.compare(0, 16, build_id_short) == 0) listed = true;\n'
+     '                    }\n'
+     '                if (!listed && !last.empty()) {\n'
+     '                    std::string full = last; while (full.size() < 64) full.push_back(\'0\');\n'
+     '                    manifest.running_build_id = full; pnl_short = last.substr(0, 16);\n'
+     '                    LOG_WARNING(Core, "DSMod: \'{}\' is made for other builds of the game; loaded as build {} (PNL_COMPANION_ANY_BUILD)", subdir->GetName(), pnl_short);\n'
+     '                }\n'
+     '                std::string pl = pnl_short;\n'
+     '                std::ranges::transform(pl, pl.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });\n'
+     '                if (!ds_dir->GetFile(pnl_short + ".json") && !ds_dir->GetFile(pl + ".json") && !ds_dir->GetFile("data.json")) {\n'
+     '                    std::string pick;\n'
+     '                    for (const auto& f : ds_dir->GetFiles()) {\n'
+     '                        const std::string n = f->GetName();\n'
+     '                        if (n.size() == 21 && n.ends_with(".json") && std::all_of(n.begin(), n.begin() + 16, [](unsigned char c) { return std::isxdigit(c) != 0; }) && n > pick) pick = n;\n'
+     '                    }\n'
+     '                    if (!pick.empty()) {\n'
+     '                        pnl_short = pick.substr(0, 16);\n'
+     '                        std::ranges::transform(pnl_short, pnl_short.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });\n'
+     '                        LOG_WARNING(Core, "DSMod: \'{}\' has no data file for this build: {} used (PNL_COMPANION_ANY_BUILD)", subdir->GetName(), pick);\n'
+     '                    }\n'
+     '                }\n'
+     '            }\n'),
+    ("dm/peanuts/rt/mods/mod_manifest.cpp",
+     '            std::string build_id_lower = build_id_short;\n',
+     '            std::string build_id_lower = pnl_short;   // PNL: PNL_COMPANION_ANY_BUILD\n'),
+    ("dm/peanuts/rt/mods/mod_manifest.cpp",
+     '                 {build_id_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {\n',
+     '                 {pnl_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {   // PNL: PNL_COMPANION_ANY_BUILD\n'),
 ]
 
 

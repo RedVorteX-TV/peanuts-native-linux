@@ -536,6 +536,7 @@ std::string latest_capture(const std::string &tid) {
         struct stat st; std::string f = dir + "/" + n; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; best = f; } } closedir(d); }
     return best;
 }
+static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
@@ -649,7 +650,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     { std::string crt = C.game(g.tid, "crt", "0");   // the CRT filter (Peanuts Native 0.1.11: DM_VK_CRT 1-5), and on the bottom screen too
       if (crt != "0" && !crt.empty()) { env.push_back("DM_VK_CRT=" + crt); if (C.get("crt_bottom", "0") == "1") env.push_back("PNL_BOTTOM_CRT=" + crt); } }
     env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
-    env.push_back("PNL_COMPANION_WRITES=" + C.game(g.tid, "companion_writes", "1"));   // off: the companion's writes are logged, not made (game settings)
+    // A companion made for another update of the game is loaded too, as the newest build it lists (patch_upstream.py PNL_COMPANION_ANY_BUILD; "PNL_COMPANION_ANY_BUILD=0"
+    // in the extra environment: such a companion is refused again). Its writes then stay out of the game unless the player turned them on in Game settings: what it
+    // writes was found for another build, and a write to the wrong place can break the game or its save
+    env.push_back("PNL_COMPANION_ANY_BUILD=1");
+    bool comp_other = false; { auto cs = companion_choices(g); int i = companion_pick(g, cs); comp_other = i >= 0 && !cs[i].fits; }
+    { std::string w = C.game(g.tid, "companion_writes", ""); if (w.empty()) w = comp_other ? "0" : "1";
+      env.push_back("PNL_COMPANION_WRITES=" + w); }   // off: the companion's writes are logged, not made (game settings)
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
