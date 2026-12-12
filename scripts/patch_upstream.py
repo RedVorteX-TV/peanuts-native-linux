@@ -437,18 +437,23 @@ EDITS = [
      '            manifest.running_build_id = Common::HexToString(build_id, true);\n',
      '            manifest.running_build_id = Common::HexToString(build_id, true);\n'
      '            std::string pnl_short = build_id_short;   // PNL (scripts/patch_upstream.py): PNL_COMPANION_ANY_BUILD\n'
+     '            std::string last; bool listed = false;\n'
+     '            if (manifest_json->contains("module") && (*manifest_json)["module"].is_object() && (*manifest_json)["module"].contains("build_ids") &&\n'
+     '                (*manifest_json)["module"]["build_ids"].is_array())\n'
+     '                for (const auto& j : (*manifest_json)["module"]["build_ids"]) {\n'
+     '                    if (!j.is_string()) continue;\n'
+     '                    std::string b = j.get<std::string>();\n'
+     '                    std::ranges::transform(b, b.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });\n'
+     '                    if (b.size() < 16 || b.size() > 64 || !std::all_of(b.begin(), b.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) continue;\n'
+     '                    last = b;\n'
+     '                    if (b.compare(0, 16, build_id_short) != 0) continue;\n'
+     '                    listed = true;\n'
+     '                    // the host knows the build by its first bytes (the rest zeros); a module that compares the whole id (Diablo III\'s: 20 bytes at create) is given\n'
+     '                    // the listed id it starts: the same build, its id completed\n'
+     '                    std::string host = manifest.running_build_id; while (host.size() > 16 && host.back() == \'0\') host.pop_back();\n'
+     '                    if (b.size() > host.size() && b.starts_with(host)) { std::string full = b; while (full.size() < 64) full.push_back(\'0\'); manifest.running_build_id = full; }\n'
+     '                }\n'
      '            if (const char* pnl_e = std::getenv("PNL_COMPANION_ANY_BUILD"); pnl_e && pnl_e[0] == \'1\') {\n'
-     '                std::string last; bool listed = false;\n'
-     '                if (manifest_json->contains("module") && (*manifest_json)["module"].is_object() && (*manifest_json)["module"].contains("build_ids") &&\n'
-     '                    (*manifest_json)["module"]["build_ids"].is_array())\n'
-     '                    for (const auto& j : (*manifest_json)["module"]["build_ids"]) {\n'
-     '                        if (!j.is_string()) continue;\n'
-     '                        std::string b = j.get<std::string>();\n'
-     '                        std::ranges::transform(b, b.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });\n'
-     '                        if (b.size() < 16 || b.size() > 64) continue;\n'
-     '                        last = b;\n'
-     '                        if (b.compare(0, 16, build_id_short) == 0) listed = true;\n'
-     '                    }\n'
      '                if (!listed && !last.empty()) {\n'
      '                    std::string full = last; while (full.size() < 64) full.push_back(\'0\');\n'
      '                    manifest.running_build_id = full; pnl_short = last.substr(0, 16);\n'
@@ -469,6 +474,14 @@ EDITS = [
      '                    }\n'
      '                }\n'
      '            }\n'),
+    # The package's load plan for this build, by the build id the package lists when it begins with the host's (the host knows the first 16 bytes; Diablo III's plan
+    # is under its whole 20-byte id). Never another build's id (PNL_COMPANION_ANY_BUILD): a load plan writes into the game's code
+    ("dm/peanuts/rt/peanuts_rt.cpp",
+     '        const auto helper = PeanutsHelper::Install(sys, *config, build_id);\n',
+     '        auto pnl_bid = build_id;   // PNL (scripts/patch_upstream.py)\n'
+     '        { std::string host = Common::HexToString(build_id, true); while (host.size() > 16 && host.back() == \'0\') host.pop_back();\n'
+     '          if (manifest->running_build_id.size() > host.size() && manifest->running_build_id.starts_with(host)) pnl_bid = ParseBuildId(manifest->running_build_id.c_str()); }\n'
+     '        const auto helper = PeanutsHelper::Install(sys, *config, pnl_bid);\n'),
     ("dm/peanuts/rt/mods/mod_manifest.cpp",
      '            std::string build_id_lower = build_id_short;\n',
      '            std::string build_id_lower = pnl_short;   // PNL: PNL_COMPANION_ANY_BUILD\n'),
