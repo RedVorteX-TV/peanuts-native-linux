@@ -517,7 +517,14 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                 else { size_t pct = l.find('%'); if (pct != std::string::npos && pct >= 1 && pct <= 5) { float v = (float)atof(l.c_str()); if (v > 0 && v <= 100) jj.progress = v / 100.f; } }
             };
-            int rc = job_run(j, argv, tool_env(), on_line);
+            // The shader step in worker processes (vk_android_build.py DMSH_VK_WORKER / DMSH_VK_WORKERS, as pack_android.py does on Windows): with threads of one
+            // interpreter the Python half of each shader holds the GIL and the translation runs on about one core (FINAL FANTASY RESONANCE's 73,496 shaders took
+            // hours). The library is the same; workers that do not start leave it to the threads, as before. "DMSH_VK_WORKERS=1" in the environment: threads only
+            std::vector<std::string> env = tool_env();
+            { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 6) n = 6;
+              const char *w = getenv("DMSH_VK_WORKERS");
+              env.push_back("DMSH_VK_WORKER=" + P.python); env.push_back("DMSH_VK_WORKERS=" + std::string(w && *w ? w : std::to_string(n).c_str())); }
+            int rc = job_run(j, argv, env, on_line);
             if (rc) return rc;
             Game t = g; refresh_build(t);
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
@@ -587,6 +594,7 @@ std::string latest_capture(const std::string &tid) {
         struct stat st; std::string f = dir + "/" + n; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; best = f; } } closedir(d); }
     return best;
 }
+static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
@@ -609,7 +617,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
       if (!ov.empty()) env.push_back("DM_ROMFS_OVERLAY=" + ov); }
     // the bottom screen: the game's companion package in place, or off
     if (C.game(g.tid, "bottom_screen", "1") == "1" && companion_install(g)) env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
-    else env.push_back("PN_COMPANION=off");
+    else {
+        env.push_back("PN_COMPANION=off");
+        // no companion: the stats page there instead (Settings > Bottom screen stats; the game's own Bottom screen switch off leaves the screen alone)
+        if (C.game(g.tid, "bottom_screen", "1") == "1" && C.get("bottom_stats", "1") == "1") {
+            env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
+        }
+    }
     std::string fw = P.data + "/firmware/fonts";
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     if (is_file(P.data + "/firmware/miimodel/ShapeHigh.dat")) env.push_back("DM_MII_MODEL=" + P.data + "/firmware/miimodel");
@@ -654,6 +668,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_BUF=1");   // vertex fetches past a buffer read 0, as on the Switch (patch_upstream.py; PNL_ROBUST_BUF=0: off)
     // Buffer textures read where they are, never through a snapshot of the CPU's bytes taken before the GPU's own copies into them ran (patch_upstream.py PNL_TBUF_GW_ALL)
     if (g.tid == "0100606026F12000") { env.push_back("PNL_TBUF_GW_ALL=1"); env.push_back("DM_VK_TBUF_COPY=0"); }
+    // Diagnostic (one release): the pages of shader code that change after SetShaders are made read-only and the next CPU write there is logged with its writer
+    // (patch_upstream.py PNL_TRAP_SHADER, crash.c pnl_trap_fault; the write goes on). PNL_TRAP_SHADER=0 in the extra environment: off
+    if (g.tid == "0100606026F12000") env.push_back("PNL_TRAP_SHADER=1");
     // Its game and render threads take turns (never run at the same moment): the render thread read objects the game thread had freed (patch_upstream.py PNL_SERIAL_THREADS)
     if (g.tid == "0100606026F12000") env.push_back("PNL_SERIAL_THREADS=GameThread,RenderThread");
     // Pokémon Mystery Dungeon: Rescue Team DX on the Thor: DM_VK_SB_GW=1 as above (Pokémon models burst into spikes without it); the replay inline on the game's thread
@@ -700,7 +717,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     { std::string crt = C.game(g.tid, "crt", "0");   // the CRT filter (Peanuts Native 0.1.11: DM_VK_CRT 1-5), and on the bottom screen too
       if (crt != "0" && !crt.empty()) { env.push_back("DM_VK_CRT=" + crt); if (C.get("crt_bottom", "0") == "1") env.push_back("PNL_BOTTOM_CRT=" + crt); } }
     env.push_back("PNL_COMPANION_FAST_READS=" + C.game(g.tid, "companion_fast", "1"));   // off: every companion read through the kernel (game settings)
-    env.push_back("PNL_COMPANION_WRITES=" + C.game(g.tid, "companion_writes", "1"));   // off: the companion's writes are logged, not made (game settings)
+    // A companion made for another update of the game is loaded too, as the newest build it lists (patch_upstream.py PNL_COMPANION_ANY_BUILD; "PNL_COMPANION_ANY_BUILD=0"
+    // in the extra environment: such a companion is refused again). Its writes then stay out of the game unless the player turned them on in Game settings: what it
+    // writes was found for another build, and a write to the wrong place can break the game or its save
+    env.push_back("PNL_COMPANION_ANY_BUILD=1");
+    bool comp_other = false; { auto cs = companion_choices(g); int i = companion_pick(g, cs); comp_other = i >= 0 && !cs[i].fits; }
+    { std::string w = C.game(g.tid, "companion_writes", ""); if (w.empty()) w = comp_other ? "0" : "1";
+      env.push_back("PNL_COMPANION_WRITES=" + w); }   // off: the companion's writes are logged, not made (game settings)
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));

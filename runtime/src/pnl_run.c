@@ -49,6 +49,36 @@ int64_t nxhost_prewarm_progress(void);
 void pn_host_battery_set(int percent, int charging);
 void nxhost_audio_route_changed(void);
 
+// ---- Audio output changes ----
+// SDL reports playback devices coming and going, and the host answers a change by reopening every audio stream (nxhost_audio_route_changed,
+// hle_audio.c dm_audio_reset). Answered one for one that was a loop on the Thor in Game Mode: PipeWire's "Device Audio Group for pw-audio-namespace.N"
+// goes away when the game's streams close and comes back when they open, so every reopen brought the next (50 a second; then, rate-limited, a stutter
+// every 3 s). SDL's streams on the default device follow a new default by themselves, so the streams are reopened only when an output the game had
+// is gone for good: once the reports have been quiet for half a second, the outputs' names are compared with the last ones; at most every 3 s.
+#define AUDIO_MAX 64
+static char g_audio_names[AUDIO_MAX][96]; static int g_audio_n, g_audio_pending; static Uint64 g_audio_since, g_audio_last;
+static int audio_names_now(char out[AUDIO_MAX][96]) {
+    int n = 0, k = 0; SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&n);
+    for (int i = 0; ids && i < n && k < AUDIO_MAX; i++) { const char *nm = SDL_GetAudioDeviceName(ids[i]); snprintf(out[k++], 96, "%s", nm ? nm : "?"); }
+    SDL_free(ids);
+    return k;
+}
+static void audio_devices_init(void) { g_audio_n = audio_names_now(g_audio_names); }
+static void audio_device_event(void) { g_audio_pending = 1; g_audio_since = SDL_GetTicks(); }
+static void audio_devices_tick(Uint64 now) {
+    if (!g_audio_pending || now - g_audio_since < 500 || (g_audio_last && now - g_audio_last < 3000)) return;
+    g_audio_pending = 0;
+    static char cur[AUDIO_MAX][96]; int n = audio_names_now(cur);
+    const char *lost = NULL;
+    for (int i = 0; i < g_audio_n && !lost; i++) { int found = 0; for (int j = 0; j < n && !found; j++) found = !strcmp(g_audio_names[i], cur[j]); if (!found) lost = g_audio_names[i]; }
+    static char lost_name[96]; if (lost) snprintf(lost_name, sizeof lost_name, "%s", lost);
+    memcpy(g_audio_names, cur, sizeof cur); g_audio_n = n;
+    if (!lost) return;   // only added, or gone and back: the streams carry on (SDL moves them to a new default itself)
+    g_audio_last = now;
+    fprintf(stderr, "[peanuts-run] audio output gone: %s\n", lost_name);
+    nxhost_audio_route_changed();
+}
+
 static int env_int(const char *k, int def) { const char *e = getenv(k); return e && *e ? atoi(e) : def; }
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *fmt, ...) { va_list ap; va_start(ap, fmt); fprintf(stderr, "[peanuts-run] "); vfprintf(stderr, fmt, ap); fputc('\n', stderr); va_end(ap); }
@@ -320,6 +350,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) { note("[RED] SDL does not start: %s", SDL_GetError()); return 4; }
+    audio_devices_init();   // the outputs SDL has now, to compare with after a report (audio_devices_tick)
     if (!SDL_Vulkan_LoadLibrary(NULL)) { note("[RED] no Vulkan driver: %s", SDL_GetError()); return 5; }
 
     int nd = 0; SDL_DisplayID *ds = SDL_GetDisplays(&nd); int di = env_int("PNL_DISPLAY", 0); if (di < 0 || di >= nd) di = 0;
@@ -444,7 +475,7 @@ int main(int argc, char **argv) {
                 }
                 if (!e.key.repeat) kbd_key(e.key.key, e.type == SDL_EVENT_KEY_DOWN);
                 break;
-            case SDL_EVENT_AUDIO_DEVICE_ADDED: case SDL_EVENT_AUDIO_DEVICE_REMOVED: if (!e.adevice.recording) nxhost_audio_route_changed(); break;
+            case SDL_EVENT_AUDIO_DEVICE_ADDED: case SDL_EVENT_AUDIO_DEVICE_REMOVED: if (!e.adevice.recording) audio_device_event(); break;
             default: break;
             }
         } while (!atomic_load(&g_quit) && SDL_PollEvent(&e));
@@ -454,6 +485,7 @@ int main(int argc, char **argv) {
             g_pads[i].pend = 0;
         }
         pnl_menu_tick(now);
+        audio_devices_tick(now);
         if (quit_mask) for (int i = 0; i < MAXPAD; i++) if (g_pads[i].gp && g_pads[i].combo_since && now - g_pads[i].combo_since >= 1500) {
             note("%s held: quitting", quit_names[quit_combo]); atomic_store(&g_quit, 1);
         }
