@@ -15,3 +15,18 @@ target_compile_options(peanuts-native PRIVATE -O2 -g -Wall -Wno-unused-function)
 target_compile_definitions(peanuts-native PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 target_link_libraries(peanuts-native PRIVATE SDL3 pthread dl)
 target_link_options(peanuts-native PRIVATE -Wl,-rpath,$ORIGIN/../lib)
+
+# Headless test of the library scan (tests/library.cpp): configure a separate build directory with -DPNL_TEST_LIBRARY=ON, then run ctest
+option(PNL_TEST_LIBRARY "Also build the headless library scan test" OFF)
+if(PNL_TEST_LIBRARY)
+  enable_testing()
+  add_executable(pnl-library-test ../tests/library.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
+    ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
+  target_include_directories(pnl-library-test PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${SDL_PREFIX}/include)
+  target_link_directories(pnl-library-test PRIVATE ${SDL_PREFIX}/lib)
+  target_compile_options(pnl-library-test PRIVATE -O2 -g -Wall -Wno-unused-function)
+  target_compile_definitions(pnl-library-test PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
+  target_link_libraries(pnl-library-test PRIVATE SDL3 pthread dl)
+  add_test(NAME launcher_library COMMAND pnl-library-test)
+endif()
