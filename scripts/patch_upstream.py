@@ -474,6 +474,24 @@ EDITS = [
      '                    }\n'
      '                }\n'
      '            }\n'),
+    # The module arena below 512 GiB (the Switch's 39-bit space), as Android's kernel places it: on Linux mmap(NULL) gave 0xffff..., and companion modules check the
+    # game's pointers against the Switch's space (Diablo III's PlausibleHeap < 1 << 40: a static of main never passed, the bottom screen stayed at "Waiting for the
+    # game world"; Animal Crossing's, Octopath's, Xenoblade's, Pokemon's < 1 << 39). Just under the top, away from the guest block (0x4000000000 up); the kernel's
+    # choice when no place there is free
+    ("dm/host/loader.c",
+     '        a = mmap(NULL, total + ARENA_TAIL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);\n',
+     '#ifdef PEANUTS_LINUX   // PNL (scripts/patch_upstream.py)\n'
+     '        a = MAP_FAILED;\n'
+     '        { size_t len = (total + ARENA_TAIL + 0xfffffull) & ~0xfffffull;\n'
+     '          for (uint64_t top = 0x7f00000000ull; a == MAP_FAILED && top >= 0x7000000000ull + len; top -= 0x200000000ull) {\n'
+     '              void *h = (void *)(uintptr_t)((top - len) & ~0x1fffffull);\n'
+     '              void *r = mmap(h, total + ARENA_TAIL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0);\n'
+     '              if (r == h) a = r; else if (r != MAP_FAILED) munmap(r, total + ARENA_TAIL);\n'
+     '          } }\n'
+     '        if (a == MAP_FAILED) { a = mmap(NULL, total + ARENA_TAIL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0); LOG("[RED] module arena: no room below 512 GiB; the kernel gave %p", a); }\n'
+     '#else\n'
+     '        a = mmap(NULL, total + ARENA_TAIL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);\n'
+     '#endif\n'),
     # The package's load plan for this build, by the build id the package lists when it begins with the host's (the host knows the first 16 bytes; Diablo III's plan
     # is under its whole 20-byte id). Never another build's id (PNL_COMPANION_ANY_BUILD): a load plan writes into the game's code
     ("dm/peanuts/rt/peanuts_rt.cpp",
