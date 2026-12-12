@@ -506,6 +506,20 @@ EDITS = [
     ("dm/peanuts/rt/mods/mod_manifest.cpp",
      '                 {build_id_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {\n',
      '                 {pnl_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {   // PNL: PNL_COMPANION_ANY_BUILD\n'),
+    ("dm/host/crash.c",
+     'static int pnl_skip_fault(siginfo_t *si, ucontext_t *uc) {\n',
+     'static int pnl_skip_fault(siginfo_t *si, ucontext_t *uc) {\n'
+     '    {   // PNL: Diablo III (build 2607a74f5df7754c): the animation code at main+0x11a740 (a leaf) moves a point by one bone of the skeleton at x3 (64 bytes a bone), the bone\n'
+     '        // index read from the caller\'s list at x2 (ldrsw x11, [x2], #0x18; add x11, x3, x11, lsl #6). Now and then that index is garbage (0x2c34d227 once, after minutes\n'
+     '        // of play) and the read of the bone at main+0x11a760 lands outside every mapping. Bone 0 is used for that point instead: one point drawn out of place for a frame\n'
+     '        static module_t *d3m; static int d3;   // 1 the build matches, -1 not\n'
+     '        if (!d3) { d3 = -1; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { if (!strncmp(g_mod[i].build_id, "2607a74f5df7754c", 16) || !strncmp(g_mod[i].build_id, "2607A74F5DF7754C", 16)) { d3m = &g_mod[i]; d3 = 1; } break; } }\n'
+     '        if (d3 == 1 && PLAT_UC_PC(uc) == (uint64_t)(uintptr_t)d3m->base + 0x11a760 && PLAT_UC_X(uc, 11) != PLAT_UC_X(uc, 3) && (uint64_t)(uintptr_t)si->si_addr == PLAT_UC_X(uc, 11)) {\n'
+     '            PLAT_UC_X(uc, 11) = PLAT_UC_X(uc, 3);\n'
+     '            static _Atomic unsigned n3; if (atomic_fetch_add(&n3, 1) == 0) { static const char m[] = "[dm] PNL: Diablo III: a bad bone index at main+0x11a760: bone 0 used (the first of these; not a crash)\\n"; ssize_t r = write(2, m, sizeof m - 1); (void)r; }\n'
+     '            return 1;\n'
+     '        }\n'
+     '    }\n'),
 ]
 
 
