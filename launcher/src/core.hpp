@@ -212,4 +212,13 @@ bool steam_add(const Game &g, std::string &msg);
 bool steam_has(const Game &g);
 std::string launch_command_exe();   // what the shortcut runs: this AppImage
 
+// Peanuts Local (a game's own local wireless play between devices on the same Wi-Fi; upstream's co-op module in peanuts-run, nothing else involved).
+// Room codes are upstream's (android dev.peanuts.local.RoomCode): a code from a phone running Peanuts Native works here and the other way round
+std::string local_room_code(uint32_t ip, int port);                      // ip as a.b.c.d in one big-endian number
+std::string local_join_error(const std::string &input);                  // "" when input is a room code or a LAN address, else what is wrong with it
+bool local_join_parse(const std::string &input, std::string &host, int &port);
+std::vector<uint32_t> local_lan_ipv4s();                                 // this device's LAN addresses, the Wi-Fi's first
+std::string local_player_id();                                           // this device's player ID (DM_UID), made once and kept
+std::string local_mods_value(const std::string &tid);                    // DM_COOP_MODS: 16 zeros without mods (upstream's value), else a hash of the mods on
+
 }  // namespace pn

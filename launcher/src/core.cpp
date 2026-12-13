@@ -11,6 +11,10 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
 #include <fcntl.h>
 #include <regex>
 #include <set>
@@ -746,6 +750,15 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     env.push_back("PNL_GYRO=" + C.game(g.tid, "gyro", "1"));
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
+    // Peanuts Local (Game settings › Local play): the start lines upstream's app writes (android dev.peanuts.local.ArmedStart.lines). Host: the game's own
+    // local play makes the room; join: the host's room, by its room code or address. A DM_COOP line in the extra environment wins ("DM_COOP=off": none)
+    { std::string lm = C.game(g.tid, "local_play", "off"), jh; int jp = 0;
+      bool ok = lm == "host" || (lm == "join" && local_join_parse(C.game(g.tid, "local_join", ""), jh, jp));
+      if (ok) {
+          env.push_back(lm == "host" ? std::string("DM_COOP=auto") : "DM_COOP=join:" + jh + ":" + std::to_string(jp));
+          env.push_back("DM_COOP_DISCOVERY=0"); env.push_back("DM_UID=" + local_player_id()); env.push_back("DM_COOP_MODS=" + local_mods_value(g.tid));
+          env.push_back("DM_COOP_INTERNET=0"); env.push_back("DM_COOP_ROOM=");
+      } }
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
     log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
@@ -1162,3 +1175,123 @@ std::shared_ptr<Job> update_job(const UpdateInfo &u) {
 namespace pn {
 bool amiibo_on(const std::string &tid) { return C.game(tid, "amiibo", amiibo_fitting(tid).empty() ? "0" : "1") == "1"; }
 }
+
+// ---------- Peanuts Local ----------
+namespace pn {
+static const char LOCAL_B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+static const int LOCAL_PORT = 47600;
+static std::string local_b32(uint64_t v, int n) { std::string o((size_t)n, '0'); for (int i = n - 1; i >= 0; i--) { o[(size_t)i] = LOCAL_B32[v & 31]; v >>= 5; } return o; }
+std::string local_room_code(uint32_t ip, int port) {
+    std::string code;
+    if (ip >> 16 == 0xC0A8) code = "C" + local_b32(ip & 0xFFFF, 4);
+    else if (ip >> 20 == 0xAC1) code = "B" + local_b32(ip & 0xFFFFF, 4);
+    else if (ip >> 24 == 10) code = "A" + local_b32(ip & 0xFFFFFF, 5);
+    else code = "D" + local_b32(ip, 7);
+    return port == LOCAL_PORT ? code : code + local_b32((uint64_t)port, 4);
+}
+static int local_digit(char u) { for (int i = 0; i < 32; i++) if (LOCAL_B32[i] == u) return i; return -1; }
+static bool local_normalize(const std::string &in, std::string &out) {   // upper case without spaces and '-', I and L as 1, O as 0 (upstream's RoomCode.normalize)
+    out.clear();
+    for (char ch : in) {
+        if (ch == ' ' || ch == '-') continue;
+        char u = (char)toupper((unsigned char)ch);
+        if (u == 'I' || u == 'L') u = '1'; else if (u == 'O') u = '0';
+        if (local_digit(u) < 0) return false;
+        out += u;
+    }
+    return true;
+}
+static bool local_decode(const std::string &s, uint32_t &ip, int &port) {
+    if (s.empty()) return false;
+    int body; uint64_t max;
+    switch (s[0]) { case 'C': body = 4; max = 1ull << 16; break; case 'B': body = 4; max = 1ull << 20; break; case 'A': body = 5; max = 1ull << 24; break; case 'D': body = 7; max = 1ull << 32; break; default: return false; }
+    if ((int)s.size() != 1 + body && (int)s.size() != 1 + body + 4) return false;
+    auto value = [&](size_t a, size_t b) { uint64_t v = 0; for (size_t i = a; i < b; i++) v = v << 5 | (uint64_t)local_digit(s[i]); return v; };
+    uint64_t v = value(1, (size_t)(1 + body));
+    if (v >= max) return false;
+    ip = s[0] == 'C' ? 0xC0A80000u | (uint32_t)v : s[0] == 'B' ? 0xAC100000u | (uint32_t)v : s[0] == 'A' ? 0x0A000000u | (uint32_t)v : (uint32_t)v;
+    port = LOCAL_PORT;
+    if ((int)s.size() > 1 + body) { uint64_t p = value((size_t)(1 + body), s.size()); if (p < 1 || p > 65535) return false; port = (int)p; }
+    return true;
+}
+static int local_decimal(const std::string &s, size_t digits, int max) {
+    if (s.empty() || s.size() > digits) return -1;
+    int v = 0; for (char ch : s) { if (ch < '0' || ch > '9') return -1; v = v * 10 + (ch - '0'); }
+    return v > max ? -1 : v;
+}
+static bool local_address(const std::string &text, uint32_t &ip, int &port) {   // a.b.c.d with an optional :port
+    std::string s = trim(text); size_t colon = s.find(':');
+    auto parts = split(colon == std::string::npos ? s : s.substr(0, colon), '.');
+    if (parts.size() != 4) return false;
+    ip = 0; for (auto &p : parts) { int o = local_decimal(p, 3, 255); if (o < 0) return false; ip = ip << 8 | (uint32_t)o; }
+    port = colon == std::string::npos ? LOCAL_PORT : local_decimal(s.substr(colon + 1), 5, 65535);
+    return port >= 1;
+}
+static bool local_lan(uint32_t ip) { return ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 || ip >> 16 == 0xA9FE; }
+std::string local_join_error(const std::string &input) {
+    std::string t = trim(input); uint32_t ip = 0; int port = 0;
+    if (t.empty()) return "Type the host's room code or address.";
+    if (t.find('.') != std::string::npos) {
+        if (!local_address(t, ip, port) || ip >> 24 == 0 || ip >> 28 >= 14) return "That address is not complete. It looks like 192.168.x.y.";
+        return local_lan(ip) ? "" : "That address is on the internet, not on this Wi-Fi.";
+    }
+    std::string s;
+    if (!local_normalize(t, s)) return "That code has a letter codes don't use. Check it with the host.";
+    if (s.size() == 16) return "That's an online room code. Online play is not available.";
+    if (s.size() < 5 || s.size() > 12) return "Room codes have 5 to 12 characters.";
+    if (!local_decode(s, ip, port)) return "That isn't a room code. Check it with the host.";
+    return local_lan(ip) ? "" : "That address is on the internet, not on this Wi-Fi.";
+}
+bool local_join_parse(const std::string &input, std::string &host, int &port) {
+    if (!local_join_error(input).empty()) return false;
+    std::string t = trim(input), s; uint32_t ip = 0;
+    bool ok = t.find('.') != std::string::npos ? local_address(t, ip, port) : (local_normalize(t, s) && local_decode(s, ip, port));
+    if (!ok) return false;
+    char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); host = b;
+    return true;
+}
+std::vector<uint32_t> local_lan_ipv4s() {
+    std::vector<uint32_t> wifi, other;
+    struct ifaddrs *ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) return {};
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        uint32_t ip = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        if (!local_lan(ip) || ip >> 24 == 127) continue;
+        std::string n = i->ifa_name ? i->ifa_name : "";
+        auto &v = n.rfind("wl", 0) == 0 ? wifi : other;   // wlan0, wlp1s0: the Wi-Fi first
+        if (std::find(v.begin(), v.end(), ip) == v.end()) v.push_back(ip);
+    }
+    freeifaddrs(ifs);
+    wifi.insert(wifi.end(), other.begin(), other.end());
+    return wifi;
+}
+std::string local_player_id() {
+    auto valid = [](const std::string &s) {
+        if (s.size() != 32 || s == "78626c000000000153574e4154495645" || s == std::string(32, '0')) return false;   // the first user's fixed Uid, every device's
+        for (char ch : s) if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return false;
+        return true; };
+    std::string id = C.get("local_player_id");
+    if (valid(id)) return id;
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned char b[16] = {0}; bool got = false;
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { got = read(fd, b, sizeof b) == (ssize_t)sizeof b; close(fd); }
+        if (!got) { srand((unsigned)time(nullptr) ^ ((unsigned)getpid() << 8) ^ (unsigned)tries); for (auto &x : b) x = (unsigned char)(rand() & 255); }
+        char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]);
+        id = h;
+        if (valid(id)) { C.set("local_player_id", id); return id; }
+    }
+    return "5045414e5554534c494e555800000001";
+}
+std::string local_mods_value(const std::string &tid) {
+    std::vector<std::string> on;
+    for (auto &m : mods_of(tid)) if (m.enabled && (m.romfs || m.code)) on.push_back(m.name);
+    if (on.empty()) return "0000000000000000";   // upstream's value for a start without mods (ModsFingerprint.NONE)
+    std::sort(on.begin(), on.end());
+    uint64_t h = 1469598103934665603ull;   // FNV-1a of the names: devices with the same mods on agree, one with others is turned away at the join
+    for (auto &n : on) { for (unsigned char ch : n) { h ^= ch; h *= 1099511628211ull; } h ^= 0xff; h *= 1099511628211ull; }
+    if (!h) h = 1;
+    char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)h); return b;
+}
+}  // namespace pn

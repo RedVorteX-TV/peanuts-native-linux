@@ -1410,6 +1410,27 @@ static void screen_game_settings() {
     if (toggle_row("Rumble", nullptr, gv("rumble", "1") == "1", w)) C.set(key("rumble"), gv("rumble", "1") == "1" ? "0" : "1");
     { std::string v = gv("display", "0"); if (choice_row("Screen", nullptr, {{"0", "First"}, {"1", "Second"}}, v, w)) C.set(key("display"), v); }
     if (toggle_row("Play in a window", nullptr, gv("windowed", "0") == "1", w)) C.set(key("windowed"), gv("windowed", "0") == "1" ? "0" : "1");
+    // Peanuts Local: the game's own local wireless play with other devices on the same Wi-Fi (core.cpp play_start writes the start lines)
+    { section("Local play (same Wi-Fi)");
+      std::string v = gv("local_play", "off");
+      if (choice_row("Local play", "Play the game's local wireless mode (Mario Kart 8 Deluxe: Wireless Play) with other devices running Peanuts Native on the same Wi-Fi or a phone's hotspot. Every device needs the same game version and the same mods",
+                     {{"off", "Off"}, {"host", "Host"}, {"join", "Join"}}, v, w)) C.set(key("local_play"), v);
+      if (v == "host") {
+          auto ips = local_lan_ipv4s();
+          if (ips.empty()) detail_row("Your room code", "Not on a Wi-Fi network: connect to the same Wi-Fi as the others (or a phone's hotspot) first", w);
+          else { uint32_t ip = ips[0]; char a[32]; snprintf(a, sizeof a, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+                 detail_row("Your room code", local_room_code(ip, 47600) + "   (address " + a + ")", w);
+                 detail_row("How to host", "Tell the others this code, start the game, and create a room in its local play (Mario Kart 8 Deluxe: Wireless Play, then Create Room). Keep playing while they join: when your game stops, the room closes", w); }
+      } else if (v == "join") {
+          static char jb[64]; static std::string jfor;
+          if (jfor != g.tid) { snprintf(jb, sizeof jb, "%s", gv("local_join", "").c_str()); jfor = g.tid; }
+          ImGui::PushFont(F_REG, px(26)); ImGui::SetNextItemWidth(w);
+          if (ImGui::InputTextWithHint("##localjoin", "The host's room code (like C008M) or address", jb, sizeof jb)) C.set(key("local_join"), jb);
+          ImGui::PopFont();
+          std::string err = local_join_error(jb), h; int pt = 0;
+          if (!err.empty()) detail_row("Join", err, w);
+          else if (local_join_parse(jb, h, pt)) detail_row("Join", "The host at " + h + (pt == 47600 ? std::string() : ":" + std::to_string(pt)) + ". Start the game, open its local play and pick the host's room (Mario Kart 8 Deluxe: Wireless Play)", w);
+      } }
     // saves: from and to Eden (and its relatives), as a .zip, and the backups made before each import
     { section("Saves");
       std::string tid = g.tid, name = g.name;
