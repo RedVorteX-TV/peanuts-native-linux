@@ -263,7 +263,9 @@ int ui_accent() {
     mode = m; rgb = -1;
     if (m == "steam") {
         std::string out; run_capture({P.python, P.engine_src + "/pnl_tool.py", "steam-accent"}, tool_env(), out);
-        out = trim(out); rgb = out.size() == 7 && out[0] == '#' ? (int)strtoul(out.c_str() + 1, nullptr, 16) : 0x1a9fff;
+        // The helper's stderr shares the pipe: started from Steam, its LD_PRELOAD (the overlay) makes ld.so print errors before the colour, so read the last line
+        std::string last; for (auto &l : split(out, '\n')) if (!trim(l).empty()) last = trim(l);
+        rgb = last.size() == 7 && last[0] == '#' && strspn(last.c_str() + 1, "0123456789abcdefABCDEF") == 6 ? (int)strtoul(last.c_str() + 1, nullptr, 16) : 0x1a9fff;
     }
     return rgb;
 }
