@@ -85,12 +85,23 @@ static void pill(ImDrawList *dl, ImVec2 p, const char *s, ImU32 fg, ImU32 bg) {
 }
 static ImU32 alpha(ImU32 c, float a) { return (c & 0x00FFFFFF) | ((ImU32)(a * 255) << 24); }
 
+static void restore_focus();
+static bool nav_button(const char *id, ImVec2 size) {
+    // Custom rows draw their own focus outline. Keep ImGui's for standard buttons.
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0));
+    bool pressed = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
+    ImGui::PopStyleColor();
+    restore_focus();
+    return pressed;
+}
+
 // A big button: accent (primary) or plain. Returns true when pressed (click, tap, A on the controller)
 static bool big_button(const char *label, float w, bool primary = false, bool enabled = true) {
     ImGui::PushFont(F_SEMI, px(26));
     ImGui::BeginDisabled(!enabled);
     if (primary) { ImGui::PushStyleColor(ImGuiCol_Button, v4(C_ACCENT)); ImGui::PushStyleColor(ImGuiCol_ButtonHovered, v4(C_ACCENT_SOFT)); ImGui::PushStyleColor(ImGuiCol_ButtonActive, v4(C_ACCENT_SOFT)); ImGui::PushStyleColor(ImGuiCol_Text, v4(IM_COL32(20, 16, 8, 255))); }
     bool r = ImGui::Button(label, ImVec2(w, px(68)));
+    if (enabled) restore_focus();
     if (primary) ImGui::PopStyleColor(4);
     ImGui::EndDisabled(); ImGui::PopFont();
     return r && enabled;
@@ -100,13 +111,20 @@ static bool big_button(const char *label, float w, bool primary = false, bool en
 enum class Screen { Prepare, Setup, Library, Game, Build, Settings, GameSettings, Browser, Log, Miis, MiiEdit, Amiibo, AmiiboAdd };
 static std::vector<Screen> g_stack;
 static Screen cur() { return g_stack.empty() ? Screen::Library : g_stack.back(); }
-static void go(Screen s) { g_stack.push_back(s); }
+// Remember the source control by stable widget ID, even if the library reorders.
+static bool g_message_open = false;
+static std::map<Screen, ImGuiID> return_to;
+static ImGuiID restore_id;
+static void go(Screen s) {
+    if (!g_stack.empty() && !g_message_open) return_to[cur()] = ImGui::GetCurrentContext()->NavId;
+    g_stack.push_back(s);
+}
 static void back() { if (g_stack.size() > 1) g_stack.pop_back(); }
 static std::string g_sel_tid;              // the game the Game page shows
 static std::shared_ptr<Job> g_job;         // the build or setup job on screen
 static std::string g_job_tid;              // the game it builds
 
-static std::string g_message, g_message_title; static bool g_message_open = false;
+static std::string g_message, g_message_title;
 static std::string g_log_path, g_log_text;
 static std::function<void()> g_steam_run;   // waiting for Steam to close (a job)
 static pid_t g_play_pid = -1; static std::string g_play_log; static double g_play_start = 0; static std::string g_play_name;
@@ -147,10 +165,18 @@ static void hints(std::initializer_list<std::pair<const char *, const char *>> i
         button_glyph(dl, ImVec2(x, y), px(18), it.first, bg); x -= px(40);
     }
 }
-static bool pad_pressed(ImGuiKey k) { return ImGui::IsKeyPressed(k, false); }
-static bool back_pressed() { return pad_pressed(ImGuiKey_GamepadFaceRight) || pad_pressed(ImGuiKey_Escape) || (ImGui::IsMouseClicked(3)); }
+static bool drawing_message;
+static bool pad_pressed(ImGuiKey k) { return (!g_message_open || drawing_message) && ImGui::IsKeyPressed(k, false); }
+static bool back_pressed() { return pad_pressed(ImGuiKey_GamepadFaceRight) || pad_pressed(ImGuiKey_Escape) || ((!g_message_open || drawing_message) && ImGui::IsMouseClicked(3)); }
 // Called right after the widget that should hold the controller's cursor when a screen opens
-static void focus_here() { if (g_focus_first) { ImGui::SetItemDefaultFocus(); ImGui::SetKeyboardFocusHere(-1); g_focus_first = false; } }
+static void restore_focus() {
+    if (restore_id && ImGui::GetItemID() == restore_id) {
+        ImGui::SetKeyboardFocusHere(-1);
+        restore_id = 0;
+        g_focus_first = false;
+    }
+}
+static void focus_here() { if (g_focus_first && !restore_id) { ImGui::SetItemDefaultFocus(); ImGui::SetKeyboardFocusHere(-1); g_focus_first = false; } }
 
 // ---------- Prepare: the build engine copy on first start ----------
 static void screen_prepare() {
@@ -297,6 +323,15 @@ static void update_offer() {
             "Update now", [] { update_start(); });
 }
 
+static void request_quit() {
+    if (g_job && g_job->running) {
+        message("Build in progress", "Finish or cancel the current job before quitting.");
+        return;
+    }
+    confirm("Quit Peanuts Native?", "Return to Steam.", "Quit", [] {
+        SDL_Event e{}; e.type = SDL_EVENT_QUIT; SDL_PushEvent(&e);
+    });
+}
 static void screen_library() {
     if (g_upd_state == 2 && !g_upd_offered && !g_message_open && !(g_job && g_job->running)) { g_upd_offered = true; update_offer(); }
     char sub[96]; auto games = LIB.snapshot(); int nsup = 0, nready = 0; for (auto &g : games) { if (g.cat) nsup++; if (g.state == GameState::Ready) nready++; }
@@ -339,7 +374,7 @@ static void screen_library() {
             }
             ImGui::SetCursorPos(ImVec2(x0 + col * (cw + gap), y));
             ImGui::PushID(g.tid.c_str());
-            bool pressed = ImGui::InvisibleButton("card", ImVec2(cw, ch));
+            bool pressed = nav_button("card", ImVec2(cw, ch));
             if (i == 0) focus_here();
             bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused();
             ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax(); ImDrawList *gdl = ImGui::GetWindowDrawList();
@@ -364,7 +399,8 @@ static void screen_library() {
     }
     if (pad_pressed(ImGuiKey_GamepadFaceUp) || pad_pressed(ImGuiKey_F2)) { go(Screen::Settings); g_focus_first = true; }
     if (pad_pressed(ImGuiKey_GamepadFaceLeft) || pad_pressed(ImGuiKey_F5)) LIB.rescan();
-    hints({{"A", "Open"}, {"X", "Rescan"}, {"Y", "Settings"}});
+    if (back_pressed()) request_quit();
+    hints({{"A", "Open"}, {"X", "Rescan"}, {"Y", "Settings"}, {"B", "Quit"}});
 }
 
 // ---------- Game page ----------
@@ -564,12 +600,12 @@ static void screen_browser() {
     float listh = ds.y - ImGui::GetCursorPosY() - px(200);
     ImGui::SetCursorPosX(m);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, v4(C_PANEL));
-    ImGui::BeginChild("ents", ImVec2(w, listh), 0, 0);
+    ImGui::BeginChild("ents", ImVec2(w, listh), ImGuiChildFlags_NavFlattened);
     ImGui::PushFont(F_REG, px(24));
     bool first = true; float rw = w - px(24);
     auto row = [&](const std::string &name, int kind) -> bool {   // kind: 0 up, 1 folder, 2 file
         ImGui::PushID(name.c_str()); ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(58);
-        bool pressed = ImGui::InvisibleButton("r", ImVec2(rw, h));
+        bool pressed = nav_button("r", ImVec2(rw, h));
         bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
         if (hov) { dl->AddRectFilled(p, ImVec2(p.x + rw, p.y + h), C_CARD_HI, px(10)); dl->AddRect(p, ImVec2(p.x + rw, p.y + h), C_ACCENT, px(10), 0, px(2)); }
         float ix = p.x + px(22), iy = p.y + h / 2;
@@ -596,17 +632,20 @@ static void screen_browser() {
     bool want_dir = B.dirs || std::find(B.exts.begin(), B.exts.end(), "/") != B.exts.end();
     if (want_dir) { if (big_button("Use this folder", px(380), true)) { auto pick = B.pick; std::string p = B.cwd; back(); g_focus_first = true; pick(p); return; } ImGui::SameLine(); }
     if (big_button("Cancel", px(260))) { back(); g_focus_first = true; return; }
-    if (back_pressed()) { if (B.cwd != "/" && !pad_pressed(ImGuiKey_Escape)) { B.cwd = dirname_of(B.cwd); g_focus_first = true; } else back(); }
+    if (back_pressed()) { back(); return; }
+    if (pad_pressed(ImGuiKey_GamepadFaceLeft) && B.cwd != "/") {
+        B.cwd = dirname_of(B.cwd); g_focus_first = true;
+    }
     if (pad_pressed(ImGuiKey_GamepadFaceUp) && want_dir) { auto pick = B.pick; std::string p = B.cwd; back(); pick(p); return; }
-    hints(want_dir ? std::initializer_list<std::pair<const char *, const char *>>{{"A", "Open"}, {"Y", "Use this folder"}, {"B", "Up"}}
-                   : std::initializer_list<std::pair<const char *, const char *>>{{"A", "Open / choose"}, {"B", "Up"}});
+    hints(want_dir ? std::initializer_list<std::pair<const char *, const char *>>{{"A", "Open"}, {"Y", "Use this folder"}, {"X", "Up"}, {"B", "Cancel"}}
+                   : std::initializer_list<std::pair<const char *, const char *>>{{"A", "Open / choose"}, {"X", "Up"}, {"B", "Cancel"}});
 }
 
 // ---------- Settings ----------
 static bool toggle_row(const char *label, const char *desc, bool v, float w) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(desc ? 96 : 70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = nav_button("row", ImVec2(w, h));
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -621,7 +660,7 @@ static bool toggle_row(const char *label, const char *desc, bool v, float w) {
 static bool choice_row(const char *label, const char *desc, const std::vector<std::pair<std::string, std::string>> &opts, std::string &value, float w) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(desc ? 96 : 70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = nav_button("row", ImVec2(w, h));
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -637,10 +676,22 @@ static bool choice_row(const char *label, const char *desc, const std::vector<st
     ImGui::PopID();
     return changed;
 }
+static void detail_row(const char *label, const std::string &value, float w) {
+    ImGui::PushFont(F_SEMI, px(24));
+    ImGui::TextUnformatted(label);
+    ImGui::PopFont();
+    ImGui::PushFont(F_REG, px(20));
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w);
+    ImGui::TextUnformatted(value.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
 static void link_row(const char *label, const std::string &value, float w, std::function<void()> on) {
     ImGui::PushID(label);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(96);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = nav_button("row", ImVec2(w, h));
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -711,10 +762,11 @@ static void screen_settings() {
     { int st = g_upd_state; std::string v; { std::lock_guard<std::mutex> l(g_upd_mu); v = st == 2 ? "Version " + g_upd.version + " is available (you have " + P.version + ")" : st == 3 ? "You have the newest version (" + P.version + ")" : st == 1 ? "Checking…" : st == 4 ? "Could not check: " + g_upd_why : "You have " + P.version; }
       if (st == 2) link_row("Update now", v, w, [] { update_offer(); });
       else link_row("Check for updates", v, w, [] { update_check_async(); }); }
+    if (big_button("Quit Peanuts Native", px(480))) request_quit();
     section("About");
     { std::string why; bool t = tools_ok(&why);
-      link_row("Build tools", t ? "Python 3.14, the importer, .NET 10 and spirv-val are bundled and ready" : why, w, [] {}); }
-    link_row("Logs", P.logs, w, [] {});
+      detail_row("Build tools", t ? "Python 3.14, the importer, .NET 10 and spirv-val are bundled and ready" : why, w); }
+    detail_row("Logs", P.logs, w);
     ImGui::PushFont(F_REG, px(20)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::PushTextWrapPos(w);
     ImGui::TextUnformatted("Peanuts Native for Linux, built on Peanuts Native by igawa6 (a fork of Banana Native by moceure, built on nxnative by seedds) and the Eden Duo companion runtime. "
                            "GPL-3.0-or-later. It contains no Nintendo code, keys or firmware, and plays only games you dumped from your own console.");
@@ -781,7 +833,7 @@ static void draw_mii(ImDrawList *dl, ImVec2 c, float r, const Mii &m) {
 static bool num_row(const MiiField &f, Mii &m, float w) {
     ImGui::PushID(f.key);
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(70);
-    bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+    bool pressed = nav_button("row", ImVec2(w, h));
     bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
     if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -897,7 +949,7 @@ static void ed_set_tab(int t) { int n = (int)mii_tabs().size(); ED.tab = ((t % n
 // A swatch: the colour, ringed when it is the field's value
 static bool ed_swatch(const char *id, uint32_t rgb, bool on, ImVec2 sz) {
     ImGui::PushID(id); ImVec2 p = ImGui::GetCursorScreenPos();
-    bool pr = ImGui::InvisibleButton("s", sz); bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    bool pr = nav_button("s", sz); bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), rgb_col(rgb), px(9));
     dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), on ? C_ACCENT : hov ? C_ACCENT_SOFT : IM_COL32(60, 66, 80, 255), px(9), 0, px(on ? 4 : hov ? 3 : 1));
@@ -1030,7 +1082,7 @@ static void screen_mii_edit() {
                 bool on = ED.m.get(g.field) == k, current = ed_group() == &g;
                 if (on && current && ED.focus_tile) { ImGui::SetKeyboardFocusHere(); ED.focus_tile = false; g_focus_first = false; }
                 ImVec2 p = ImGui::GetCursorScreenPos();
-                bool pr = ImGui::InvisibleButton("t", ImVec2(ts, ts));
+                bool pr = nav_button("t", ImVec2(ts, ts));
                 bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(), vis = ImGui::IsItemVisible();
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 dl->AddRectFilled(p, ImVec2(p.x + ts, p.y + ts), hov ? C_CARD_HI : C_CARD, px(14));
@@ -1043,7 +1095,7 @@ static void screen_mii_edit() {
                     } else { char n[8]; snprintf(n, sizeof n, "%d", k + 1); ImVec2 q = text_size(F_SEMI, 24, n); text_at(dl, F_SEMI, 24, ImVec2(p.x + (ts - q.x) / 2, p.y + (ts - q.y) / 2), C_DIM, n); }
                 }
                 dl->AddRect(p, ImVec2(p.x + ts, p.y + ts), on ? C_ACCENT : hov ? C_ACCENT_SOFT : IM_COL32(44, 50, 63, 255), px(14), 0, px(on ? 4 : hov ? 3 : 1));
-                if (pr || (ImGui::IsItemFocused() && pad_pressed(ImGuiKey_GamepadFaceDown))) { ED.group = g.field; ed_change(g.field, k); }
+                if (pr) { ED.group = g.field; ed_change(g.field, k); }
                 if (ImGui::IsItemFocused() && ED.group != g.field && t.groups.size() > 1) ED.group = g.field;   // the tools follow the group the cursor is in
                 ImGui::PopID(); ImGui::PopID();
             }
@@ -1144,7 +1196,7 @@ static void screen_miis() {
     for (int i = 0; i < (int)g_miis.size(); i++) {
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos(); float h = px(110);
-        bool pressed = ImGui::InvisibleButton("mii", ImVec2(w, h));
+        bool pressed = nav_button("mii", ImVec2(w, h));
         bool hov = ImGui::IsItemHovered() || ImGui::IsItemFocused(); ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov ? C_CARD_HI : C_CARD, px(14));
         if (hov) dl->AddRect(p, ImVec2(p.x + w, p.y + h), C_ACCENT, px(14), 0, px(3));
@@ -1316,7 +1368,7 @@ static void screen_game_settings() {
           if (have) link_row(("Export save to " + emu).c_str(), "Puts this save in " + emu + " (" + emu + "'s is kept beside it as a backup)", w, [tid, dst, emu] {
               confirm("Export to " + emu + "?", "Close " + emu + " first. Its save of this game is replaced by this one; the old one is kept beside it.", "Export", [tid, dst] {
                   std::string m; bool ok = save_export(tid, dst, m); message(ok ? "Save exported" : "Not exported", m); s_dirty++; }); });
-      } else link_row("Import save from Eden", "No Eden save of this game found (Eden, yuzu, citron, sudachi, suyu, torzu). Play it once in Eden, or pick a .zip or folder below", w, [] {});
+      } else detail_row("Import save from Eden", "No Eden save of this game found (Eden, yuzu, citron, sudachi, suyu, torzu). Play it once in Eden, or pick a .zip or folder below", w);
       link_row("Import save from a .zip or folder", "An Eden save folder (right-click the game › Open Save Data Location), or a .zip exported here", w, [tid] {
           browse("Choose a save .zip or folder", home(), false, {".zip", "/"}, [tid](const std::string &p) {
               confirm("Import this save?", p + "\n\nThis game's save here is replaced (yours is backed up first).", "Import", [tid, p] {
@@ -1389,14 +1441,14 @@ static void draw_message() {
         ImGui::PushFont(F_DISP, px(36)); ImGui::TextWrapped("%s", g_message_title.c_str()); ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, px(6)));
         ImGui::PushFont(F_REG, px(23)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
-        ImGui::BeginChild("msgtext", ImVec2(0, std::min(px(520), text_size(F_REG, 23, g_message.c_str(), w - px(60)).y + px(20))), 0, ImGuiWindowFlags_NoBackground);
+        ImGui::BeginChild("msgtext", ImVec2(0, std::min(px(520), text_size(F_REG, 23, g_message.c_str(), w - px(60)).y + px(20))), 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNavFocus);
         ImGui::TextWrapped("%s", g_message.c_str()); ImGui::EndChild();
         ImGui::PopStyleColor(); ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, px(10)));
         if (g_confirm) {
             if (big_button(g_confirm_label.c_str(), px(460), true)) { auto f = g_confirm; g_confirm = nullptr; g_message_open = false; ImGui::CloseCurrentPopup(); f(); }
             ImGui::SameLine();
-            if (big_button("Cancel", px(220)) || back_pressed()) { g_confirm = nullptr; g_message_open = false; ImGui::CloseCurrentPopup(); }
+            if (big_button("Cancel", px(220)) || (!ImGui::IsWindowAppearing() && back_pressed())) { g_confirm = nullptr; g_message_open = false; ImGui::CloseCurrentPopup(); }
         } else if (big_button("OK", px(220), true) || back_pressed()) { g_message_open = false; ImGui::CloseCurrentPopup(); }
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(-1);
         ImGui::EndPopup();
@@ -1546,7 +1598,14 @@ int main(int argc, char **argv) {
         ImGui::SetNextWindowPos(ImVec2(0, 0)); ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
         ImGui::PushFont(F_REG, px(26));
-        static Screen last = Screen::Prepare; if (cur() != last) { last = cur(); g_focus_first = true; }
+        static Screen last = Screen::Prepare;
+        static size_t depth = 0;
+        if (cur() != last) {
+            last = cur();
+            g_focus_first = true;
+            restore_id = g_stack.size() < depth ? return_to[cur()] : 0;
+            depth = g_stack.size();
+        }
         switch (cur()) {
         case Screen::Prepare: screen_prepare(); break;
         case Screen::Setup: screen_setup(); break;
@@ -1562,7 +1621,18 @@ int main(int argc, char **argv) {
         case Screen::Amiibo: screen_amiibo(); break;
         case Screen::AmiiboAdd: screen_amiibo_add(); break;
         }
+        // A removed item falls back to the page default on the next frame.
+        restore_id = 0;
+        drawing_message = true;
         draw_message();
+        drawing_message = false;
+        // ImGui also binds Y to activation and X to window switching. Reserve
+        // launcher shortcuts for the next frame before ImGui processes them.
+        ImGuiID owner = ImGui::GetID("launcher shortcuts");
+        if (cur() == Screen::Library || cur() == Screen::Browser || cur() == Screen::MiiEdit)
+            ImGui::SetKeyOwner(ImGuiKey_GamepadFaceUp, owner);
+        ImGui::SetKeyOwner(ImGuiKey_GamepadFaceLeft, owner);
+        if (!io.WantTextInput) ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, owner);
         ImGui::PopFont();
         ImGui::End();
         ImGui::Render();
