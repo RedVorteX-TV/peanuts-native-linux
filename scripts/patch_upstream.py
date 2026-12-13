@@ -9,6 +9,12 @@ import sys
 from pathlib import Path
 
 EDITS = [
+    # Direct updates only extract updates/<version>/exefs. Recognize them as dumps in
+    # the PC wrapper too, so it still sets up the game's native decoders.
+    ("peanuts/scripts/peanuts_build.py",
+     "    return (d / 'base' / 'exefs').is_dir() or (d / 'exefs').is_dir()",
+     "    return (d / 'nsp-direct.tsv').is_file() or (d / 'base' / 'exefs').is_dir() or (d / 'exefs').is_dir()  # PNL"),
+
     # Vulkan: the window system's instance extensions (SDL's) instead of VK_KHR_android_surface; the loader under its runtime name
     ("dm/gfx/vk_android/vka_dev.c",
      '    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);\n',
@@ -537,6 +543,28 @@ EDITS = [
      '    }\n'
      '#endif\n'
      '    else if (!(d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->pool && ((pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) || nvn_flushed(t->mem, t->L.size))\n'),
+    # Hyrule Warriors: Age of Calamity: its light lists (buffer textures of 1 to 8 MB) are re-uploaded after every dispatch that stores into them, several a frame. The CPU
+    # read them from the game's memory, which is uncached on Linux (DM_VK_GUEST_UNCACHED): about 30 MB a frame at ~1.4 GB/s, 20 to 30 ms of the replay thread, 20 fps
+    ("dm/gfx/vk_android/vka_tex.c",
+     '    if (r1 > im->h) r1 = im->h;\n',
+     '    if (r1 > im->h) r1 = im->h;\n'
+     '#ifdef PEANUTS_LINUX\n'
+     '    // PNL (scripts/patch_upstream.py): the rows wholly inside the storage are copied by the GPU straight from the placed guest memory, which the GPU reads at full speed,\n'
+     '    // instead of by the CPU through uncached memory (DM_VK_GUEST_UNCACHED: ~1.4 GB/s; Age of Calamity\'s light lists, ~30 MB a frame). The GPU reads them when the copy runs,\n'
+     '    // as the Switch\'s GPU reads its buffers. Content made on the side (gw_content\'s copy with pending GPU writes) is not guest memory: the CPU path below, as before.\n'
+     '    // The last row past the storage\'s end stays the CPU\'s (zeros after the elements). PNL_TBUF_GPU_COPY=0: the CPU path for all of it\n'
+     '    { size_t whole = pitch ? size / pitch : 0; uint32_t g1 = r1 < whole ? r1 : (uint32_t)whole; VkBuffer gb; VkDeviceSize go;\n'
+     '      static int on = -1; if (on < 0) { const char *e = getenv("PNL_TBUF_GPU_COPY"); on = !e || atoi(e) != 0; }\n'
+     '      if (on && g1 > r0 && vka_addr((uint64_t)(uintptr_t)t->mem + (uint64_t)r0 * pitch, (uint64_t)(g1 - r0) * pitch, &gb, &go, NULL) && !(go % im->f.bpb)) {\n'
+     '          vka_barrier(cb);   // the GPU\'s earlier writes into that memory (the stores this re-upload follows) before the copy reads it\n'
+     '          VkBufferImageCopy gc = {go, im->w, g1 - r0, {im->aspect, 0, 0, 1}, {0, (int32_t)r0, 0}, {im->w, g1 - r0, 1}};\n'
+     '          vk.vkCmdCopyBufferToImage(cb, gb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &gc);\n'
+     '          if (nbytes) *nbytes += (uint64_t)(g1 - r0) * pitch;\n'
+     '          static _Atomic int ng; if (atomic_fetch_add(&ng, 1) == 0) VLOG("buffer texture serial %llu: rows copied by the GPU from guest memory (PNL_TBUF_GPU_COPY)", (unsigned long long)im->serial);\n'
+     '          r0 = g1;\n'
+     '          if (r0 >= r1) return 1;\n'
+     '      } }\n'
+     '#endif\n'),
 ]
 
 

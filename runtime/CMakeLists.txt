@@ -107,6 +107,31 @@ target_compile_options(nxhost PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-for
 target_link_libraries(nxhost PRIVATE peanuts_rt)
 add_dependencies(nxhost peanuts_rt)
 
+# ---- Mod libraries (as android/host/CMakeLists.txt): each folder dm/mods/<name> is libpn_mod_<name>.so of its own, beside the program (usr/lib, found through
+# peanuts-run's RUNPATH $ORIGIN/../lib). The host opens one only when the game's patches name an observation gate that nothing else serves (hle_mod.c, DM_MOD_LIBS).
+# Without them Mario Kart 8 Deluxe 4.0.1 crashed 2 s into the title: its profile's menu patches (gates 35/36, CTGP's) ran with no code behind them (issue #11)
+file(GLOB PNL_MOD_DIRS LIST_DIRECTORIES true CONFIGURE_DEPENDS ${ROOT}/dm/mods/*)
+set(PNL_MOD_LIBS)
+set(PNL_MOD_TARGETS)
+foreach(d ${PNL_MOD_DIRS})
+  if(IS_DIRECTORY ${d})
+    get_filename_component(m ${d} NAME)
+    file(GLOB MOD_C CONFIGURE_DEPENDS ${d}/*.c)
+    if(MOD_C)
+      add_library(pn_mod_${m} SHARED ${MOD_C})
+      target_include_directories(pn_mod_${m} PRIVATE ${HOST})   # dm_mod.h and dm_input.h only
+      target_compile_definitions(pn_mod_${m} PRIVATE _GNU_SOURCE)
+      target_compile_options(pn_mod_${m} PRIVATE -O1 -g -Wall -Wno-unused-function -fvisibility=hidden)
+      target_link_options(pn_mod_${m} PRIVATE -Wl,--no-undefined -Wl,-z,noexecstack)
+      target_link_libraries(pn_mod_${m} PRIVATE m)
+      list(APPEND PNL_MOD_LIBS libpn_mod_${m}.so)
+      list(APPEND PNL_MOD_TARGETS pn_mod_${m})
+    endif()
+  endif()
+endforeach()
+string(REPLACE ";" ":" PNL_MOD_LIBS_STR "${PNL_MOD_LIBS}")
+set_source_files_properties(${HOST}/hle_mod.c PROPERTIES COMPILE_DEFINITIONS "DM_MOD_LIBS=\"${PNL_MOD_LIBS_STR}\"")
+
 # ---- The Linux glue: shims on SDL3 / FFmpeg / glibc (no __ANDROID__ here: SDL's headers would take it for Android) ----
 add_library(pnl_shim STATIC ${PNL}/pnl_window.c ${PNL}/pnl_aaudio.c ${PNL}/pnl_mediacodec.c ${PNL}/pnl_misc.c ${PNL}/pnl_companion.c)
 target_include_directories(pnl_shim PRIVATE ${SHIM} ${PNL} ${PNL_PREFIX}/include ${TP}/vulkan-headers/include)
@@ -141,6 +166,9 @@ target_compile_options(pnl_bionic PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -g -Wall -
 target_link_options(pnl_bionic PRIVATE -nostdlib -Wl,-soname,libc.so -Wl,--version-script=${BIONIC_MAP} -Wl,-z,now -Wl,-z,noexecstack -Wl,--no-as-needed)
 target_link_libraries(pnl_bionic PRIVATE -l:libc.so.6)
 add_dependencies(peanuts-run pnl_bionic)
+if(PNL_MOD_TARGETS)
+  add_dependencies(peanuts-run ${PNL_MOD_TARGETS})   # (opened at run time, not linked)
+endif()
 
 # ---- peanuts-bottom: the companion page's window on the bottom screen (ArmadaOS Game Mode: through armada-run-bottom) ----
 add_executable(peanuts-bottom ${PNL}/peanuts_bottom.c)

@@ -6,7 +6,14 @@ set(STB_DIR "" CACHE PATH "stb (stb_image.h)")
 set(SDL_PREFIX "" CACHE PATH "SDL3 install prefix")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_executable(peanuts-native src/ui.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
+option(PNL_TEST_LAUNCHER "Build the headless regression test instead of the launcher" OFF)
+set(ENTRY src/ui.cpp)
+if(PNL_TEST_LAUNCHER)
+  set(ENTRY ../tests/launcher.cpp)
+  enable_testing()
+  add_test(NAME launcher_navigation COMMAND peanuts-native)
+endif()
+add_executable(peanuts-native ${ENTRY} src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
   ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
   ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
 target_include_directories(peanuts-native PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${SDL_PREFIX}/include)
@@ -21,3 +28,18 @@ if(PNL_UPDATE_REPO)
 endif()
 target_link_libraries(peanuts-native PRIVATE SDL3 pthread dl)
 target_link_options(peanuts-native PRIVATE -Wl,-rpath,$ORIGIN/../lib)
+
+# Headless test of the library scan (tests/library.cpp): configure a separate build directory with -DPNL_TEST_LIBRARY=ON, then run ctest
+option(PNL_TEST_LIBRARY "Also build the headless library scan test" OFF)
+if(PNL_TEST_LIBRARY)
+  enable_testing()
+  add_executable(pnl-library-test ../tests/library.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
+    ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
+  target_include_directories(pnl-library-test PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${SDL_PREFIX}/include)
+  target_link_directories(pnl-library-test PRIVATE ${SDL_PREFIX}/lib)
+  target_compile_options(pnl-library-test PRIVATE -O2 -g -Wall -Wno-unused-function)
+  target_compile_definitions(pnl-library-test PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
+  target_link_libraries(pnl-library-test PRIVATE SDL3 pthread dl)
+  add_test(NAME launcher_library COMMAND pnl-library-test)
+endif()

@@ -44,6 +44,8 @@ struct Config {
     std::string game(const std::string &tid, const std::string &k, const std::string &def) const;   // the game's own, else the global default
 };
 extern Config C;
+// Settings › Colours: -1 for Peanuts' own (amber), else 0xRRGGBB, Steam's accent (pnl_tool.py steam-accent), read once a run
+int ui_accent();
 
 // ---------- Small helpers ----------
 std::string home();
@@ -115,7 +117,7 @@ struct Game {
     bool version_supported = false;
     const CatalogEntry *cat = nullptr;
     // its build
-    std::string build_dir, pack_dir, nup;   // pack_dir / nup empty: not built
+    std::string build_dir, pack_dir, nup, direct_manifest;
     std::string built_version;
     bool files_gone = false;         // built, but the file(s) the build was made from are no longer in the folders: it plays from its own copy, Build again needs them back
     std::string icon_path;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Peanuts Native for Linux: the launcher's helper, run with the bundled Python inside the build engine (a copy of the peanuts-native tools).
 
-  pnl_tool.py launch <pack folder> <game .nup> <data folder> [--fps <cap, "" for the default>] [--hz <display Hz>]
+  pnl_tool.py launch <pack folder> <game .nup or nsp-direct.tsv> <data folder> [--fps <cap, "" for the default>] [--hz <display Hz>]
       Everything the host needs to start a built game, as KEY=value lines on stdout (what the Android launcher's GameActivity.start and
       GenericProfile.envLines work out): DM_ROMFS, the add-on links (DM_AOC_DIR), the generic host's runtime profile (DM_PROFILE_*), the pack's
       title / version / application. Errors: a line "error: <text>" and exit code 1.
@@ -21,6 +21,9 @@
   pnl_tool.py import-dsmod <file.dsmod.zip> <companions folder>
       An Eden Duo companion package, checked and unpacked into <companions folder>/<title id>/. Prints "title_id=<id>" and "name=<text>".
       A package whose module is built only for Android (android-arm64-v8a) gets a linux-aarch64 copy that runs on libpnl_bionic.so ("converted=...").
+  pnl_tool.py steam-accent
+      The accent colour of Steam's own interface as "#rrggbb": its --gpColor-Blue, which Decky CSS Loader themes change, read from Steam's
+      debugging port (localhost:8080, on while Decky runs) and resolved by Steam itself. Steam's default, #1a9fff, when that port is not there.
 """
 import json, os, re, shutil, struct, sys
 from pathlib import Path
@@ -273,15 +276,35 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
     for m in one('modules').split():
         if not (pack_dir / f'{m}.patched.bin').is_file(): fail(f'the build has no {m}.patched.bin: build the game again')
     if not nup_path.is_file(): fail(f'the game file {nup_path} is gone: build the game again')
-    n = nup.Nup(str(nup_path))
-    sel = selector_of(one('romfs'), one('version'))
-    pkg = next((p for p in n.packages if p.selector == sel), None)
-    if pkg is not None and pkg.romfs == nup.NONE and sel.startswith('update/'):   # an update without a RomFS of its own: the base's
-        pkg = next((p for p in n.packages if p.kind == nup.BASE), None); sel = 'base'
-    if pkg is None or pkg.romfs == nup.NONE: fail(f'{nup_path.name} has no RomFS in {sel}: build the game again')
-    out = [f'DM_ROMFS={nup_path}:{sel}/romfs', f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}']
-    try: out.append(f'PNL_NACP_LANGS={nacp_languages(n):x}')   # the game's languages: the launcher gives it one it has (Xenoblade Chronicles 3's European release crashed given en-US)
-    except Exception: pass
+    out = [f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}']
+    if one('romfs') == 'nsp-direct.tsv:romfs':
+        sys.path.insert(0, str(ENGINE / 'dm' / 'peanuts'))
+        import nsp_romfs
+        m = nsp_romfs.parse_manifest(nup_path)
+        if m.title_id != tid or str(m.version) != one('version') or not m.base:
+            fail('Direct files do not match the build. Build the game again.')
+        keys = os.environ.get('NX_KEYS')
+        if not keys or not Path(keys).is_file(): fail('Select prod.keys in Settings to play direct builds.')
+        addons = {idx: path for idx, (_, path) in m.aoc.items()}
+        for path in [m.base, m.update, *addons.values()]:
+            if path and not Path(path).is_file(): fail(f'Restore {path} or rebuild from the new location.')
+        out += [f'DM_NX_KEYS={keys}', f'DM_ROMFS={m.romfs_spec()}']
+        nacp = nup_path.parent / (f'updates/{m.version}' if m.version else 'base') / 'control/control.nacp'
+        if nacp.is_file() and nacp.stat().st_size >= 0x3030:
+            out.append(f'PNL_NACP_LANGS={struct.unpack_from("<I", nacp.read_bytes(), 0x302C)[0]:x}')
+        suffix = 'nsp'
+    else:
+        n = nup.Nup(str(nup_path))
+        sel = selector_of(one('romfs'), one('version'))
+        pkg = next((p for p in n.packages if p.selector == sel), None)
+        if pkg is not None and pkg.romfs == nup.NONE and sel.startswith('update/'):   # an update without a RomFS of its own: the base's
+            pkg = next((p for p in n.packages if p.kind == nup.BASE), None); sel = 'base'
+        if pkg is None or pkg.romfs == nup.NONE: fail(f'{nup_path.name} has no RomFS in {sel}: build the game again')
+        out.append(f'DM_ROMFS={nup_path}:{sel}/romfs')
+        try: out.append(f'PNL_NACP_LANGS={nacp_languages(n):x}')   # the game's languages: the launcher gives it one it has (Xenoblade Chronicles 3's European release crashed given en-US)
+        except Exception: pass
+        addons = {p.title_id & 0xFFF: nup_path for p in n.packages if p.kind == nup.ADDON and p.romfs != nup.NONE}
+        suffix = 'nup'
     app = one('application') or tid
     out.append(f'PNL_SAVE_ID={app.upper()}')
     # the main module's whole build ID (dev.peanuts.build.GameEnv.ensureBuildId): a companion's reader module may list whole IDs and refuse the 8-byte prefix the host has
@@ -296,20 +319,19 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
     aoc.mkdir(parents=True, exist_ok=True)
     for f in aoc.iterdir():
         if f.is_symlink() or f.is_file(): f.unlink()
-    have = {p.title_id & 0xFFF for p in n.packages if p.kind == nup.ADDON and p.romfs != nup.NONE}
     linked = 0
     for v in rows.get('aoc', []):
         idx, _, _rel = v.partition('\t')
-        if idx.isdigit() and int(idx) in have:
-            os.symlink(str(nup_path), str(aoc / f'{int(idx)}.nup')); linked += 1
+        if idx.isdigit() and int(idx) in addons:
+            os.symlink(str(addons[int(idx)]), str(aoc / f'{int(idx)}.{suffix}')); linked += 1
     out.append(f'DM_AOC_DIR={aoc}')
     out.append(f'PNL_ADDONS={linked}')
     # the generic host's runtime profile (android/app/build.gradle genProfiles, GenericProfile.envLines): profile.bin (a modded build's own beside the pack wins), the
     # prewarm seed, the program pairs (16 bytes a row) and the profile's program list
     prof = data / 'profiles'; prof.mkdir(parents=True, exist_ok=True)
-    import gen_runtime_profile as g
     pbin = pack_dir / 'profile.bin'
     if not pbin.is_file():
+        import gen_runtime_profile as g
         pbin = prof / f'{tid}.profile.bin'
         sys.argv = ['gen_runtime_profile.py', 'profile', tid, str(pbin)]
         try: g.main()
@@ -848,6 +870,62 @@ def save_backups(tid, data):
             if (d / 'main').is_dir(): print(f'{d}\t{d.name}')
 
 
+STEAM_DEFAULT_ACCENT = '#1a9fff'   # Steam's own fallback for var(--gpColor-Blue) (steamui)
+
+
+def steam_accent():
+    """Settings › Colours › Steam: Steam's accent, from the first gamepad UI page its debugging port lists (stdlib only: a minimal WebSocket client)."""
+    import base64, re, socket, urllib.request
+    js = ("(()=>{const e=document.createElement('div');e.style.color='var(--gpColor-Blue, " + STEAM_DEFAULT_ACCENT + ")';"
+          "(document.body||document.documentElement).appendChild(e);const c=getComputedStyle(e).color;e.remove();return c})()")
+    def ask(ws_url):
+        hostport, path = ws_url.split('://', 1)[1].split('/', 1)
+        host, port = hostport.rsplit(':', 1)
+        with socket.create_connection((host, int(port)), timeout=1.5) as s:
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall(f'GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                      f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
+            buf = b''
+            while b'\r\n\r\n' not in buf:
+                c = s.recv(4096)
+                if not c: return None
+                buf += c
+            if b' 101 ' not in buf.split(b'\r\n', 1)[0]: return None
+            rest = buf.split(b'\r\n\r\n', 1)[1]
+            def exact(n):
+                nonlocal rest
+                while len(rest) < n:
+                    c = s.recv(65536)
+                    if not c: raise OSError('closed')
+                    rest += c
+                out, rest = rest[:n], rest[n:]
+                return out
+            msg = json.dumps({'id': 1, 'method': 'Runtime.evaluate', 'params': {'expression': js, 'returnByValue': True}}).encode()
+            mask = os.urandom(4); n = len(msg)
+            head = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack('>H', n))
+            s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(msg)))
+            for _ in range(50):
+                b0, b1 = exact(2); n = b1 & 0x7f
+                if n == 126: n = struct.unpack('>H', exact(2))[0]
+                elif n == 127: n = struct.unpack('>Q', exact(8))[0]
+                data = exact(n)
+                if b0 & 0x0f != 1: continue
+                r = json.loads(data)
+                if r.get('id') == 1: return r.get('result', {}).get('result', {}).get('value')
+        return None
+    colour = None
+    try:
+        pages = json.load(urllib.request.urlopen('http://localhost:8080/json', timeout=1.5))
+        rank = lambda p: 0 if p.get('title') == 'Steam Big Picture Mode' else 1 if p.get('title', '').startswith('QuickAccess') else 2 if p.get('title') == 'SharedJSContext' else 9
+        for p in sorted((p for p in pages if p.get('webSocketDebuggerUrl') and rank(p) < 9), key=rank):
+            v = ask(p['webSocketDebuggerUrl'])
+            m = re.match(r'rgba?\(\s*(\d+)[ ,]+(\d+)[ ,]+(\d+)', v or '')
+            if m: colour = '#%02x%02x%02x' % tuple(min(255, int(x)) for x in m.groups()); break
+    except (OSError, ValueError):
+        pass
+    print(colour or STEAM_DEFAULT_ACCENT)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
@@ -863,6 +941,7 @@ def main():
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'pchtxt': return pchtxt(a[1], a[2])
     if len(a) == 2 and a[0] == 'saves-emu': return saves_emu(a[1])
+    if a == ['steam-accent']: return steam_accent()
     if len(a) in (4, 5) and a[0] == 'save-import': return save_import(*a[1:])
     if len(a) == 4 and a[0] == 'save-export': return save_export(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'save-backups': return save_backups(a[1], a[2])

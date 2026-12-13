@@ -256,6 +256,18 @@ std::vector<std::string> detect_keys() {
 }
 
 // ---------- the library ----------
+int ui_accent() {
+    static std::string mode; static int rgb = -1;
+    std::string m = C.get("colours", "peanuts");
+    if (m == mode) return rgb;
+    mode = m; rgb = -1;
+    if (m == "steam") {
+        std::string out; run_capture({P.python, P.engine_src + "/pnl_tool.py", "steam-accent"}, tool_env(), out);
+        out = trim(out); rgb = out.size() == 7 && out[0] == '#' ? (int)strtoul(out.c_str() + 1, nullptr, 16) : 0x1a9fff;
+    }
+    return rgb;
+}
+
 std::string builds_root() { std::string b = C.get("builds_dir"); return b.empty() ? P.data + "/builds" : b; }
 static bool game_ext(const std::string &n, bool *nup) {
     std::string l = lower(n); auto ends = [&](const char *e) { size_t k = strlen(e); return l.size() > k && l.compare(l.size() - k, k, e) == 0; };
@@ -286,7 +298,7 @@ static std::string cache_key(const std::string &p) { struct stat st; if (stat(p.
 
 void refresh_build(Game &g) {
     g.build_dir = builds_root() + "/" + g.tid;
-    g.pack_dir.clear(); g.nup.clear(); g.built_version.clear();
+    g.pack_dir.clear(); g.nup.clear(); g.direct_manifest.clear(); g.built_version.clear();
     std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
     std::string tsv = read_file(pack + "/pack.tsv");
     if (!tsv.empty()) {
@@ -294,7 +306,12 @@ void refresh_build(Game &g) {
         for (auto &l : split(tsv, '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; if (c.size() >= 2 && c[0] == "romfs") romfs = c[1]; }
         size_t k = romfs.find(".nup:");
         std::string nup = k == std::string::npos ? "" : g.build_dir + "/" + romfs.substr(0, k + 4);
-        if (is_file(nup) && is_file(g.build_dir + "/.pnl-built")) { g.pack_dir = pack; g.nup = nup; }
+        if (is_file(g.build_dir + "/.pnl-built")) {
+            if (romfs == "nsp-direct.tsv:romfs") {
+                g.direct_manifest = g.build_dir + "/direct [" + g.tid + "]/nsp-direct.tsv";
+                if (is_file(g.direct_manifest)) g.pack_dir = pack;
+            } else if (k != std::string::npos && romfs.substr(0, k).find('/') == std::string::npos && is_file(nup)) { g.pack_dir = pack; g.nup = nup; }
+        }
     }
     if (!g.cat) g.state = GameState::Unsupported;
     else if (g.pack_dir.empty()) g.state = GameState::NeedsBuild;
@@ -370,6 +387,31 @@ void Library::rescan() {
             else if (pl.kind == "update") { GameFile u; u.path = f.first; u.version = pl.version; u.kind = "update"; u.size = f.second; g.updates.push_back(u); if (g.name.empty() && !pl.name.empty()) g.name = pl.name; }
             else if (pl.kind == "dlc") g.dlcs.push_back(f.first);
             else if (pl.kind == "nup") { if (g.base.empty() || !g.is_nup) { g.base = f.first; g.is_nup = true; g.version = pl.version; } if (g.name.empty()) g.name = pl.name; }
+        }
+        // Installed packages survive removal of the original dump. Only read the
+        // package named by a completed build, never loose files in a work tree.
+        const std::string root = builds_root();
+        if (DIR *d = opendir(root.c_str())) {
+            while (auto *entry = readdir(d)) {
+                std::string id = entry->d_name;
+                if (id.size() != 16 || id.find_first_not_of("0123456789ABCDEF") != std::string::npos) continue;
+                auto existing = by.find(id);
+                if (existing != by.end() && !existing->second.base.empty()) continue;
+                Game installed;
+                installed.tid = id;
+                refresh_build(installed);
+                if (installed.nup.empty() || installed.built_version.empty()) continue;
+                const auto &version = installed.built_version;
+                if (version.find_first_not_of("0123456789") != std::string::npos) continue;
+                auto v = strtoul(version.c_str(), nullptr, 10);
+                if (v > UINT32_MAX) continue;
+                installed.version = (uint32_t)v;
+                installed.base = installed.nup;
+                installed.is_nup = true;
+                installed.in_games_dir = true;
+                by[id] = std::move(installed);
+            }
+            closedir(d);
         }
         std::vector<Game> out;
         for (auto &kv : by) {
@@ -454,7 +496,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     return start_job("Building " + g.name, log, {
         [g, force](Job &j) {
             if (!engine_ok()) { j.add_line("[RED] the build engine is not ready: restart Peanuts Native"); return 1; }
-            mkdirs(g.build_dir); unlink((g.build_dir + "/.pnl-built").c_str());
+            mkdirs(g.build_dir);
             std::vector<std::string> argv = {P.python, P.engine + "/peanuts/scripts/peanuts_build.py"};
             if (g.is_nup) argv.push_back(g.base);
             else {
@@ -463,6 +505,38 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 for (auto &u : g.updates) if (u.version == g.version) argv.push_back(u.path);
                 for (auto &d : g.dlcs) argv.push_back(d);
             }
+            auto env = tool_env();
+            if (C.on("nsp_direct", false) && !g.is_nup) {
+                // An XCI may contain its own update or DLC. Pass each container once.
+                std::vector<std::string> files;
+                bool eligible = true;
+                for (size_t i = 2; i < argv.size(); ++i) {
+                    auto ext = lower(argv[i]);
+                    if (!ext.ends_with(".nsp") && !ext.ends_with(".xci")) eligible = false;
+                    if (std::find(files.begin(), files.end(), argv[i]) == files.end()) files.push_back(argv[i]);
+                }
+                if (eligible) {
+                    std::string dir = g.build_dir + "/direct [" + g.tid + "]";
+                    std::vector<std::string> cmd = {P.bin + "/nximport_cli", "--keys", C.get("keys"), "exefs", dir, g.tid};
+                    cmd.insert(cmd.end(), files.begin(), files.end());
+                    j.set_phase("Reading code from NSP / XCI");
+                    bool compressed = false;
+                    int rc = job_run(j, cmd, env, [&](Job &, const std::string &line) {
+                        if (line.find("compressed dump") != std::string::npos) compressed = true;
+                    });
+                    if (j.cancelled || (rc && !compressed)) return rc ? rc : 130;
+                    // The importer always takes the latest embedded update. Respect a different selection.
+                    auto manifest = split(read_file(dir + "/nsp-direct.tsv"), '\n');
+                    if (!rc && std::find(manifest.begin(), manifest.end(), "version\t" + std::to_string(g.version)) != manifest.end()) {
+                        argv.resize(2);
+                        argv.push_back(dir);
+                        env.push_back("DM_NX_KEYS=" + C.get("keys"));
+                        env.push_back("DM_NXIMPORT_LIB=" + dirname_of(P.bin) + "/lib/libnximport.so");
+                        j.add_line("Direct build. Keep the original game, updates, DLC and keys in place.");
+                    } else j.add_line("Compressed data or a different embedded update. Using a full .nup.");
+                } else j.add_line("Compressed input. Using a full .nup.");
+            }
+            unlink((g.build_dir + "/.pnl-built").c_str());
             argv.insert(argv.end(), {"--keys", C.get("keys"), "--nup", g.build_dir});
             if (!g.is_nup && g.version) { argv.push_back("--update"); argv.push_back(std::to_string(g.version)); }
             if (force) argv.push_back("--force-nup");
@@ -520,7 +594,6 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             // The shader step in worker processes (vk_android_build.py DMSH_VK_WORKER / DMSH_VK_WORKERS, as pack_android.py does on Windows): with threads of one
             // interpreter the Python half of each shader holds the GIL and the translation runs on about one core (FINAL FANTASY RESONANCE's 73,496 shaders took
             // hours). The library is the same; workers that do not start leave it to the threads, as before. "DMSH_VK_WORKERS=1" in the environment: threads only
-            std::vector<std::string> env = tool_env();
             { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 6) n = 6;
               const char *w = getenv("DMSH_VK_WORKERS");
               env.push_back("DMSH_VK_WORKER=" + P.python); env.push_back("DMSH_VK_WORKERS=" + std::string(w && *w ? w : std::to_string(n).c_str())); }
@@ -596,11 +669,12 @@ std::string latest_capture(const std::string &tid) {
 }
 static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
-    if (g.pack_dir.empty() || g.nup.empty()) { error = "This game is not built yet."; return -1; }
+    const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
+    if (g.pack_dir.empty() || source.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
     // the frame rate: the game's stored cap (Game settings or the in-game menu), and the screen's refresh rate (caps above 60, display-paced games)
     mkdirs(P.data + "/fps");
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, g.nup, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, source, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
@@ -654,7 +728,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
     // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
     // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    if (!aw) env.push_back("DM_VK_B2T_MIRROR=0");
+    // Except The Legend of Zelda: Echoes of Wisdom (upstream's default, mirror on): its letters (NintendoWare Font's glyph cache) and some models went missing with it off,
+    // the cache texture being uploaded again from its storage each frame, which the copies had not reached. "DM_VK_B2T_MIRROR=0" in the game's extra environment turns it off
+    if (!aw) env.push_back(g.tid == "01008CF01BAAC000" ? "DM_VK_B2T_MIRROR=1" : "DM_VK_B2T_MIRROR=0");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
@@ -706,6 +782,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     if (amiibo_on(g.tid)) { env.push_back("PN_AMIIBO=1"); env.push_back("PNL_AMIIBO_DIR=" + amiibo_dir()); env.push_back("PNL_AMIIBO_DB=" + P.share + "/amiibo_db.tsv"); }
     env.push_back("PNL_BOTTOM_VIDEO=" + C.get("bottom_video", "wayland"));   // the bottom screen window: X11 or Wayland (Settings)
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
+    if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }   // the in-game menu's highlight (Settings › Colours)
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
     { std::string l = C.game(g.tid, "language", ""); if (l == "system" || l == "default") l = "";   // values this fork's 1.3.x launcher stored
@@ -1084,11 +1161,38 @@ std::shared_ptr<Job> update_job(const UpdateInfo &u) {
         if (devnull >= 0) close(devnull);
         if (pid < 0) { j.add_line("[RED] curl could not start"); return 1; }
         int st = 0;
+        auto sample = std::chrono::steady_clock::now();
+        off_t previous = 0;
         for (;;) {
             pid_t r = waitpid(pid, &st, WNOHANG);
             if (r == pid) break;
             if (j.cancelled) { kill(-pid, SIGTERM); waitpid(pid, &st, 0); unlink(tmp.c_str()); j.add_line("cancelled"); return 1; }
-            struct stat sb; if (u.size && stat(tmp.c_str(), &sb) == 0) j.progress = std::min(0.95f, (float)sb.st_size / (float)u.size * 0.95f);
+            struct stat sb;
+            auto now = std::chrono::steady_clock::now();
+            double seconds = std::chrono::duration<double>(now - sample).count();
+            if (seconds >= 2 && stat(tmp.c_str(), &sb) == 0) {
+                double rate = (sb.st_size - previous) / seconds;
+                sample = now;
+                previous = sb.st_size;
+                char status[160];
+                snprintf(status, sizeof status, "Downloading  %.1f MB", sb.st_size / 1e6);
+                std::string phase = status;
+                if (u.size) {
+                    j.progress = std::min(0.95f, (float)sb.st_size / (float)u.size * 0.95f);
+                    snprintf(status, sizeof status, " of %.1f MB", u.size / 1e6);
+                    phase += status;
+                }
+                if (rate > 0) {
+                    snprintf(status, sizeof status, "  ·  %.0f KB/s", rate / 1000);
+                    phase += status;
+                    if (u.size > (uint64_t)sb.st_size) {
+                        long long left = (long long)((u.size - sb.st_size) / rate);
+                        snprintf(status, sizeof status, "  ·  ~%lld:%02lld left", left / 60, left % 60);
+                        phase += status;
+                    }
+                } else phase += "  ·  Waiting for data";
+                j.set_phase(phase);
+            }
             usleep(200000);
         }
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { unlink(tmp.c_str()); j.add_line("[RED] the download failed (curl " + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1) + ")"); return 1; }
