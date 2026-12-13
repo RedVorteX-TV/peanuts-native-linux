@@ -21,6 +21,8 @@ $STRIP "$A/usr/bin/peanuts-native" "$A/usr/bin/peanuts-run" "$A/usr/bin/peanuts-
 for p in peanuts-native peanuts-run peanuts-bottom; do patchelf --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$p"; done   # no build-machine paths
 cp "$SYSROOT/lib/libSDL3.so.0" "$A/usr/lib/"; $STRIP "$A/usr/lib/libSDL3.so.0"
 cp "$B/rt/libpnl_bionic.so" "$A/usr/lib/"; $STRIP "$A/usr/lib/libpnl_bionic.so"   # Android-only companion modules (pnl_bionic.c)
+for f in "$B"/rt/libpn_mod_*.so; do cp "$f" "$A/usr/lib/"; $STRIP "$A/usr/lib/$(basename "$f")"; done   # mod libraries (dm/mods: Mario Kart 8 Deluxe's CTGP gates, DBFZ), opened by name by hle_mod.c
+ls "$A"/usr/lib/libpn_mod_ctgp.so >/dev/null   # Mario Kart 8 Deluxe crashes without it (issue #11)
 cp "$B/pn/android/app/src/peanuts/res/raw/amiibo_db.tsv" "$A/usr/share/peanuts-native/"   # AmiiboAPI (MIT): the amiibo list and what each does in which game
 # spirv-val and its library (conda-forge spirv-tools; RPATH $ORIGIN/../lib)
 SP=${SPIRV_DIR:-$CONDA/spirv-tools-2026.4-hde6636f_2}
