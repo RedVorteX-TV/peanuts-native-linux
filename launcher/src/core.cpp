@@ -669,7 +669,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
     // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
     // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    if (!aw) env.push_back("DM_VK_B2T_MIRROR=0");
+    // Except The Legend of Zelda: Echoes of Wisdom (upstream's default, mirror on): its letters (NintendoWare Font's glyph cache) and some models went missing with it off,
+    // the cache texture being uploaded again from its storage each frame, which the copies had not reached. "DM_VK_B2T_MIRROR=0" in the game's extra environment turns it off
+    if (!aw) env.push_back(g.tid == "01008CF01BAAC000" ? "DM_VK_B2T_MIRROR=1" : "DM_VK_B2T_MIRROR=0");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
