@@ -621,6 +621,33 @@ def ryu_fmz(root):
     p.write_text(s, encoding='utf-8')
     print(f'patched {RYU_FA} (Maxwell .FMZ)')
 
+# A code mod's patch into a module's bss (Pokémon Legends: Z-A's Dynamic 60 FPS mod writes past its main's data): Eden and Atmosphère patch the module's whole memory,
+# bss included, so such a mod works there; the builder refused it ("past the ...-byte limit"). The image may now grow into bss, and the patched NSO's data
+# segment grows over what was written while bss shrinks by as much: the module's memory keeps its size and every address. A record past bss is still refused
+EDITS += [
+    ('dm/tools/patch_ips.py',
+     'def apply_patches(image, patch_paths):\n',
+     'def apply_patches(image, patch_paths, bss=0):   # PNL: bss, the module\'s bss size: a patch may write into it (Eden, Atmosphère)\n'),
+    ('dm/tools/patch_ips.py',
+     '            out = ips.apply(out, data, max_size=len(image), header=ips.NSO_HEADER)\n',
+     '            out = ips.apply(out, data, max_size=len(image) + bss, header=ips.NSO_HEADER)   # PNL: into bss too\n'),
+    ('dm/tools/patch_ips.py',
+     "    struct.pack_into('<I', hdr, 0x3c, mod.bss)\n    body = b''\n    for i, (mo, sz) in enumerate(mod.segments):\n",
+     "    segs, bss = list(mod.segments), mod.bss\n"
+     "    dmo, dsz = segs[2]\n"
+     "    if len(image) > dmo + dsz:   # PNL: a patch wrote into bss: the data segment takes those bytes, bss shrinks by as much (the module's memory stays the same)\n"
+     "        extra = len(image) - (dmo + dsz)\n"
+     "        if extra > bss: raise ips.Error(f'the patched image reaches {extra:#x} bytes past the data segment, more than the module\\'s bss ({bss:#x})')\n"
+     "        segs[2] = (dmo, dsz + extra); bss -= extra\n"
+     "    struct.pack_into('<I', hdr, 0x3c, bss)\n    body = b''\n    for i, (mo, sz) in enumerate(segs):\n"),
+    ('dm/tools/patch_ips.py',
+     '        image = apply_patches(mod.image, paths)\n',
+     '        image = apply_patches(mod.image, paths, mod.bss)   # PNL: into bss too\n'),
+    ('scripts/pack_android.py',
+     '        image = patch_ips.apply_patches(mod.image, paths)\n',
+     '        image = patch_ips.apply_patches(mod.image, paths, mod.bss)   # PNL: a patch into bss (Eden, Atmosphère)\n'),
+]
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
