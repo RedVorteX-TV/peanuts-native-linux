@@ -1,7 +1,7 @@
 // The in-game menu (Start + Select). peanuts-run draws it into an RGBA picture and hands it to the host's overlay (nxhost_overlay_set slot 0), which the
 // present draws over every game frame. The game keeps running behind it; while the menu is open the controller's buttons go to the menu only.
 //
-//   Resume · Bottom screen Shown/Hidden · Frame rate cap (the game's / 30 / 60 ...) · Frame rate counter On/Off · CRT filter · Quit game
+//   Resume · Bottom screen Shown/Hidden · Frame rate cap (the game's / 30 / 60 ...) · Frame rate counter On/Off · Console mode Handheld/Docked · Local play (when on in Game settings) · CRT filter · Quit game
 //
 // Text: Inter (the launcher's font, in the AppImage's share/peanuts-native/fonts) through stb_truetype.
 //
@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -29,7 +33,61 @@ extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom scree
 int pnl_companion_active(void);
 #include "pnl_amiibo.h"
 
-enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_CRT, IT_AMIIBO, IT_CAPTURE, IT_QUIT, IT_N };
+enum { IT_RESUME, IT_BOTTOM, IT_CAP, IT_FPS, IT_MODE, IT_LOCAL, IT_CRT, IT_AMIIBO, IT_CAPTURE, IT_QUIT, IT_N };
+// Console mode, live: the host's operation mode (hle_oe.c dm_set_opmode: the game gets its operation mode notification, as when a Switch is docked or taken out)
+__attribute__((weak)) int dm_opmode(void);
+__attribute__((weak)) void dm_set_opmode(int m);
+// Peanuts Local (the launcher's Game settings › Local play writes DM_COOP): the room as the co-op node sees it, and the rooms handed to its game's room list
+// (dm/peanuts/peanuts_local.c; dm_coop_node_made: NULL until the game first uses its local wireless)
+__attribute__((weak)) size_t nxhost_peanuts_local_room(char *out, size_t cap);
+__attribute__((weak)) int nxhost_peanuts_local_hosts(const char *spec);
+__attribute__((weak)) void *dm_coop_node_made(void);
+static int local_on(void) { const char *c = getenv("DM_COOP"); return c && *c && strcmp(c, "off") && strcmp(c, "0") && nxhost_peanuts_local_room; }
+static int local_auto(void) { const char *c = getenv("DM_COOP"); return c && !strcmp(c, "auto"); }
+// Room codes, as upstream's app writes them (android dev.peanuts.local.RoomCode; the launcher's core.cpp local_room_code): C 192.168.x.y, B 172.16-31.x.y, A 10.x.y.z,
+// D any other, in Crockford base32; 4 more characters when the port is not 47600
+static const char RC[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+static void rc_b32(char *o, uint64_t v, int n) { for (int i = n - 1; i >= 0; i--) { o[i] = RC[v & 31]; v >>= 5; } o[n] = 0; }
+static void rc_encode(uint32_t ip, char out[16]) {
+    if (ip >> 16 == 0xC0A8) { out[0] = 'C'; rc_b32(out + 1, ip & 0xFFFF, 4); }
+    else if (ip >> 20 == 0xAC1) { out[0] = 'B'; rc_b32(out + 1, ip & 0xFFFFF, 4); }
+    else if (ip >> 24 == 10) { out[0] = 'A'; rc_b32(out + 1, ip & 0xFFFFFF, 5); }
+    else { out[0] = 'D'; rc_b32(out + 1, ip, 7); }
+}
+static int rc_digit(char c) { for (int i = 0; i < 32; i++) if (RC[i] == c) return i; return -1; }
+static int rc_lan(uint32_t ip) { return ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 || ip >> 16 == 0xA9FE; }
+static int rc_decode(const char *s, uint32_t *ip, unsigned *port) {   // 1 when s is a room code of a LAN address
+    size_t n = strlen(s); int body; uint64_t max;
+    switch (s[0]) { case 'C': body = 4; max = 1ull << 16; break; case 'B': body = 4; max = 1ull << 20; break; case 'A': body = 5; max = 1ull << 24; break; case 'D': body = 7; max = 1ull << 32; break; default: return 0; }
+    if (n != (size_t)(1 + body) && n != (size_t)(1 + body + 4)) return 0;
+    uint64_t v = 0; for (int i = 1; i <= body; i++) { int d = rc_digit(s[i]); if (d < 0) return 0; v = v << 5 | (uint64_t)d; }
+    if (v >= max) return 0;
+    *ip = s[0] == 'C' ? 0xC0A80000u | (uint32_t)v : s[0] == 'B' ? 0xAC100000u | (uint32_t)v : s[0] == 'A' ? 0x0A000000u | (uint32_t)v : (uint32_t)v;
+    *port = 47600;
+    if (n > (size_t)(1 + body)) { uint64_t p = 0; for (size_t i = 1 + body; i < n; i++) { int d = rc_digit(s[i]); if (d < 0) return 0; p = p << 5 | (uint64_t)d; } if (p < 1 || p > 65535) return 0; *port = (unsigned)p; }
+    return rc_lan(*ip);
+}
+static uint32_t lan_ip(void) {   // this device's LAN address, the Wi-Fi's first (0: none)
+    struct ifaddrs *ifs = NULL; uint32_t wifi = 0, other = 0;
+    if (getifaddrs(&ifs) != 0) return 0;
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        uint32_t ip = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        if (!rc_lan(ip) || ip >> 24 == 127) continue;
+        if (i->ifa_name && !strncmp(i->ifa_name, "wl", 2)) { if (!wifi) wifi = ip; } else if (!other) other = ip;
+    }
+    freeifaddrs(ifs);
+    return wifi ? wifi : other;
+}
+static int room_field(const char *room, const char *key, char *out, size_t n) {   // the value of "key=" in the room's lines
+    size_t k = strlen(key); out[0] = 0;
+    for (const char *p = room; *p;) {
+        const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > k && !strncmp(p, key, k) && p[k] == '=') { size_t m = len - k - 1; if (m >= n) m = n - 1; memcpy(out, p + k + 1, m); out[m] = 0; return 1; }
+        p += len + (e != NULL);
+    }
+    return 0;
+}
 // Save a debug capture (the frame on screen, for the replay: PNL_CAPTURE_MENU=1 in the game's extra environment shows it; vka_capture.c pnl_capture_request)
 extern int pnl_capture_request(const char *path) __attribute__((weak));
 static int g_capture_said;
@@ -49,7 +107,8 @@ static struct {
     stbtt_fontinfo bold, reg; unsigned char *bold_data, *reg_data;
     uint32_t *px; char title[128];
     uint64_t fps_t; int fps_shown; uint32_t *fpx; int fw, fh;
-    int mode, asel, atop;   // mode 1: the amiibo list (asel 0: take it off the stand, 1..: the player's own)
+    int mode, asel, atop;   // mode 1: the amiibo list (asel 0: take it off the stand, 1..: the player's own); mode 2: Local play
+    signed char code[12]; int cpos; char lmsg[160];   // mode 2: the room code being entered (each slot an index into RC, -1 blank) and what the last Join said
     int searching; uint64_t toast_until; int toast;
 } M;
 
@@ -179,10 +238,13 @@ static int item_shown(int it) {
     if (it == IT_AMIIBO) return pnl_amiibo_enabled();
     if (it == IT_CRT) return dm_gfx_ctl_env != NULL;
     if (it == IT_CAPTURE) return pnl_capture_request && getenv("PNL_CAPTURE_MENU") && atoi(getenv("PNL_CAPTURE_MENU")) > 0;
+    if (it == IT_MODE) return dm_opmode && dm_set_opmode;
+    if (it == IT_LOCAL) return local_on();
     return 1;
 }
 
 static void redraw_amiibo(uint32_t *px, int W, int H, float s);
+static void redraw_local(uint32_t *px, int W, int H, float s);
 void pnl_menu_redraw(void) {
     if (!M.ok || !M.open) return;
     int W = M.w, H = M.h; size_t need = (size_t)W * H;
@@ -190,6 +252,7 @@ void pnl_menu_redraw(void) {
     for (size_t i = 0; i < need; i++) px[i] = 0x8c000000u;   // the game dimmed (black, 55 %)
     float s = H / 1080.f; if (W / 1920.f < s) s = W / 1920.f; if (s < .5f) s = .5f;
     if (M.mode == 1) { redraw_amiibo(px, W, H, s); return; }
+    if (M.mode == 2) { redraw_local(px, W, H, s); return; }
     int items[IT_N], n = 0; for (int i = 0; i < IT_N; i++) if (item_shown(i)) items[n++] = i;
     float row = 76 * s, pw = 820 * s, top = 150 * s, ph = top + n * row + 104 * s;
     float x = (W - pw) / 2, y = (H - ph) / 2;
@@ -209,7 +272,7 @@ void pnl_menu_redraw(void) {
     for (int r = 0; r < n; r++) {
         int it = items[r]; float ry = y + top + r * row; int on = M.sel == it;
         if (on) rrect(px, W, H, x + 24 * s, ry + 6 * s, pw - 48 * s, row - 12 * s, 16 * s, accent);
-        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_CRT ? "CRT filter" : it == IT_AMIIBO ? "amiibo" : it == IT_CAPTURE ? "Save a debug capture" : "Quit game";
+        const char *label = it == IT_RESUME ? "Resume" : it == IT_BOTTOM ? "Bottom screen" : it == IT_CAP ? "Frame rate cap" : it == IT_FPS ? "Frame rate counter" : it == IT_CRT ? "CRT filter" : it == IT_MODE ? "Console mode" : it == IT_LOCAL ? "Local play" : it == IT_AMIIBO ? "amiibo" : it == IT_CAPTURE ? "Save a debug capture" : "Quit game";
         char val[64] = "";
         if (it == IT_AMIIBO) { int sr = 0; char on[160] = ""; pnl_amiibo_status(&sr, on, sizeof on);
             if (*on) snprintf(val, sizeof val, "%.40s", on); else snprintf(val, sizeof val, "%s", sr ? "The game is looking" : "Choose one"); }
@@ -217,12 +280,22 @@ void pnl_menu_redraw(void) {
         if (it == IT_CAP) { if (!M.rates) snprintf(val, sizeof val, "Not for this game"); else if (M.cap) snprintf(val, sizeof val, "%d fps", M.cap); else snprintf(val, sizeof val, "Game's own"); }
         if (it == IT_FPS) snprintf(val, sizeof val, "%s", M.show_fps ? "On" : "Off");
         if (it == IT_CRT) snprintf(val, sizeof val, "%s", CRT_NAMES[crt_get()]);
+        if (it == IT_MODE) snprintf(val, sizeof val, "%s", dm_opmode() == 0 ? "Handheld" : "Docked");
+        if (it == IT_LOCAL) {
+            char room[2048] = "", ph[16], cnt[8], code[16] = ""; uint32_t ip = lan_ip(); if (ip) rc_encode(ip, code);
+            nxhost_peanuts_local_room(room, sizeof room); room_field(room, "phase", ph, sizeof ph); room_field(room, "count", cnt, sizeof cnt);
+            if (!strcmp(ph, "open")) snprintf(val, sizeof val, "Hosting, %s playing", cnt);
+            else if (!strcmp(ph, "joined")) snprintf(val, sizeof val, "In a room, %s playing", cnt);
+            else if (!local_auto()) snprintf(val, sizeof val, "Joining the launcher's room");
+            else if (*code) snprintf(val, sizeof val, "Your code %s", code);
+            else snprintf(val, sizeof val, "Not on Wi-Fi");
+        }
         if (it == IT_CAPTURE) snprintf(val, sizeof val, "%s", g_capture_said ? "Asked: see the log" : "The next frame");
         col tc = on ? dark : white, vc = on ? dark : dim;
         float base = ry + row / 2 + 11 * s;
         text(px, W, H, &M.bold, 32 * s, x + 56 * s, base, label, tc);
         if (*val) {
-            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || it == IT_CRT || (it == IT_CAP && M.rates));
+            int arrows = on && (it == IT_BOTTOM || it == IT_FPS || it == IT_CRT || it == IT_MODE || (it == IT_CAP && M.rates));
             char v2[80]; snprintf(v2, sizeof v2, arrows ? "<  %s  >" : "%s", val);
             text(px, W, H, &M.reg, 30 * s, x + pw - 56 * s - text_w(&M.reg, 30 * s, v2), base, v2, vc);
         }
@@ -258,6 +331,47 @@ static void redraw_amiibo(uint32_t *px, int W, int H, float s) {
     nxhost_overlay_set(0, px, W, H, W * 4);
 }
 
+static void redraw_local(uint32_t *px, int W, int H, float s) {
+    float pw = 980 * s, ph = 640 * s, x = (W - pw) / 2, y = (H - ph) / 2;
+    const col panel = {.105f, .114f, .141f, .97f}, line = {1, 1, 1, .08f}, white = {1, 1, 1, 1}, dim = {.70f, .72f, .78f, 1}, box = {1, 1, 1, .10f};
+    col accent, dark; menu_accent(&accent, &dark);
+    rrect(px, W, H, x, y, pw, ph, 28 * s, panel);
+    text(px, W, H, &M.reg, 24 * s, x + 44 * s, y + 58 * s, "LOCAL PLAY (SAME WI-FI)", dim);
+    char code[16] = "", t[200]; uint32_t ip = lan_ip(); if (ip) rc_encode(ip, code);
+    if (*code) snprintf(t, sizeof t, "Your room code: %s", code); else snprintf(t, sizeof t, "Not on a Wi-Fi network");
+    text(px, W, H, &M.bold, 40 * s, x + 44 * s, y + 110 * s, t, white);
+    text(px, W, H, &M.reg, 24 * s, x + 44 * s, y + 150 * s, "To host: create a room in the game's local play and tell the others this code.", dim);
+    rrect(px, W, H, x + 44 * s, y + 180 * s, pw - 88 * s, 2 * s, 0, line);
+    text(px, W, H, &M.bold, 30 * s, x + 44 * s, y + 236 * s, "Join a room: the host's code", white);
+    float bw = 62 * s, bh = 84 * s, gap = 10 * s, bx = x + (pw - (12 * bw + 11 * gap)) / 2, by = y + 270 * s;
+    for (int i = 0; i < 12; i++) {
+        int sel = M.cpos == i; float cx = bx + i * (bw + gap);
+        rrect(px, W, H, cx, by, bw, bh, 12 * s, sel ? accent : box);
+        char ch[2] = { M.code[i] >= 0 ? RC[(int)M.code[i]] : (sel ? '_' : ' '), 0 };
+        if (ch[0] != ' ') text(px, W, H, &M.bold, 44 * s, cx + (bw - text_w(&M.bold, 44 * s, ch)) / 2, by + bh / 2 + 16 * s, ch, sel ? dark : white);
+    }
+    if (M.lmsg[0]) text(px, W, H, &M.reg, 24 * s, x + 44 * s, by + bh + 56 * s, M.lmsg, white);
+    text(px, W, H, &M.reg, 24 * s, x + 44 * s, by + bh + 100 * s, "Then open the game's local play and pick the host's room (Mario Kart 8 Deluxe: Wireless Play).", dim);
+    const char *hint = "Up / Down  Letter      Left / Right  Move      A  Join      B  Back";
+    text(px, W, H, &M.reg, 22 * s, x + (pw - text_w(&M.reg, 22 * s, hint)) / 2, y + ph - 38 * s, hint, dim);
+    nxhost_overlay_set(0, px, W, H, W * 4);
+}
+static void local_join(void) {
+    char c[13]; int n = 0; for (int i = 0; i < 12 && M.code[i] >= 0; i++) c[n++] = RC[(int)M.code[i]]; c[n] = 0;
+    uint32_t ip = 0; unsigned port = 0;
+    if (!rc_decode(c, &ip, &port)) { snprintf(M.lmsg, sizeof M.lmsg, "%s isn't a room code on this Wi-Fi. Check it with the host.", n ? c : "That"); return; }
+    char a[64]; snprintf(a, sizeof a, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+    if (dm_coop_node_made && dm_coop_node_made() && nxhost_peanuts_local_hosts) {   // the game has its local wireless up: the room goes into its room list
+        char spec[96]; snprintf(spec, sizeof spec, "Room %s\t%s\t%u\n", c, a, port);
+        int k = nxhost_peanuts_local_hosts(spec);
+        snprintf(M.lmsg, sizeof M.lmsg, k > 0 ? "Room %s added: it shows in the game's room list." : "Room %s could not be added.", c);
+    } else {   // not yet: the co-op node joins it when the game opens its local play (coop_ldn.c DM_COOP_JOIN: auto becomes join:<it>)
+        char j[64]; snprintf(j, sizeof j, "%s:%u", a, port); setenv("DM_COOP_JOIN", j, 1);
+        snprintf(M.lmsg, sizeof M.lmsg, "Room %s: the game joins it when you open its local play.", c);
+    }
+    fprintf(stderr, "[peanuts-run] local play: join room %s\n", c);
+}
+
 void pnl_menu_open(void) {
     if (!M.ok || M.open) return;
     M.open = 1; M.sel = IT_RESUME; M.mode = 0; M.toast = 0; cap_refresh();
@@ -282,6 +396,7 @@ static int change(int dir) {
     case IT_CAP: cap_step(dir); return 1;
     case IT_CRT: crt_step(dir); return 1;
     case IT_FPS: M.show_fps = !M.show_fps; if (!M.show_fps) { nxhost_overlay_set(1, NULL, 0, 0, 0); M.fps_shown = -1; } return 1;
+    case IT_MODE: { int m = dm_opmode() == 0 ? 1 : 0; dm_set_opmode(m); fprintf(stderr, "[peanuts-run] console mode: %s\n", m ? "docked" : "handheld"); return 1; }
     default: return 0;
     }
 }
@@ -299,6 +414,23 @@ int pnl_menu_input(int what) {
         pnl_menu_redraw();
         return PNL_MENU_NONE;
     }
+    if (M.mode == 2) {
+        int i = M.cpos, first = i == 0;
+        switch (what) {
+        case PNL_IN_UP: case PNL_IN_DOWN: {
+            if (first) { static const char F[] = "CBAD"; int k = 0; for (int j = 0; j < 4; j++) if (M.code[0] >= 0 && RC[(int)M.code[0]] == F[j]) k = j;
+                         k = (k + (what == PNL_IN_UP ? 1 : 3)) % 4; M.code[0] = (signed char)rc_digit(F[k]); }
+            else { int v = M.code[i] + (what == PNL_IN_UP ? 1 : -1); if (v > 31) v = -1; if (v < -1) v = 31; M.code[i] = (signed char)v; }   // -1: blank (the code ends before it)
+            M.lmsg[0] = 0; break; }
+        case PNL_IN_LEFT: if (M.cpos > 0) M.cpos--; break;
+        case PNL_IN_RIGHT: if (M.cpos < 11) { M.cpos++; if (M.code[M.cpos] < 0 && M.code[M.cpos - 1] >= 0) M.code[M.cpos] = 0; } break;
+        case PNL_IN_BACK: M.mode = 0; break;
+        case PNL_IN_OK: local_join(); break;
+        default: return PNL_MENU_NONE;
+        }
+        pnl_menu_redraw();
+        return PNL_MENU_NONE;
+    }
     switch (what) {
     case PNL_IN_UP: move(-1); break;
     case PNL_IN_DOWN: move(1); break;
@@ -309,6 +441,11 @@ int pnl_menu_input(int what) {
         if (M.sel == IT_RESUME) { pnl_menu_close(); return PNL_MENU_NONE; }
         if (M.sel == IT_QUIT) { pnl_menu_close(); return PNL_MENU_QUIT; }
         if (M.sel == IT_AMIIBO) { M.mode = 1; M.asel = 1; M.atop = 0; break; }
+        if (M.sel == IT_LOCAL) {   // the room code page: only a node that hosts or looks (auto) takes another room; the launcher's Join already names one
+            if (!local_auto()) { pnl_menu_redraw(); return PNL_MENU_NONE; }
+            M.mode = 2; M.cpos = 1; M.lmsg[0] = 0;
+            if (M.code[0] < 0 || !M.code[0]) { memset(M.code, -1, sizeof M.code); uint32_t ip = lan_ip(); char c[16] = "C0000"; if (ip) { rc_encode(ip, c); c[5] = 0; } for (int k = 0; k < 5 && c[k]; k++) M.code[k] = (signed char)rc_digit(c[k]); }
+            break; }
         if (M.sel == IT_CAPTURE) {   // the frame after the menu closes is captured (the game waits about 20 s while it is written)
             const char *h = getenv("HOME"), *t = getenv("PNL_TITLE_ID"); char path[1024]; time_t now = time(NULL); struct tm tmv; localtime_r(&now, &tmv); char st[32]; strftime(st, sizeof st, "%Y%m%d-%H%M%S", &tmv);
             snprintf(path, sizeof path, "%s/.local/share/peanuts-native/captures/%s-%s.nvncap", h ? h : ".", t ? t : "game", st);

@@ -1420,7 +1420,7 @@ static void screen_game_settings() {
           if (ips.empty()) detail_row("Your room code", "Not on a Wi-Fi network: connect to the same Wi-Fi as the others (or a phone's hotspot) first", w);
           else { uint32_t ip = ips[0]; char a[32]; snprintf(a, sizeof a, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
                  detail_row("Your room code", local_room_code(ip, 47600) + "   (address " + a + ")", w);
-                 detail_row("How to host", "Tell the others this code, start the game, and create a room in its local play (Mario Kart 8 Deluxe: Wireless Play, then Create Room). Keep playing while they join: when your game stops, the room closes", w); }
+                 detail_row("How to host", "Tell the others this code, start the game, and create a room in its local play (Mario Kart 8 Deluxe: Wireless Play, then Create Room). Keep playing while they join: when your game stops, the room closes. In game, Start + Select > Local play also shows your code and joins a room by its code", w); }
       } else if (v == "join") {
           static char jb[64]; static std::string jfor;
           if (jfor != g.tid) { snprintf(jb, sizeof jb, "%s", gv("local_join", "").c_str()); jfor = g.tid; }
