@@ -717,6 +717,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Rhythm Heaven Groove: an image the driver says it does not support is refused, not handed to it (the Yum Bot game crashed Turnip in tu_image_init at the
     // start of its song). The engine logs every such image in every game; "PNL_IMG_GUARD=0" in the game's extra environment hands them over again
     if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
+    // Rhythm Heaven Groove: a texture object carrying another texture's serial gets its own (the Yum Bot game drew the bot into a letter's texture: no bot, a word lost);
+    // "PNL_TEX_SERIAL_FIX=0" in the game's extra environment turns it off
+    if (g.tid == "0100D9F01D474000") env.push_back("PNL_TEX_SERIAL_FIX=1");
     // FINAL FANTASY RESONANCE on the Thor: storage buffers that compute work writes count as GPU writes (DM_VK_SB_GW, the profile key sb_gw), so a draw does not read
     // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
