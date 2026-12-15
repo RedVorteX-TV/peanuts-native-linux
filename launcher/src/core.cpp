@@ -704,13 +704,11 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
     // in a game's extra environment turn them back on
     if (!aw) { env.push_back("DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
-    // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
-    // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
-    // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    // Except The Legend of Zelda: Echoes of Wisdom (upstream's default, mirror on): its letters (NintendoWare Font's glyph cache) and some models went missing with it off,
-    // the cache texture being uploaded again from its storage each frame, which the copies had not reached. "DM_VK_B2T_MIRROR=0" in the game's extra environment turns it off
-    // DRAGON BALL Xenoverse 2 the same: garbled text and no character models with it off
-    if (!aw) env.push_back(g.tid == "01008CF01BAAC000" || g.tid == "010078D000F88000" ? "DM_VK_B2T_MIRROR=1" : "DM_VK_B2T_MIRROR=0");
+    // Copies into a texture are mirrored into its storage in the game's memory (upstream's default) in every game but FINAL FANTASY RESONANCE: on the Thor the mirror
+    // wrote over memory that game had moved on to using (its shader code changed under it, models broke and the render thread crashed). It was off for every game
+    // for a while, and three games then lost what the copies make: The Legend of Zelda: Echoes of Wisdom (letters of its glyph cache, some models), DRAGON BALL
+    // Xenoverse 2 (garbled text, no character models) and Rhythm Heaven Groove (the Yum Bot game drew nothing). "DM_VK_B2T_MIRROR=0" / "=1" in a game's extra environment
+    if (!aw) env.push_back(g.tid == "0100606026F12000" ? "DM_VK_B2T_MIRROR=0" : "DM_VK_B2T_MIRROR=1");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
