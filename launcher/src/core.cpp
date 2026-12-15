@@ -742,6 +742,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
     // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
     if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
+    // DRAGON BALL Xenoverse 2 on the Thor: the first mission's models burst into huge stretched shapes over the screen, as above: DM_VK_SB_GW=1, and vertex fetches past
+    // a buffer read 0 as on the Switch (PNL_ROBUST_BUF). "DM_VK_SB_GW=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
+    if (!aw && g.tid == "010078D000F88000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("PNL_ROBUST_BUF=1"); }
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
