@@ -720,6 +720,8 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Rhythm Heaven Groove: a texture object carrying another texture's serial gets its own (the Yum Bot game drew the bot into a letter's texture: no bot, a word lost);
     // "PNL_TEX_SERIAL_FIX=0" in the game's extra environment turns it off
     if (g.tid == "0100D9F01D474000") env.push_back("PNL_TEX_SERIAL_FIX=1");
+    // Rhythm Heaven Groove, diagnostic for the Yum Bot game (no bot): each draw's targets and textures, what they stand for, from frame 1500 (the menus before it are shorter)
+    if (g.tid == "0100D9F01D474000") { env.push_back("DM_VK_TEX_PEEK=all"); env.push_back("DM_VK_LOG_FROM=1500"); env.push_back("DM_VK_LOG_LINES=4000"); }
     // FINAL FANTASY RESONANCE on the Thor: storage buffers that compute work writes count as GPU writes (DM_VK_SB_GW, the profile key sb_gw), so a draw does not read
     // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
