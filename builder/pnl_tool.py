@@ -5,6 +5,10 @@
       Everything the host needs to start a built game, as KEY=value lines on stdout (what the Android launcher's GameActivity.start and
       GenericProfile.envLines work out): DM_ROMFS, the add-on links (DM_AOC_DIR), the generic host's runtime profile (DM_PROFILE_*), the pack's
       title / version / application. Errors: a line "error: <text>" and exit code 1.
+  pnl_tool.py probe-dump <dump folder>
+      A Switch 2 game's dump folder (base/, updates/<version>/, dlc/): the same lines as probe-nup, from its main.npdm and control.nacp.
+  pnl_tool.py s2-launch <pack folder> <game .nup or dump folder> <data folder>
+      A Switch 2 game's start (Cherry Native's pack): DM_ROMFS, DM_ROMFS_PROGRAM_<i>, the add-on links (DM_AOC_DIR) and PNL_SAVE_ID, as launch does.
   pnl_tool.py probe-nup <file.nup>
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
@@ -212,6 +216,70 @@ def probe_nup(path):
         k = name.find(tag)
         if k > 0: name = name[:k]
     print(f'name {name.strip()}')
+
+
+def probe_dump(folder):
+    """A Switch 2 game's dump folder (Cherry Native's layout: base/[program/<n>/]exefs, updates/<version>/, dlc/): its title ID from main.npdm, the newest update, its name"""
+    f = Path(folder)
+    npdm = next((p for p in (f / 'base/program/0/exefs/main.npdm', f / 'base/exefs/main.npdm') if p.is_file()), None)
+    if npdm is None: fail(f'{f} has no base/exefs/main.npdm')
+    b = npdm.read_bytes()
+    if b[:4] != b'META' or len(b) < 0x78: fail(f'{npdm} is not an NPDM')
+    aci = struct.unpack_from('<I', b, 0x70)[0]
+    if b[aci:aci + 4] != b'ACI0': fail(f'{npdm} has no ACI0')
+    tid = struct.unpack_from('<Q', b, aci + 0x10)[0]
+    vers = [int(d.name) for d in (f / 'updates').iterdir() if d.is_dir() and d.name.isdigit()] if (f / 'updates').is_dir() else []
+    ver = max(vers, default=0)
+    name = ''
+    for c in ([f / f'updates/{ver}/program/0/control/control.nacp', f / f'updates/{ver}/control/control.nacp'] if ver else []) + [f / 'base/program/0/control/control.nacp', f / 'base/control/control.nacp']:
+        if c.is_file():
+            d = c.read_bytes()
+            for i in range(16):
+                t = d[i * 0x300:i * 0x300 + 0x200].split(b'\0', 1)[0].decode('utf-8', 'replace').strip()
+                if t: name = t; break
+            if name: break
+    print(f'title {tid:016X}')
+    print(f'app {tid & ~0xFFF:016X}')
+    print(f'version {ver}')
+    print(f'name {name or f.name}')
+
+
+def s2_launch(pack_dir, game, data):
+    """A Switch 2 game's start (Cherry Native's GameActivity.start and Pack.romfsPath / aocLinks): DM_ROMFS, the add-on links in DM_AOC_DIR, each program's
+    RomFS (DM_ROMFS_PROGRAM_<i>) and the save's title, as KEY=value lines"""
+    pack_dir, game, data = Path(pack_dir).resolve(), Path(game).resolve(), Path(data).resolve()
+    rows, one = read_pack(pack_dir)
+    tid = one('title_id').upper()
+    for m in one('modules').split():
+        if not (pack_dir / f'{m}.patched.bin').is_file(): fail(f'the build has no {m}.patched.bin: build the game again')
+    is_nup = game.is_file()
+    if not is_nup and not game.is_dir(): fail(f'the game {game} is gone: put it back or build the game again')
+    top = game.parent if is_nup else game
+    def where(rel):   # a pack.tsv path: <name>.nup:<package>/... names this game's .nup (or another .nup beside it); a folder's, a path inside it
+        k = rel.find('.nup:')
+        if k < 0: return str(top / rel)
+        name = rel[:k + 4]
+        f = game if is_nup and (name == game.name or not (top / name).is_file()) else top / name
+        return f'{f}:{rel[k + 5:]}'
+    out = [f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}', f'DM_ROMFS={where(one("romfs"))}']
+    for v in rows.get('romfs_program', []):
+        i, _, rel = v.partition('\t')
+        if i.isdigit(): out.append(f'DM_ROMFS_PROGRAM_{int(i)}={where(rel)}')
+    aoc = data / 'aoc' / tid
+    aoc.mkdir(parents=True, exist_ok=True)
+    for f in aoc.iterdir():
+        if f.is_symlink() or f.is_file(): f.unlink()
+    linked = 0
+    for v in rows.get('aoc', []):
+        idx, _, rel = v.partition('\t')
+        if not idx.isdigit(): continue
+        k = rel.find('.nup:')
+        if k >= 0:
+            target = where(rel).partition('.nup:')[0] + '.nup'
+            if Path(target).is_file(): os.symlink(target, str(aoc / f'{int(idx)}.nup')); linked += 1
+        elif (top / rel).is_dir(): os.symlink(str(top / rel), str(aoc / str(int(idx)))); linked += 1
+    out += [f'DM_AOC_DIR={aoc}', f'PNL_ADDONS={linked}', f'PNL_SAVE_ID={(one("application") or tid).upper()}']
+    print('\n'.join(out))
 
 
 def catalog(src, dst):
@@ -864,6 +932,8 @@ def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
+    if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
+    if len(a) == 4 and a[0] == 's2-launch': return s2_launch(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'catalog': return catalog(a[1], a[2])
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])

@@ -29,6 +29,9 @@ struct Paths {
     std::string logs;       // <data>/logs
     std::string version;    // this release
     std::string engine_version;
+    std::string cherry_bin;    // <appdir>/usr/lib/cherry: nxhost_<title id>, the Switch 2 engine (Cherry Native) built for each Switch 2 game
+    std::string cherry_src;    // <share>/cherry-engine: Cherry Native's packer tree (read-only in the AppImage)
+    std::string cherry;        // <data>/cherry-engine: its writable copy, which builds run from
     void init();
 };
 extern Paths P;
@@ -95,15 +98,17 @@ int job_run(Job &j, const std::vector<std::string> &argv, const std::vector<std:
 
 // ---------- The supported games (catalog.tsv, made from peanuts/games.json) ----------
 // provisional: an experimental profile made on this handheld (Try it anyway: pnl_tool.py new-profile into provisional_dir()), not one Peanuts Native ships
-struct CatalogEntry { std::string tid, name; std::vector<std::pair<std::string, uint32_t>> builds; bool companion = false, provisional = false; };
+struct CatalogEntry { std::string tid, name; std::vector<std::pair<std::string, uint32_t>> builds; bool companion = false, provisional = false, s2 = false; };   // s2: a Switch 2 game, built and played with Cherry Native's engine
 struct Catalog {
     std::map<std::string, CatalogEntry> by_tid;   // entries are only added (a Game keeps a pointer to its entry)
     mutable std::mutex mu;   // load_extra (the UI thread) beside find (the library scan's thread)
     void load(const std::string &path);
     void load_extra(const std::string &dir);   // the experimental profiles in dir (<title id>/game.tsv) that the catalog does not have
     const CatalogEntry *find(const std::string &tid) const;
+    void load_s2();   // the Switch 2 games this release has an engine for (P.cherry_bin/nxhost_<id>, their profiles in P.cherry_src/dm/games)
 };
-std::string provisional_dir();   // the experimental profiles (DM_GAMES_DIR): kept in the data folder, so an update of the engine keeps them
+std::string provisional_dir();
+bool cherry_ok(std::string *why = nullptr);   // the Switch 2 packer's copy is in place (copied from the AppImage when its commit changed)   // the experimental profiles (DM_GAMES_DIR): kept in the data folder, so an update of the engine keeps them
 extern Catalog CAT;
 
 // ---------- The library ----------
@@ -114,6 +119,7 @@ struct Game {
     std::string name;
     std::string base;                // the base game file (.nsp / .xci / .nsz / .xcz), or a .nup that holds everything
     bool is_nup = false;
+    bool is_dump = false;            // base is a dump folder (base/, updates/, dlc/: a Switch 2 game's, Cherry Native's layout)
     bool in_games_dir = false;       // the scan found one of its files in the games folder (not only in the updates folder)
     std::vector<GameFile> updates;   // newest first
     std::vector<std::string> dlcs;

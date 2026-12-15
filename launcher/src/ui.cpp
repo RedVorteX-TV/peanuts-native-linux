@@ -1603,7 +1603,7 @@ static int launch_direct(std::string tid) {
 
 // ---------- main ----------
 int main(int argc, char **argv) {
-    P.init(); C.load(); CAT.load(P.share + "/catalog.tsv"); CAT.load_extra(provisional_dir());
+    P.init(); C.load(); CAT.load(P.share + "/catalog.tsv"); CAT.load_s2(); CAT.load_extra(provisional_dir());
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--launch")) return launch_direct(argv[i + 1]);
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--check-update")) {   // from a terminal: what the newest release is
         UpdateInfo u; std::string why;

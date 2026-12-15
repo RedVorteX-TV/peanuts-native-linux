@@ -73,6 +73,7 @@ void Paths::init() {
     x = getenv("XDG_CONFIG_HOME"); config = (x && *x ? std::string(x) : home() + "/.config") + "/peanuts-native";
     x = getenv("XDG_CACHE_HOME"); cache = (x && *x ? std::string(x) : home() + "/.cache") + "/peanuts-native";
     engine = data + "/engine"; logs = data + "/logs";
+    cherry_bin = dirname_of(bin) + "/lib/cherry"; cherry_src = share + "/cherry-engine"; cherry = data + "/cherry-engine";
     version = trim(read_file(share + "/VERSION")); if (version.empty()) version = "dev";
     engine_version = trim(read_file(engine_src + "/PNL_ENGINE_VERSION"));
     mkdirs(data); mkdirs(config); mkdirs(cache); mkdirs(logs);
@@ -213,6 +214,24 @@ void Catalog::load_extra(const std::string &dir) {
     }
     closedir(d);
 }
+// Switch 2 games: each title ID this release has an engine program for, named by its Cherry Native profile (name and build rows, as load_extra reads them)
+void Catalog::load_s2() {
+    DIR *d = opendir(P.cherry_bin.c_str()); if (!d) return;
+    while (dirent *e = readdir(d)) {
+        std::string n = e->d_name; if (n.rfind("nxhost_", 0) != 0) continue;
+        std::string tid = n.substr(7); if (tid.size() != 16) continue;
+        for (auto &c : tid) c = (char)toupper((unsigned char)c);
+        CatalogEntry ce; ce.tid = tid; ce.s2 = true;
+        for (auto &l : split(read_file(P.cherry_src + "/dm/games/" + n.substr(7) + "/game.tsv"), '\n')) {
+            auto c = split(l, '\t');
+            if (c.size() >= 2 && c[0] == "name") ce.name = trim(c[1]);
+            if (c.size() >= 3 && c[0] == "build" && c[1].size() > 1 && c[1][0] == 'v') ce.builds.push_back({c[2].empty() ? c[1] : c[2], (uint32_t)strtoul(c[1].c_str() + 1, nullptr, 10)});
+        }
+        if (ce.name.empty()) ce.name = tid;
+        std::lock_guard<std::mutex> l(mu); by_tid[tid] = ce;
+    }
+    closedir(d);
+}
 std::string Game::supported_versions() const {
     if (!cat) return "";
     std::string s; for (auto &b : cat->builds) { if (!s.empty()) s += ", "; s += b.first; }
@@ -234,6 +253,21 @@ bool tools_ok(std::string *why) {
     struct { const char *what; std::string path; } need[] = {{"the game player", P.bin + "/peanuts-run"}, {"the importer", P.bin + "/nximport_cli"},
         {"Python", P.python}, {".NET", P.dotnet + "/dotnet"}, {"spirv-val", P.bin + "/spirv-val"}};
     for (auto &n : need) if (!is_file(n.path)) { if (why) *why = std::string(n.what) + " is missing (" + n.path + ")"; return false; }
+    return true;
+}
+// The Switch 2 packer runs from a writable copy of the AppImage's (its tools write beside themselves); copied again when the AppImage brings another Cherry commit
+bool cherry_ok(std::string *why) {
+    std::string want = trim(read_file(P.cherry_src + "/CHERRY_COMMIT"));
+    if (want.empty()) { if (why) *why = "this release has no Switch 2 engine"; return false; }
+    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || !is_file(P.cherry + "/scripts/pack_android.py")) {
+        std::string o;
+        int rc = run_capture({"sh", "-c", "rm -rf \"$2.part\" && cp -a \"$1\" \"$2.part\" && chmod -R u+w \"$2.part\" && rm -rf \"$2\" && mv \"$2.part\" \"$2\"", "sh", P.cherry_src, P.cherry}, {}, o);
+        if (rc) { if (why) *why = "the Switch 2 packer could not be copied: " + trim(o); return false; }
+    }
+    // the shader translator: the portable dlls under the bundled .NET runtime (Cherry's linux/tools/linux-pack.sh writes the same wrapper; written at each
+    // build, as the AppImage's mount folder changes from run to run)
+    write_file(P.cherry + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll\" \"$@\"\n");
+    chmod((P.cherry + "/dmsh_xlate-linux").c_str(), 0755);
     return true;
 }
 bool engine_ok() {
@@ -308,6 +342,8 @@ static void walk(const std::string &dir, int depth, std::vector<std::pair<std::s
         std::string n = e->d_name; if (n.empty() || n[0] == '.') continue;
         std::string p = dir + "/" + n; struct stat st; if (stat(p.c_str(), &st)) continue;
         bool nup;
+        // a Switch 2 game's dump folder (base/ with exefs/ or program/, Cherry Native's layout): listed with a trailing "/", not walked into
+        if (S_ISDIR(st.st_mode) && (is_dir(p + "/base/exefs") || is_dir(p + "/base/program"))) { out.push_back({p + "/", 0}); continue; }
         if (S_ISDIR(st.st_mode)) { if (depth < 4) walk(p, depth + 1, out); }
         else if (S_ISREG(st.st_mode) && game_ext(n, &nup)) out.push_back({p, (uint64_t)st.st_size});
     }
@@ -329,6 +365,14 @@ void refresh_build(Game &g) {
     g.pack_dir.clear(); g.nup.clear(); g.direct_manifest.clear(); g.built_version.clear();
     std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
     std::string tsv = read_file(pack + "/pack.tsv");
+    if (g.cat && g.cat->s2) {   // a Switch 2 game: Cherry Native's pack, played from the game's own .nup or dump folder; its stamp names the engine's commit
+        for (auto &l : split(tsv, '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; }
+        std::string stamp = trim(read_file(g.build_dir + "/.pnl-built"));
+        if (!tsv.empty() && !stamp.empty()) g.pack_dir = pack;
+        g.state = g.pack_dir.empty() ? GameState::NeedsBuild : stamp == "s2 " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version) ? GameState::Ready : GameState::NeedsRebuild;
+        std::string icon = P.cache + "/icons/" + g.tid + ".png"; g.icon_path = is_file(icon) ? icon : "";
+        return;
+    }
     if (!tsv.empty()) {
         std::string romfs;
         for (auto &l : split(tsv, '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; if (c.size() >= 2 && c[0] == "romfs") romfs = c[1]; }
@@ -393,9 +437,10 @@ void Library::rescan() {
         };
         for (auto &f : to_probe) {
             bool nup; game_ext(f, &nup);
-            if (nup) {
-                std::string out; run_capture({P.python, P.engine + "/pnl_tool.py", "probe-nup", f}, tool_env(), out);
-                ProbeLine pl{}; pl.kind = "nup";
+            bool dump = !f.empty() && f.back() == '/';
+            if (nup || dump) {
+                std::string out; run_capture({P.python, P.engine + "/pnl_tool.py", dump ? "probe-dump" : "probe-nup", dump ? f.substr(0, f.size() - 1) : f}, tool_env(), out);
+                ProbeLine pl{}; pl.kind = dump ? "dump" : "nup";
                 for (auto &l : split(out, '\n')) { size_t k = l.find(' '); if (k == std::string::npos) continue; std::string key = l.substr(0, k), v = l.substr(k + 1);
                     if (key == "title") pl.title = v; else if (key == "app") pl.app = v; else if (key == "version") pl.version = (uint32_t)atoi(v.c_str()); else if (key == "name") pl.name = v; }
                 found[f] = pl.app.empty() ? std::vector<ProbeLine>{} : std::vector<ProbeLine>{pl}; scan_done++;
@@ -418,6 +463,7 @@ void Library::rescan() {
             else if (pl.kind == "update") { GameFile u; u.path = f.first; u.version = pl.version; u.kind = "update"; u.size = f.second; g.updates.push_back(u); if (g.name.empty() && !pl.name.empty()) g.name = pl.name; }
             else if (pl.kind == "dlc") g.dlcs.push_back(f.first);
             else if (pl.kind == "nup") { if (g.base.empty() || !g.is_nup) { g.base = f.first; g.is_nup = true; g.version = pl.version; } if (g.name.empty()) g.name = pl.name; }
+            else if (pl.kind == "dump") { g.base = f.first.substr(0, f.first.size() - 1); g.is_nup = true; g.is_dump = true; g.version = pl.version; if (g.name.empty()) g.name = pl.name; }
         }
         // Installed packages survive removal of the original dump. Only read the
         // package named by a completed build, never loose files in a work tree.
@@ -509,6 +555,32 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     bool experimental = !g.cat || g.cat->provisional;   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
     return start_job((experimental ? "Trying " : "Building ") + g.name, log, {
         [g, force, experimental](Job &j) {
+            if (g.cat && g.cat->s2) {   // a Switch 2 game: Cherry Native's packer (scripts/pack_android.py, as its Linux linux-pack.sh runs it) from the .nup or dump folder
+                std::string why;
+                j.set_phase("Preparing the Switch 2 packer");
+                if (!cherry_ok(&why)) { j.add_line("[RED] " + why); return 1; }
+                mkdirs(g.build_dir); unlink((g.build_dir + "/.pnl-built").c_str());
+                std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
+                long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
+                std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", g.base, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
+                auto env = tool_env();
+                env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                j.add_line("Switch 2 game: Cherry Native's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
+                j.set_phase("Rewriting the game's code");
+                int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                    std::string ll = lower(l);
+                    if (ll.find("shader") != std::string::npos || ll.find("translat") != std::string::npos) jj.set_phase("Translating shaders (the longest step)");
+                    else if (ll.find("rewrit") != std::string::npos || ll.find("patch_nso") != std::string::npos) jj.set_phase("Rewriting the game's code");
+                    else if (ll.find("done:") != std::string::npos) jj.set_phase("Finishing");
+                    unsigned d = 0, t = 0; char ph[128];
+                    if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                });
+                if (rc) return rc;
+                if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
+                write_file(g.build_dir + "/.pnl-built", "s2 " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version) + "\n");
+                j.set_phase("Ready to play"); j.progress = 1.f;
+                return 0;
+            }
             if (!engine_ok()) { j.add_line("[RED] the build engine is not ready: restart Peanuts Native"); return 1; }
             mkdirs(g.build_dir);
             if (experimental) j.add_line("Experimental: Peanuts Native has no profile for this game, so one is guessed from its files on this handheld. It may not start or may not draw right: send the build log and the game's log.");
@@ -655,7 +727,51 @@ std::string latest_capture(const std::string &tid) {
     return best;
 }
 static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
+// A Switch 2 game: Cherry Native's engine for it (P.cherry_bin/nxhost_<title id>), started in its pack folder with the paths its Linux README names
+static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &error) {
+    std::string host = P.cherry_bin + "/nxhost_" + g.tid;
+    if (!is_file(host)) { error = "This release has no Switch 2 engine for " + g.tid + "."; return -1; }
+    if (g.pack_dir.empty()) { error = "This game is not built yet."; return -1; }
+    std::string out; std::vector<std::string> env; std::string save_id = g.tid;
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, g.base, P.data}, tool_env(), out);
+    for (auto &l : split(out, '\n')) {
+        if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
+        if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
+        if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
+    }
+    if (rc) { error = "The game could not be prepared (" + std::to_string(rc) + "): " + trim(out); return -1; }
+    std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
+    mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp); mkdirs(hm);
+    env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "HOME=" + hm,
+                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " cherry " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
+    std::string fw = P.data + "/firmware/fonts";
+    if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
+    { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
+      std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
+      if (drv != "system" && is_file(icd)) { env.push_back("VK_DRIVER_FILES=" + icd); env.push_back("VK_ICD_FILENAMES=" + icd); } }
+    // Cherry's Linux notes (linux/README.md): no swap on a 12 GB handheld: the texture cache held at 2300 MB; a cache prune that does not hold a frame for a second
+    { long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+      if (pages > 0 && psz > 0 && (double)pages * psz < 14.0 * 1073741824.0) env.push_back("DM_VK_IMG_LIMIT_MB=2300"); }
+    env.push_back("DM_VK_PRUNE_MS=3");
+    std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
+    if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
+    { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
+    for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
+    log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
+    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
+    std::string head = "Peanuts Native " + P.version + " (Switch 2: Cherry Native " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
+    for (auto &e : env) head += "  " + e + "\n";
+    if (write(fd, head.data(), head.size()) < 0) {}
+    if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
+    pid_t pid = spawn({"sh", "-c", "cd \"$1\" && exec \"$2\" \"$1\"", "sh", g.pack_dir, host}, e2, fd, true);
+    close(fd);
+    if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); return -1; }
+    return pid;
+}
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
+    if (g.cat && g.cat->s2) return play_start_s2(g, log_path, error);
     const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
     if (g.pack_dir.empty() || source.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
