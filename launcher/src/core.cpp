@@ -521,7 +521,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 for (auto &d : g.dlcs) argv.push_back(d);
             }
             auto env = tool_env();
-            if (experimental) { mkdirs(provisional_dir()); env.push_back("PNL_NEW_PROFILE=" + provisional_dir()); env.push_back("PNL_GAME_NAME=" + g.name); }
+            if (experimental) { mkdirs(provisional_dir()); env.push_back("PNL_NEW_PROFILE=" + provisional_dir()); env.push_back("PNL_GAME_NAME=" + g.name);
+                env.push_back("DM_NVN_SHDUMP_DIR=" + provisional_dir() + "/" + g.tid + ".shdump"); }   // the shaders saved in play (pnl_tool.py launch), for the build's split as for the profile's
             if (C.on("nsp_direct", false) && !g.is_nup && !experimental) {   // (Try it anyway reads the game from its .nup)
                 // An XCI may contain its own update or DLC. Pass each container once.
                 std::vector<std::string> files;

@@ -168,11 +168,18 @@ def launch(pack_dir, nup_path, data):
         except SystemExit as e:
             if e.code not in (None, 0): fail(f'no runtime profile for {tid} (gen_runtime_profile.py: {e.code})')
     seed = prof / f'{tid}.seed'
-    src = ENGINE / 'dm' / 'games' / tid / 'vk_prewarm.bin'
+    gdir = ENGINE / 'dm' / 'games' / tid
+    if not (gdir / 'game.tsv').is_file():   # an experimental profile (Try it anyway, DM_GAMES_DIR): its tables, and the shaders its library lacks saved for its next split
+        for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep):
+            if d and (Path(d) / tid / 'game.tsv').is_file():
+                gdir = Path(d) / tid
+                if os.environ.get('PNL_SHDUMP', '1') != '0': out.append(f'DM_NVN_SHDUMP={Path(d) / (tid + ".shdump")}')
+                break
+    src = gdir / 'vk_prewarm.bin'
     seed.write_bytes(src.read_bytes() if src.is_file() else b'')
     pairs, seen = bytearray(), set()
     for t in ('shader_pairs.tsv', 'pso_pairs.tsv'):
-        f = ENGINE / 'dm' / 'games' / tid / t
+        f = gdir / t
         if not f.is_file(): continue
         for l in f.read_text(encoding='utf-8', errors='replace').splitlines():
             c = l.strip().split()
@@ -180,7 +187,7 @@ def launch(pack_dir, nup_path, data):
             if all(len(x) == 16 and all(ch in '0123456789abcdefABCDEF' for ch in x) for x in c[:2]) and (c[0] + c[1]).lower() not in seen:
                 seen.add((c[0] + c[1]).lower()); pairs += bytes.fromhex(c[0] + c[1])
     pf = prof / f'{tid}.pairs'; pf.write_bytes(bytes(pairs))
-    progs = ENGINE / 'dm' / 'games' / tid / 'vk_programs.bin'
+    progs = gdir / 'vk_programs.bin'
     pg = prof / f'{tid}.programs'
     if progs.is_file() and progs.stat().st_size % 64 == 0: pg.write_bytes(progs.read_bytes())
     elif pg.exists(): pg.unlink()
@@ -767,7 +774,7 @@ def new_profile(nup_path, tid, out_root, name=''):
     if (ENGINE / 'dm' / 'games' / tid / 'game.tsv').is_file(): fail(f'Peanuts Native has a profile for {tid}: build it as usual')
     out = Path(out_root) / tid
     nupp = Path(nup_path).resolve()
-    try: app, vers, _dlc = pack_dump.scan(nupp)
+    try: app, vers, dlc = pack_dump.scan(nupp)
     except Exception as e: fail(f'{nupp.name}: {e}')
     if f'{app:016X}' != tid: fail(f'{nupp.name} is {app:016X}, not {tid}')
     ver = max(vers, default=0)
@@ -799,22 +806,34 @@ def new_profile(nup_path, tid, out_root, name=''):
         mapf = out / 'shader_map.tsv'
         if 'no nvn shaders' in (out / 'game.tsv').read_text(encoding='utf-8', errors='replace').lower():
             print('shaders: none to split (the game draws through Vulkan or OpenGL)', flush=True); return
-        if mapf.is_file() and any(l.split('\t')[0].endswith('.bin') for l in mapf.read_text(encoding='utf-8', errors='replace').splitlines() if not l.startswith('#')):
-            print('shaders: the profile has its shader tables already', flush=True); return
+        # the shaders the host saved in play because the library lacked them (pnl_tool.py launch sets DM_NVN_SHDUMP for an experimental profile; shader_split.py
+        # nvn_dumps), and the add-ons' RomFS: the tables are made again when either is not what the last split read
+        shd = Path(out_root) / f'{tid}.shdump'
+        saved = sum(1 for f in shd.iterdir() if f.name.endswith('.code')) if shd.is_dir() else 0
+        aoc = [str(v) for _, v in sorted(dlc.items())]
+        stamp = f'add-ons {len(aoc)}\nsaved shaders {saved}\n'
+        sf = out / 'split.stamp'
+        has = mapf.is_file() and any(l.split('\t')[0].endswith('.bin') for l in mapf.read_text(encoding='utf-8', errors='replace').splitlines() if not l.startswith('#'))
+        if has and sf.is_file() and sf.read_text(encoding='utf-8', errors='replace') == stamp:
+            print(f'shaders: the profile has its shader tables already ({len(aoc)} add-ons, {saved} shaders saved in play)', flush=True); return
+        if has: print(f'shaders: the tables are made again: {len(aoc)} add-ons and {saved} shaders saved in play now (the last split: ' + (sf.read_text(encoding="utf-8", errors="replace").strip().replace(chr(10), ", ") if sf.is_file() else 'the game alone') + ')', flush=True)
         # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. J=2: the full scan of a game's big
         # archives with more workers ran the Thor out of memory beside Steam (Sparus42/peanuts-native, Umineko)
         env = dict(os.environ, DM_GAME=tid, DM_GAMES_DIR=os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(Path(out_root))]),
                    DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=os.environ.get('J', '2'), DM_SPLIT_DIRECT='1')
         env.pop('DM_SPLIT_TARGETED', None)
+        if saved: env['DM_NVN_SHDUMP_DIR'] = str(shd)
+        else: env.pop('DM_NVN_SHDUMP_DIR', None)
         print('shaders: the full split of every RomFS file (a few minutes to an hour for a big game)', flush=True)
         r = subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
-                            *[str(work / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')]], env=env)
+                            *[str(work / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *(['\x1f'.join(aoc)] if aoc else [])], env=env)
         if r.returncode: fail(f'the shader split stopped (exit code {r.returncode})')
         rows = sum(1 for l in (work / 'shader_map.tsv').read_text(encoding='utf-8', errors='replace').splitlines() if l.split('\t')[0].endswith('.bin'))
         for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'shader_files.tsv'):
             if (work / f).is_file(): shutil.copyfile(work / f, out / f)
         print(f'shaders: {rows} shaders in the profile\'s shader_map.tsv', flush=True)
         if not rows: fail('the shader split found no shader in the game\'s files: it keeps them in a form Peanuts Native does not read yet, so it cannot draw')
+        (out / 'split.stamp').write_text(stamp, encoding='utf-8')
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

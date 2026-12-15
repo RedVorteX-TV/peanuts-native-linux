@@ -715,6 +715,46 @@ EDITS += [
      "            if pid: subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'after-pack', str(pack_dir), pid, os.environ['PNL_NEW_PROFILE']], env=ENV)\n"),
 ]
 
+# DRAGON BALL Xenoverse 2 aborts at its title screen (nn::diag abort, Result 0x2a2, main+0x93a188) when nn::friends::UserPresence::Initialize or Commit fails: it
+# checks both. A console offline still takes a presence (it is kept until the next connection), so the offline host takes it too and sends it nowhere, as
+# dm/peanuts/net/pn_friends.c does online. SetDescription likewise. No game was seen to need the failure
+EDITS += [
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence unavailable (cut)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence kept, sent nowhere (PNL)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_OK; }'),
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence unavailable (cut)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence kept, sent nowhere (PNL)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_OK; }'),
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence unavailable (cut)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence kept, sent nowhere (PNL)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_OK; }'),
+]
+
+
+# DM_NVN_SHDUMP saves each missing shader once: a program with a missing key is not kept on Linux (PNL rekey above), so its next draws come here again and
+# would write the same two files at every draw. pnl_tool.py launch sets DM_NVN_SHDUMP for an experimental profile (Try it anyway)
+EDITS += [
+    ('dm/gfx/vk_android/vka_shader.c',
+     'static int mem_read(uint64_t addr, void *out, size_t n) {',
+     '#ifdef PEANUTS_LINUX   // PNL: a key saved once (DM_NVN_SHDUMP): 1 the first time; 0 after, or when the table is full\n'
+     'static int pnl_dump_once(uint64_t key) {\n'
+     '    static _Atomic uint64_t seen[16384];\n'
+     '    if (!key) key = 1;\n'
+     '    for (unsigned i = (unsigned)(key ^ key >> 29) & 16383, n = 0; n < 16384; i = (i + 1) & 16383, n++) {\n'
+     '        uint64_t z = 0;\n'
+     '        if (atomic_compare_exchange_strong(&seen[i], &z, key)) return 1;\n'
+     '        if (z == key) return 0;\n'
+     '    }\n'
+     '    return 0;\n'
+     '}\n'
+     '#endif\n'
+     'static int mem_read(uint64_t addr, void *out, size_t n) {'),
+    ('dm/gfx/vk_android/vka_shader.c',
+     'if (shd && p->sd[i].control) {',
+     'if (shd && p->sd[i].control\n#ifdef PEANUTS_LINUX\n                && pnl_dump_once(key)   // (PNL)\n#endif\n                ) {'),
+]
+
+
 # Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
 # (builder/pnl_tool.py catalog) reads. One upstream has is upstream's
 EXTRA_GAMES = {   # title id: (name, [(version, number, display)])
