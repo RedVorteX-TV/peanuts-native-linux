@@ -648,6 +648,25 @@ EDITS += [
      '        image = patch_ips.apply_patches(mod.image, paths, mod.bss)   # PNL: a patch into bss (Eden, Atmosphère)\n'),
 ]
 
+# Try it anyway (the launcher's experimental build of a game Peanuts Native has no profile for): PNL_NEW_PROFILE=<profiles folder>. The profile check lets the
+# game through, and once the .nup is there pnl_tool.py new-profile writes a provisional profile into that folder (DM_GAMES_DIR), which the pack then uses.
+# A profile in DM_GAMES_DIR also counts for the check (a game tried before)
+EDITS += [
+    ('peanuts/scripts/peanuts_build.py',
+     "def check_profile(app, version, any_version):\n    tsv = REPO / 'dm' / 'games' / app / 'game.tsv'\n    if not tsv.is_file(): die(f'no profile for {app} in dm/games: the pack cannot be made')\n",
+     "def check_profile(app, version, any_version):\n    tsv = REPO / 'dm' / 'games' / app / 'game.tsv'\n"
+     "    if not tsv.is_file():   # PNL: a provisional profile (DM_GAMES_DIR), or one made after the import (PNL_NEW_PROFILE)\n"
+     "        tsv = next((Path(d) / app / 'game.tsv' for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and (Path(d) / app / 'game.tsv').is_file()), tsv)\n"
+     "    if not tsv.is_file() and os.environ.get('PNL_NEW_PROFILE'): say(f'no profile for {app}: a provisional one is made from the game files after the import'); return\n"
+     "    if not tsv.is_file(): die(f'no profile for {app} in dm/games: the pack cannot be made')\n"),
+    ('peanuts/scripts/peanuts_build.py',
+     "    if 'DM_UE_DECODE' in pc:   # the folder the split decodes the Unreal archives into",
+     "    if os.environ.get('PNL_NEW_PROFILE') and not args.dry_run and nup and app:   # PNL: Try it anyway: the provisional profile from the .nup (pnl_tool.py new-profile)\n"
+     "        rc = subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'new-profile', str(nup), app, os.environ['PNL_NEW_PROFILE'], os.environ.get('PNL_GAME_NAME', '')], env=ENV)\n"
+     "        if rc: die(f'the provisional profile was not made (exit code {rc})')\n"
+     "    if 'DM_UE_DECODE' in pc:   # the folder the split decodes the Unreal archives into"),
+]
+
 # Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
 # (builder/pnl_tool.py catalog) reads. One upstream has is upstream's
 EXTRA_GAMES = {   # title id: (name, [(version, number, display)])

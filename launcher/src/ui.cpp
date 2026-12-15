@@ -507,6 +507,7 @@ static void screen_game() {
         { std::string lab = companion_label(g);
           if (!lab.empty()) info_row("Bottom screen", C.game(g.tid, "bottom_screen", "1") == "1" ? lab : lab + " (off in Game settings)", C.game(g.tid, "bottom_screen", "1") == "1" ? C_OK : C_DIM);
           else if (g.cat->companion) info_row("Bottom screen", "Has an Eden Duo companion that is not bundled yet: import its .dsmod.zip in Game settings", C_DIM); }
+        if (g.cat->provisional) info_row("Profile", "Experimental: guessed from your game files on this handheld (Try it anyway). It may not start or may not draw right.", C_WARN);
     } else info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page.", C_DIM);
     if (!g.pack_dir.empty()) info_row("Build", g.state == GameState::Ready ? "ready, made from your " + version_label(g, g.version) : "older build available to play", g.state == GameState::Ready ? C_OK : C_WARN);
     ImGui::Dummy(ImVec2(0, px(18)));
@@ -538,7 +539,23 @@ static void screen_game() {
             ImGui::TextWrapped("A build reads your game files, rewrites the game's code for this CPU and translates its shaders for this GPU. Most games take 5 to 40 minutes; you can keep using the handheld meanwhile.");
             ImGui::PopStyleColor(); ImGui::PopFont();
         }
-    } else { if (big_button("Back to my games", bw)) back(); focus_here(); }
+        // an experimental profile: made again from the game files (after a fix in a newer release, or to start over)
+        if (g.cat->provisional && !building && big_button("Make the profile again", bw, false, !(g_job && g_job->running) && (g.is_nup || !g.base.empty()))) {
+            std::string o; run_capture({"rm", "-rf", provisional_dir() + "/" + g.tid}, {}, o); start_build(g, false);   // (the .nup is kept)
+        }
+    } else {
+        // Try it anyway: a profile guessed from the game's own files on this handheld (pnl_tool.py new-profile), then the usual build
+        bool can = !(g_job && g_job->running);
+        if (building) { if (big_button("Show the build", bw, true)) { go(Screen::Build); g_focus_first = true; } focus_here(); }
+        else if (big_button("Try it anyway (experimental)", bw, true, can && (g.is_nup || !g.base.empty()))) start_build(g, false);
+        if (!building) focus_here();
+        if (!can && !building) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextUnformatted("Another build is running."); ImGui::PopStyleColor(); }
+        if (!g.is_nup && g.base.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WARN)); ImGui::TextWrapped("The base game's file is not in your games folder. Add it and rescan."); ImGui::PopStyleColor(); }
+        if (big_button("Back to my games", bw)) back();
+        ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+        ImGui::TextWrapped("Try it anyway reads the game's files, guesses a profile for it and builds it with that. The first try of a big game can take an hour or more and needs free space about the size of the game. The game may not start or may not draw right: if it does not work, send the build log and the game's log.");
+        ImGui::PopStyleColor(); ImGui::PopFont();
+    }
     ImGui::EndChild();
     if (back_pressed()) back();
     hints({{"A", "Select"}, {"B", "Back"}});
@@ -577,8 +594,9 @@ static void screen_build() {
     ImGui::SetCursorPos(ImVec2(m, ds.y - px(178)));
     if (!done) { if (big_button("Stop", px(300))) g_job->cancel(); focus_here(); ImGui::SameLine(); if (big_button("Back (keeps building)", px(420))) back(); }
     else {
+        { static Job *seen = nullptr; if (!ok && seen != g_job.get() && !g_job_tid.empty()) { CAT.load_extra(provisional_dir()); LIB.refresh_builds(); seen = g_job.get(); } }   // a stopped Try it anyway may have made its profile
         if (ok && !g_job_tid.empty()) {
-            static Job *refreshed = nullptr; if (refreshed != g_job.get()) { LIB.refresh_builds(); refreshed = g_job.get(); }   // once per finished build
+            static Job *refreshed = nullptr; if (refreshed != g_job.get()) { CAT.load_extra(provisional_dir()); LIB.refresh_builds(); refreshed = g_job.get(); }   // once per finished build (an experimental profile it made joins the catalog)
             Game g;
             if (find_game(g_job_tid, g) && g.state == GameState::Ready) { if (big_button("Play now", px(300), true)) { g_job.reset(); back(); start_play(g); return; } focus_here(); ImGui::SameLine(); }
         }
@@ -1570,7 +1588,7 @@ static int launch_direct(std::string tid) {
 
 // ---------- main ----------
 int main(int argc, char **argv) {
-    P.init(); C.load(); CAT.load(P.share + "/catalog.tsv");
+    P.init(); C.load(); CAT.load(P.share + "/catalog.tsv"); CAT.load_extra(provisional_dir());
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--launch")) return launch_direct(argv[i + 1]);
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--check-update")) {   // from a terminal: what the newest release is
         UpdateInfo u; std::string why;

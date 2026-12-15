@@ -94,12 +94,16 @@ std::shared_ptr<Job> start_job(const std::string &title, const std::string &log_
 int job_run(Job &j, const std::vector<std::string> &argv, const std::vector<std::string> &env, std::function<void(Job &, const std::string &)> on_line = nullptr);
 
 // ---------- The supported games (catalog.tsv, made from peanuts/games.json) ----------
-struct CatalogEntry { std::string tid, name; std::vector<std::pair<std::string, uint32_t>> builds; bool companion = false; };
+// provisional: an experimental profile made on this handheld (Try it anyway: pnl_tool.py new-profile into provisional_dir()), not one Peanuts Native ships
+struct CatalogEntry { std::string tid, name; std::vector<std::pair<std::string, uint32_t>> builds; bool companion = false, provisional = false; };
 struct Catalog {
-    std::map<std::string, CatalogEntry> by_tid;
+    std::map<std::string, CatalogEntry> by_tid;   // entries are only added (a Game keeps a pointer to its entry)
+    mutable std::mutex mu;   // load_extra (the UI thread) beside find (the library scan's thread)
     void load(const std::string &path);
+    void load_extra(const std::string &dir);   // the experimental profiles in dir (<title id>/game.tsv) that the catalog does not have
     const CatalogEntry *find(const std::string &tid) const;
 };
+std::string provisional_dir();   // the experimental profiles (DM_GAMES_DIR): kept in the data folder, so an update of the engine keeps them
 extern Catalog CAT;
 
 // ---------- The library ----------
@@ -149,7 +153,7 @@ bool clocks_helper_installed();
 std::string clocks_installer_path();              // writes the one-time installer script and returns its path
 
 // ---------- Build and play ----------
-std::shared_ptr<Job> build_job(const Game &g, bool force);
+std::shared_ptr<Job> build_job(const Game &g, bool force);   // a game without a profile, or with an experimental one, is built with PNL_NEW_PROFILE (Try it anyway)
 struct PlayResult { int rc = 0; bool crashed = false; std::string log; double seconds = 0; };
 // Starts the game; the launcher waits on it with play_wait
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay = "");   // replay: a debug capture to replay (PNL_REPLAY) instead of playing

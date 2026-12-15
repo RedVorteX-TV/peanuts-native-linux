@@ -191,7 +191,28 @@ void Catalog::load(const std::string &path) {
         by_tid[e.tid] = e;
     }
 }
-const CatalogEntry *Catalog::find(const std::string &tid) const { auto i = by_tid.find(tid); return i == by_tid.end() ? nullptr : &i->second; }
+const CatalogEntry *Catalog::find(const std::string &tid) const { std::lock_guard<std::mutex> l(mu); auto i = by_tid.find(tid); return i == by_tid.end() ? nullptr : &i->second; }
+std::string provisional_dir() { return P.data + "/game-profiles"; }
+void Catalog::load_extra(const std::string &dir) {
+    DIR *d = opendir(dir.c_str()); if (!d) return;
+    while (dirent *e = readdir(d)) {
+        std::string tid = e->d_name; if (tid.size() != 16 || tid.find('.') != std::string::npos) continue;
+        std::string tsv = read_file(dir + "/" + tid + "/game.tsv"); if (tsv.empty()) continue;
+        CatalogEntry ce; ce.tid = tid; ce.provisional = true;
+        for (auto &l : split(tsv, '\n')) {
+            auto c = split(l, '\t');
+            if (c.size() >= 2 && c[0] == "name") ce.name = c[1];
+            if (c.size() >= 3 && c[0] == "build" && c[1].size() > 1 && c[1][0] == 'v') {
+                uint32_t v = (uint32_t)strtoul(c[1].c_str() + 1, nullptr, 10);
+                ce.builds.push_back({c[2] == "?" || c[2].empty() ? c[1] : c[2], v});
+            }
+        }
+        if (ce.name.empty()) ce.name = tid;
+        std::lock_guard<std::mutex> l(mu);
+        if (!by_tid.count(tid)) by_tid[tid] = ce;
+    }
+    closedir(d);
+}
 std::string Game::supported_versions() const {
     if (!cat) return "";
     std::string s; for (auto &b : cat->builds) { if (!s.empty()) s += ", "; s += b.first; }
@@ -204,7 +225,8 @@ static std::vector<std::string> tool_env() {
     return {"PATH=" + path, "NX_IMPORTER=" + P.bin + "/nximport_cli", "NX_KEYS=" + C.get("keys"), "DOTNET_ROOT=" + P.dotnet,
             "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_gcServer=0",
             "PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),   // pack.tsv's packer row (no git in the engine copy)
+            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),
+            "DM_GAMES_DIR=" + provisional_dir(),   // experimental profiles (Try it anyway), searched after the engine's dm/games   // pack.tsv's packer row (no git in the engine copy)
             "PNL_JAVA=" + dirname_of(P.bin) + "/lib/jre/bin/java", "PNL_MODPORT_JAR=" + P.share + "/modport.jar"};   // mod ports (pnl_tool.py import-mod)   // pack.tsv's packer row (no git in the engine copy)
 }
 bool keys_ok() { std::string k = C.get("keys"); return is_file(k) && read_file(k, 1 << 16).find("header_key") != std::string::npos; }
@@ -318,6 +340,9 @@ void refresh_build(Game &g) {
                 if (is_file(g.direct_manifest)) g.pack_dir = pack;
             } else if (k != std::string::npos && romfs.substr(0, k).find('/') == std::string::npos && is_file(nup)) { g.pack_dir = pack; g.nup = nup; }
         }
+    }
+    if (!g.cat && (g.cat = CAT.find(g.tid))) {   // an experimental profile made since the scan (Try it anyway)
+        g.version_supported = false; for (auto &b : g.cat->builds) if (b.second == g.version) g.version_supported = true;
     }
     if (!g.cat) g.state = GameState::Unsupported;
     else if (g.pack_dir.empty()) g.state = GameState::NeedsBuild;
@@ -481,10 +506,12 @@ std::vector<Game> Library::snapshot() { std::lock_guard<std::mutex> g(mu); retur
 std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     Game g = g0;
     std::string log = P.logs + "/build-" + g.tid + "-" + now_stamp() + ".log";
-    return start_job("Building " + g.name, log, {
-        [g, force](Job &j) {
+    bool experimental = !g.cat || g.cat->provisional;   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
+    return start_job((experimental ? "Trying " : "Building ") + g.name, log, {
+        [g, force, experimental](Job &j) {
             if (!engine_ok()) { j.add_line("[RED] the build engine is not ready: restart Peanuts Native"); return 1; }
             mkdirs(g.build_dir);
+            if (experimental) j.add_line("Experimental: Peanuts Native has no profile for this game, so one is guessed from its files on this handheld. It may not start or may not draw right: send the build log and the game's log.");
             std::vector<std::string> argv = {P.python, P.engine + "/peanuts/scripts/peanuts_build.py"};
             if (g.is_nup) argv.push_back(g.base);
             else {
@@ -494,7 +521,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 for (auto &d : g.dlcs) argv.push_back(d);
             }
             auto env = tool_env();
-            if (C.on("nsp_direct", false) && !g.is_nup) {
+            if (experimental) { mkdirs(provisional_dir()); env.push_back("PNL_NEW_PROFILE=" + provisional_dir()); env.push_back("PNL_GAME_NAME=" + g.name); }
+            if (C.on("nsp_direct", false) && !g.is_nup && !experimental) {   // (Try it anyway reads the game from its .nup)
                 // An XCI may contain its own update or DLC. Pass each container once.
                 std::vector<std::string> files;
                 bool eligible = true;
@@ -532,7 +560,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             // code mods (exefs / exefs_patches of the mods that are on): pack_android.py patches the modules before it rewrites them
             {
                 std::vector<std::string> modules;
-                for (auto &l : split(read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"), '\n')) if (l.rfind("modules\t", 0) == 0) modules = split(trim(l.substr(8)), ' ');
+                std::string ptsv = read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"); if (ptsv.empty()) ptsv = read_file(provisional_dir() + "/" + g.tid + "/game.tsv");
+                for (auto &l : split(ptsv, '\n')) if (l.rfind("modules\t", 0) == 0) modules = split(trim(l.substr(8)), ' ');
                 std::vector<std::string> extra;
                 for (auto &m : mods_of(g.tid)) {
                     if (!m.enabled || !m.code) continue;
@@ -569,6 +598,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             auto on_line = [](Job &jj, const std::string &l) {
                 // the steps peanuts_build.py and pack_android.py print, as phases for the screen
                 static const std::pair<const char *, const char *> marks[] = {
+                    {"provisional profile", "Making a profile for the game (experimental)"}, {"survey:", "Reading the game's files (experimental)"},
+                    {"full split", "Finding the game's shaders (the first try of a game: up to an hour)"},
                     {"building the importer", "Preparing the importer"}, {"import", "Importing your game files"}, {"nximport_cli", "Importing your game files"},
                     {"pack_android.py", "Rewriting the game's code"}, {"rewrit", "Rewriting the game's code"}, {"patch_nso", "Rewriting the game's code"},
                     {"shader", "Translating shaders (the longest step)"}, {"split", "Reading the game's shaders"}, {"translat", "Translating shaders (the longest step)"},
