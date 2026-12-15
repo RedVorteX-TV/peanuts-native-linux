@@ -648,6 +648,30 @@ EDITS += [
      '        image = patch_ips.apply_patches(mod.image, paths, mod.bss)   # PNL: a patch into bss (Eden, Atmosphère)\n'),
 ]
 
+# Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
+# (builder/pnl_tool.py catalog) reads. One upstream has is upstream's
+EXTRA_GAMES = {   # title id: (name, [(version, number, display)])
+    '0100EBF00E702000': ('STAR OCEAN First Departure R', [('v0', 0, '1.0.0')]),
+    '01006A300BA2C000': ('Umineko no Naku Koro ni Saku ~Nekobako to Musou no Koukyoukyoku~', [('v196608', 196608, '3.0')]),
+}
+def extra_games(root):
+    import json, shutil
+    src = Path(__file__).resolve().parent.parent / 'games'
+    gj = root / 'peanuts/games.json'
+    d = json.loads(gj.read_text(encoding='utf-8'))
+    have = {g['title_id'].upper() for g in d.get('games', [])}
+    for tid, (name, builds) in EXTRA_GAMES.items():
+        dst = root / 'dm/games' / tid
+        if dst.exists() or tid in have:
+            print(f'extra game {tid}: upstream has it, so its profile is kept')
+            continue
+        shutil.copytree(src / tid, dst)
+        d['games'].append({'title_id': tid, 'name': name, 'profile_name': name,
+                           'builds': [{'version': v, 'number': n, 'display': disp} for v, n, disp in builds],
+                           'package': builds[-1][0], 'companion': False, 'profile': f'dm/games/{tid}/game.tsv', 'note': f'dm/games/{tid}/README.md'})
+        print(f'extra game {tid}: {name}')
+    gj.write_text(json.dumps(d, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -664,6 +688,7 @@ def main():
         print(f'patched {rel}')
     ffr_patches(root)
     ryu_fmz(root)
+    extra_games(root)
 
 if __name__ == '__main__':
     main()

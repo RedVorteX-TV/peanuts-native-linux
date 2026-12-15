@@ -123,7 +123,7 @@ media_status_t AMediaCodec_configure(AMediaCodec *c, const AMediaFormat *f_, ANa
     int32_t maxin = 1 << 20;
     if (c->kind == K_VIDEO) {
         if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, &v) && v > maxin) maxin = v;
-        c->ctx->thread_count = 4; c->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        c->ctx->thread_count = 4; c->ctx->thread_type = FF_THREAD_SLICE;   // slice threads only: frame threads hold thread_count - 1 more pictures back, and a player that waits for its pictures before it sends more packets stood on the first frames (Umineko's opening, B-pyramid H.264: Sparus42/peanuts-native dfaf9bd); MediaCodec holds none
     } else {
         c->rate = AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_SAMPLE_RATE, &v) ? v : 48000;
         c->ch = AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &v) ? v : 2;
