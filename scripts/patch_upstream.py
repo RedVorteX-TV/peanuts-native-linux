@@ -755,6 +755,22 @@ EDITS += [
 ]
 
 
+# A shader package split before the profile's map gained shaders (Try it anyway: the shaders saved in play, pnl_tool.py new-profile) is split again, not
+# reused: vk_android_build.py stops on keys the package lacks ("91 of the 4054 shaders to build are not in the package", Xenoverse 2). Only the work folder's
+# own package, and only for keys not listed as another build's (_absent.tsv)
+EDITS += [
+    ('scripts/pack_android.py',
+     "        if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet",
+     "        if pkg.is_dir() and not a.shader_pkg and (g.dir / 'shader_map.tsv').is_file() and pkg.with_name('shader_map.tsv').is_file():   # PNL\n"
+     "            gone = map_keys(g.dir / 'shader_map.tsv') - map_keys(pkg.with_name('shader_map.tsv'))\n"
+     "            if gone and (pkg / '_absent.tsv').is_file(): gone -= set((pkg / '_absent.tsv').read_text().split())\n"
+     "            if gone:\n"
+     "                print(f'shaders: the profile has {len(gone)} shaders the saved package {pkg} lacks: splitting again', flush=True)\n"
+     "                shutil.rmtree(pkg, ignore_errors=True)\n"
+     "        if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet"),
+]
+
+
 # Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
 # (builder/pnl_tool.py catalog) reads. One upstream has is upstream's
 EXTRA_GAMES = {   # title id: (name, [(version, number, display)])
