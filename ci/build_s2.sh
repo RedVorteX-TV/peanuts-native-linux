@@ -19,22 +19,38 @@ if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF"
   git -C "$C" checkout -q "$REF"
 fi
 SHA=$(git -C "$C" rev-parse HEAD)
+# Cherry's Linux CMakeLists lags its Android one: the host's companion.c needs the aw_companion library
+python3 - "$C/linux/host/CMakeLists.txt" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "aw_companion" not in s:
+    a = "# tls_slot.c first"
+    b = "target_link_libraries(nxhost PRIVATE vpx "
+    assert s.count(a) == 1 and s.count(b) == 1, "Cherry CMakeLists changed"
+    s = s.replace(a, 'file(GLOB companion_api CONFIGURE_DEPENDS "${TP}/*/aw_companion.h")\n'
+                     'get_filename_component(companion_src "${companion_api}" DIRECTORY)\n'
+                     'add_subdirectory("${companion_src}" ${CMAKE_CURRENT_BINARY_DIR}/companion)\n\n' + a)
+    s = s.replace(b, "target_link_libraries(nxhost PRIVATE aw_companion vpx ")
+    open(p, "w").write(s)
+PY
 echo "Cherry Native $SHA"
 CACHE=$W/s2cache/$SHA; mkdir -p "$CACHE"
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
-L=; command -v ccache >/dev/null && L=-DCMAKE_C_COMPILER_LAUNCHER=ccache
+L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 ok=0; bad=
 for id in $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt"); do
   if [ ! -x "$CACHE/nxhost_$id" ]; then
     [ -f "$C/dm/games/$id/game.tsv" ] || { echo "$id: no profile in this Cherry commit"; bad="$bad $id"; continue; }
     B=$W/s2b/$id
-    if CC=clang ASM=clang cmake -S "$C/linux/host" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGAME="$id" -DNX_SYSROOT="$PFX" $L >"$B.log" 2>&1 &&
+    if CC=clang CXX=clang++ ASM=clang cmake -S "$C/linux/host" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGAME="$id" -DNX_SYSROOT="$PFX" $L >"$B.log" 2>&1 &&
        ninja -C "$B" -j"$J" >>"$B.log" 2>&1; then
       cp "$B/nxhost_$id" "$CACHE/nxhost_$id"; strip "$CACHE/nxhost_$id" || true
       rm -rf "$B"
     else
-      echo "$id: did not build:"; tail -40 "$B.log" || true; bad="$bad $id"; rm -rf "$B"; continue
+      echo "$id: did not build:"; tail -40 "$B.log" || true; bad="$bad $id"; rm -rf "$B"
+      [ "$ok" = 0 ] && { echo "first Switch 2 build failed: skipping the rest"; break; }
+      continue
     fi
   fi
   cp "$CACHE/nxhost_$id" "$OUT/bin/"; ok=$((ok + 1))
