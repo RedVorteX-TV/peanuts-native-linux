@@ -648,6 +648,47 @@ EDITS += [
      '        image = patch_ips.apply_patches(mod.image, paths, mod.bss)   # PNL: a patch into bss (Eden, Atmosphère)\n'),
 ]
 
+# A damaged DLC file no longer stops the build (DRAGON BALL Xenoverse 2 with an 83-file DLC pack, one of them with a RomFS that fails its checksum): the import is
+# run again without each DLC file the importer names as damaged, and the build says which were left out. PNL_SKIP_BAD_DLC=0 stops on it as before
+EDITS += [
+    ('peanuts/scripts/peanuts_build.py',
+     "    cmd = [str(importer), '--keys', str(keys), 'nup', str(tmp), plan.app.lower(), str(plan.base_file)]\n"
+     "    if plan.update_file: cmd.append(str(plan.update_file))\n"
+     "    cmd += [str(f) for f in plan.dlc_files]\n"
+     "    say(f'importing into {nup}')\n"
+     "    ok = False\n"
+     "    try:\n"
+     "        rc, _ = run(cmd, dry, 'nup')\n"
+     "        if rc: die(f'nup failed (exit code {rc})')\n",
+     "    dlc = list(plan.dlc_files)   # PNL: less each damaged one the importer names\n"
+     "    say(f'importing into {nup}')\n"
+     "    ok = False\n"
+     "    try:\n"
+     "        while True:\n"
+     "            cmd = [str(importer), '--keys', str(keys), 'nup', str(tmp), plan.app.lower(), str(plan.base_file)]\n"
+     "            if plan.update_file: cmd.append(str(plan.update_file))\n"
+     "            cmd += [str(f) for f in dlc]\n"
+     "            if dry or not dlc or os.environ.get('PNL_SKIP_BAD_DLC') == '0':\n"
+     "                rc, _ = run(cmd, dry, 'nup')\n"
+     "                if rc: die(f'nup failed (exit code {rc})')\n"
+     "                break\n"
+     "            print('+ ' + shown(cmd), flush=True)\n"
+     "            tail = ''\n"
+     "            try:\n"
+     "                pr = subprocess.Popen(cmd, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+     "                for chunk in iter(lambda: pr.stdout.read1(65536), b''):\n"
+     "                    t = chunk.decode('utf-8', 'replace'); sys.stdout.write(t); sys.stdout.flush(); tail = (tail + t)[-65536:]\n"
+     "                rc = pr.wait()\n"
+     "            except OSError as e: die(f'nup: cannot run {cmd[0]}: {e}')\n"
+     "            if not rc: break\n"
+     "            bad = [f for f in dlc if any(Path(f).name + ': the DLC ' in l and ' is damaged' in l for l in tail.splitlines())]\n"
+     "            if not bad: die(f'nup failed (exit code {rc})')\n"
+     "            for f in bad:\n"
+     "                say(f'[RED] left out the damaged DLC {Path(f).name} (it fails its checksum: download it again to have it); importing the rest again')\n"
+     "                dlc.remove(f)\n"
+     "            Path(str(tmp)).unlink(missing_ok=True)\n"),
+]
+
 # Try it anyway (the launcher's experimental build of a game Peanuts Native has no profile for): PNL_NEW_PROFILE=<profiles folder>. The profile check lets the
 # game through, and once the .nup is there pnl_tool.py new-profile writes a provisional profile into that folder (DM_GAMES_DIR), which the pack then uses.
 # A profile in DM_GAMES_DIR also counts for the check (a game tried before)
