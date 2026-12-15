@@ -1,0 +1,16 @@
+# Switch 2 games built into the AppImage (ci/build_s2.sh): Cherry Native's tested list (its README), "not playable yet" ones left out
+040074A01BF12000	Donkey Kong Bananza
+04007EF01F8AE000	Fire Emblem: Fortune's Weave
+0400C3F00006E000	Mario Kart World
+0400A3A01EE4C000	Pokemon Pokopia
+0400486024DEC000	The Legend of Zelda: Ocarina of Time
+0400E88025B1A000	Star Fox
+0400D4201C6EA000	Mario Tennis Fever
+040041E0212AE000	Fast Fusion
+04003F40232DE000	Hyrule Warriors: Age of Imprisonment
+040015100B514001	Super Mario Bros. Wonder - Nintendo Switch 2 Edition
+0400245021D2C000	Yoshi and the Mysterious Book
+040032B023CA4000	Orbitals
+04004D300C5AE001	Kirby and the Forgotten Land - Nintendo Switch 2 Edition
+040057C02159A000	Nintendo Switch 2 Welcome Tour
+040077201BE50000	Kirby Air Riders

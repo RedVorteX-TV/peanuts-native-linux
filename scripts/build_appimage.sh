@@ -60,6 +60,12 @@ echo "${UPSTREAM_COMMIT:-unknown}" | cut -c1-12 > "$E/PNL_UPSTREAM_COMMIT"
 
 # the launcher's files
 S=$A/usr/share/peanuts-native
+# Switch 2 games (ci/build_s2.sh): Cherry Native's engine, one program per game, and its packer's tree
+if [ -d "$B/s2/bin" ] && [ -n "$(ls -A "$B/s2/bin")" ]; then
+  mkdir -p "$A/usr/lib/cherry"; cp "$B"/s2/bin/nxhost_* "$A/usr/lib/cherry/"
+  for f in "$A"/usr/lib/cherry/nxhost_*; do patchelf --set-rpath '$ORIGIN/..' "$f"; done
+  cp -a "$B/s2/engine" "$S/cherry-engine"; cp "$B/s2/CHERRY_COMMIT" "$S/cherry-engine/"
+fi
 # mod ports (CTGP Deluxe and the like): Peanuts Native's own ModPort and its file formats (plain Java), with builder/modport/PnlModPort.java to run them,
 # and a small Java runtime (java.base only) for them
 JS=$B/pn/android/app/src/main/java/dev/peanuts/mods; MP=$B/modport; rm -rf "$MP"; mkdir -p "$MP/src/dev/peanuts/mods" "$MP/cls"

@@ -21,7 +21,7 @@ fetch() { [ -s "$DL/$2" ] || curl -fL --retry 4 -o "$DL/$2" "$1"; [ -z "${3:-}" 
 say "tools"
 SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
 $SUDO apt-get update -q
-$SUDO apt-get install -y -q --no-install-recommends clang lld llvm cmake ninja-build pkg-config patch patchelf squashfs-tools zstd git curl unzip ca-certificates openjdk-21-jdk-headless \
+$SUDO apt-get install -y -q --no-install-recommends clang lld llvm cmake ninja-build pkg-config patch patchelf ccache squashfs-tools zstd git curl unzip ca-certificates openjdk-21-jdk-headless \
   gcc g++ python3 python3-fonttools \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
   libwayland-dev wayland-protocols libegl-dev libgles-dev libgl-dev libpipewire-0.3-dev libpulse-dev libasound2-dev libudev-dev \
@@ -150,6 +150,9 @@ USER=x LOGNAME=x STRIP=strip python3 -I "$HERE/scripts/build_companions.py" "$W/
 
 say "Turnip drivers to bundle (Mesa: the newest release and main)"
 rm -rf "$W/turnip"; bash "$HERE/ci/build_turnip.sh" "$W/tb" "$W/turnip" || true
+
+say "Switch 2 engine (Cherry Native)"
+bash "$HERE/ci/build_s2.sh" "$W" "$PFX" "$W/s2" || { echo "(the Switch 2 engine did not build: the AppImage goes without it)"; rm -rf "$W/s2"; }
 
 say "the AppImage $VER"
 B=$W RUNTIME=$DL/runtime-aarch64 SYSROOT=$PFX INTER=$W/inter STRIP=strip PYTHON_DIR=$PY \
