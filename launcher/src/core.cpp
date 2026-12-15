@@ -703,7 +703,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
     // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
     // in a game's extra environment turn them back on
-    if (!aw) { env.push_back("DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
+    // Rhythm Heaven Groove keeps the texture pool reads on (upstream's default, as it plays on Android): with them off, a texture its shaders read only through the pool
+    // is never made and reads as nothing (the Yum Bot game: no bot, words missing)
+    if (!aw) { env.push_back(g.tid == "0100D9F01D474000" ? "DM_VK_POOL_FB=1" : "DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
     // Copies into a texture are mirrored into its storage in the game's memory (upstream's default) in every game but FINAL FANTASY RESONANCE: on the Thor the mirror
     // wrote over memory that game had moved on to using (its shader code changed under it, models broke and the render thread crashed). It was off for every game
     // for a while, and three games then lost what the copies make: The Legend of Zelda: Echoes of Wisdom (letters of its glyph cache, some models), DRAGON BALL
