@@ -25,6 +25,9 @@
       A provisional profile for a game Peanuts Native has none for (Try it anyway): the survey of the .nup's newest version (code modules, RomFS headers),
       the keys dm/games/profile_guess.py guesses from it (scripts/build_ipa_from_nsp.py write_profile), then a full shader split into its tables.
       Written into <profiles folder>/<title id>/ (DM_GAMES_DIR); a profile already there is reused, and only its split is made again while its map is empty.
+  pnl_tool.py after-pack <pack folder> <title id> <profiles folder>
+      An experimental profile after its build: mem_used from the rewritten modules (as build_ipa_from_nsp.py refine_after_rewrite), so a game that sizes its
+      heap as the pool less the used memory leaves room for its code (DRAGON BALL Xenoverse 2: 108 MB of modules, the default 64 MB reported).
   pnl_tool.py steam-accent
       The accent colour of Steam's own interface as "#rrggbb": its --gpColor-Blue, which Decky CSS Loader themes change, read from Steam's
       debugging port (localhost:8080, on while Decky runs) and resolved by Steam itself. Steam's default, #1a9fff, when that port is not there.
@@ -816,6 +819,28 @@ def new_profile(nup_path, tid, out_root, name=''):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def after_pack(pack_dir, tid, out_root):
+    tid = tid.upper(); p = Path(out_root) / tid / 'game.tsv'
+    if not p.is_file(): return   # not an experimental profile
+    sys.path.insert(0, str(ENGINE / 'dm' / 'games'))
+    import profile_guess as pg, game as gamemod
+    os.environ['DM_GAMES_DIR'] = os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d])
+    mods = gamemod.load(tid).words('modules')
+    try: used = pg.mem_used(pack_dir, mods) or 0x4000000
+    except (OSError, KeyError, ValueError) as e: print(f'[RED] mem_used: the rewritten modules in {pack_dir} do not read ({e}): the profile keeps its value'); return
+    lines, out = p.read_text(encoding='utf-8').splitlines(), []
+    for l in lines:
+        if l.startswith('mem_used\t'):
+            if out and out[-1].startswith('# used memory'): out.pop()
+            continue
+        out.append(l)
+    while out and not out[-1].strip(): out.pop()
+    if used != 0x4000000: out += ['', '# used memory for the rewritten modules (the image less its bss, at least the default 64 MB): pnl_tool.py after-pack', f'mem_used\t{used:#x}']
+    if out != lines:
+        p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+    print(f'mem_used {used:#x}: from the rewritten modules ({", ".join(mods)})', flush=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
@@ -827,6 +852,7 @@ def main():
     if len(a) == 2 and a[0] == 'saves-emu': return saves_emu(a[1])
     if a == ['steam-accent']: return steam_accent()
     if len(a) in (4, 5) and a[0] == 'new-profile': return new_profile(*a[1:])
+    if len(a) == 4 and a[0] == 'after-pack': return after_pack(a[1], a[2], a[3])
     if len(a) in (4, 5) and a[0] == 'save-import': return save_import(*a[1:])
     if len(a) == 4 and a[0] == 'save-export': return save_export(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'save-backups': return save_backups(a[1], a[2])

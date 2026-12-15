@@ -706,6 +706,13 @@ EDITS += [
      "        rc = subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'new-profile', str(nup), app, os.environ['PNL_NEW_PROFILE'], os.environ.get('PNL_GAME_NAME', '')], env=ENV)\n"
      "        if rc: die(f'the provisional profile was not made (exit code {rc})')\n"
      "    if 'DM_UE_DECODE' in pc:   # the folder the split decodes the Unreal archives into"),
+    # after the pack: the experimental profile's mem_used from the rewritten modules (pnl_tool.py after-pack), which the launcher's runtime profile reads at each start
+    ('peanuts/scripts/peanuts_build.py',
+     "    timings['pack'] = time.monotonic() - t\n",
+     "    timings['pack'] = time.monotonic() - t\n"
+     "    if os.environ.get('PNL_NEW_PROFILE') and not args.dry_run:   # PNL: Try it anyway\n"
+     "        for pid, pack_dir in packs:\n"
+     "            if pid: subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'after-pack', str(pack_dir), pid, os.environ['PNL_NEW_PROFILE']], env=ENV)\n"),
 ]
 
 # Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
