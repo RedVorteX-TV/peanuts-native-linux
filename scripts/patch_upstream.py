@@ -672,6 +672,23 @@ def extra_games(root):
         print(f'extra game {tid}: {name}')
     gj.write_text(json.dumps(d, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
 
+# Patches as diffs (patches/ in this repo), applied with git apply unless applied already (the marker is in the file)
+DIFFS = [   # (diff, the file it changes, a text only the patched file has)
+    # Sparus42/peanuts-native b240d88: learn each accelerometer's own 1 G (the AYN Thor's reads about 1.14 G at rest through InputPlumber, so the gyro's rest offset
+    # was never taken off and the tilt correction never acted: the aim drifted)
+    ('pad_motion_scale.diff', 'dm/host/android/pad_motion.h', 'PAD_MOTION_SCALE_W'),
+]
+def apply_diffs(root):
+    import subprocess
+    pd = Path(__file__).resolve().parent.parent / 'patches'
+    for diff, rel, marker in DIFFS:
+        if marker in (root / rel).read_text(encoding='utf-8'):
+            continue
+        r = subprocess.run(['git', 'apply', '-p1', str(pd / diff)], cwd=root, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f'[RED] {diff} does not apply (upstream changed):\n{r.stderr}')
+        print(f'applied {diff}')
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -689,6 +706,7 @@ def main():
     ffr_patches(root)
     ryu_fmz(root)
     extra_games(root)
+    apply_diffs(root)
 
 if __name__ == '__main__':
     main()
