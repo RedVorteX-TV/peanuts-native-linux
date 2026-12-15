@@ -21,7 +21,7 @@ fi
 SHA=$(git -C "$C" rev-parse HEAD)
 echo "Cherry Native $SHA"
 CACHE=$W/s2cache/$SHA; mkdir -p "$CACHE"
-rm -rf "$OUT"; mkdir -p "$OUT/bin"
+rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L=-DCMAKE_C_COMPILER_LAUNCHER=ccache
 ok=0; bad=
@@ -34,7 +34,7 @@ for id in $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt"); do
       cp "$B/nxhost_$id" "$CACHE/nxhost_$id"; strip "$CACHE/nxhost_$id" || true
       rm -rf "$B"
     else
-      echo "$id: did not build:"; tail -30 "$B.log"; bad="$bad $id"; rm -rf "$B"; continue
+      echo "$id: did not build:"; tail -40 "$B.log" || true; bad="$bad $id"; rm -rf "$B"; continue
     fi
   fi
   cp "$CACHE/nxhost_$id" "$OUT/bin/"; ok=$((ok + 1))
