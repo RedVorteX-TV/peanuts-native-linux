@@ -508,6 +508,21 @@ static void screen_game() {
           if (!lab.empty()) info_row("Bottom screen", C.game(g.tid, "bottom_screen", "1") == "1" ? lab : lab + " (off in Game settings)", C.game(g.tid, "bottom_screen", "1") == "1" ? C_OK : C_DIM);
           else if (g.cat->companion) info_row("Bottom screen", "Has an Eden Duo companion that is not bundled yet: import its .dsmod.zip in Game settings", C_DIM); }
         if (g.cat->provisional) info_row("Profile", "Experimental: guessed from your game files on this handheld (Try it anyway). It may not start or may not draw right.", C_WARN);
+        if (g.cat->provisional) {   // the shaders the game saved in play (pnl_tool.py launch: DM_NVN_SHDUMP) against those the last split read (new-profile's split.stamp)
+            static std::string st_tid; static Uint64 st_at = 0; static int st_saved = 0, st_split = 0;
+            if (st_tid != g.tid || SDL_GetTicks() - st_at > 3000) {
+                st_tid = g.tid; st_at = SDL_GetTicks(); st_saved = 0; st_split = 0;
+                if (DIR *d = opendir((provisional_dir() + "/" + g.tid + ".shdump").c_str())) {
+                    while (dirent *e = readdir(d)) { size_t l = strlen(e->d_name); if (l > 5 && !strcmp(e->d_name + l - 5, ".code")) st_saved++; }
+                    closedir(d);
+                }
+                std::string stamp = read_file(provisional_dir() + "/" + g.tid + "/split.stamp");
+                size_t k = stamp.find("saved shaders ");
+                if (k != std::string::npos) st_split = atoi(stamp.c_str() + k + 14);
+            }
+            if (st_saved > st_split)
+                info_row("Shaders", std::to_string(st_saved - st_split) + " new shaders were saved while you played (parts that showed black). Press Build again to add them.", C_WARN);
+        }
     } else info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page.", C_DIM);
     if (!g.pack_dir.empty()) info_row("Build", g.state == GameState::Ready ? "ready, made from your " + version_label(g, g.version) : "older build available to play", g.state == GameState::Ready ? C_OK : C_WARN);
     ImGui::Dummy(ImVec2(0, px(18)));
