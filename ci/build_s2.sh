@@ -31,8 +31,13 @@ if "aw_companion" not in s:
                      'get_filename_component(companion_src "${companion_api}" DIRECTORY)\n'
                      'add_subdirectory("${companion_src}" ${CMAKE_CURRENT_BINARY_DIR}/companion)\n\n' + a)
     s = s.replace(b, "target_link_libraries(nxhost PRIVATE aw_companion vpx ")
+    c = "project(nxhost_linux C ASM)"
+    assert s.count(c) == 1, "Cherry CMakeLists changed"
+    s = s.replace(c, "project(nxhost_linux C CXX ASM)")   # the companion is C++: CXX must be on at the top level
     open(p, "w").write(s)
 PY
+# M_PURGE is Bionic's; glibc gives free heap pages back with malloc_trim
+sed -i 's/mallopt(M_PURGE, 0);/malloc_trim(0);/' "$C/dm/gfx/vk_android/vka_pso.c"
 echo "Cherry Native $SHA"
 CACHE=$W/s2cache/$SHA; mkdir -p "$CACHE"
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
