@@ -712,6 +712,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // Rhythm Heaven Groove: an image the driver says it does not support is refused, not handed to it (the Yum Bot game crashed Turnip in tu_image_init at the
+    // start of its song). The engine logs every such image in every game; "PNL_IMG_GUARD=0" in the game's extra environment hands them over again
+    if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
     // FINAL FANTASY RESONANCE on the Thor: storage buffers that compute work writes count as GPU writes (DM_VK_SB_GW, the profile key sb_gw), so a draw does not read
     // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
