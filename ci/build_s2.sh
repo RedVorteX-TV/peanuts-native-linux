@@ -145,3 +145,4 @@ V=$(cd "$E" && python3 dm/gfx/tools/dmsh_chain.py)
 grep -q "$V" "$C/dm/gfx/nvn/dmsh_chain.h" || { echo "the packer's shader chain $V is not the hosts' ($(grep -o '"[0-9a-f]\{12\}"' "$C/dm/gfx/nvn/dmsh_chain.h" | head -1)): a file it hashes is missing from the copy"; exit 1; }
 echo "shader chain $V"
 echo "$SHA" > "$OUT/CHERRY_COMMIT"
+echo "$URL" > "$OUT/CHERRY_URL"   # the launcher downloads Asterwake's own profile of a game without a host here from it (pnl_tool.py aw-profile)

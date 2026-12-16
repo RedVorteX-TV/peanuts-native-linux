@@ -9,6 +9,9 @@
       A Switch 2 game's dump folder (base/, updates/<version>/, dlc/): the same lines as probe-nup, from its main.npdm and control.nacp.
   pnl_tool.py s2-launch <pack folder> <game .nup or dump folder> <data folder>
       A Switch 2 game's start (Cherry Native's pack): DM_ROMFS, DM_ROMFS_PROGRAM_<i>, the add-on links (DM_AOC_DIR) and PNL_SAVE_ID, as launch does.
+      With a last argument "generic": the shared host runs it, and a pack made with Asterwake's own profile gets the runtime part as game.generic.tsv.
+  pnl_tool.py aw-profile <title id> <engine repository URL> <commit> <profiles folder>
+      Asterwake's own profile of the game, downloaded from its repository at that commit: "hand=1", "hand=0" (none) or "hand=?" (offline).
   pnl_tool.py probe-nup <file.nup>
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
@@ -244,7 +247,7 @@ def probe_dump(folder):
     print(f'name {name or f.name}')
 
 
-def s2_launch(pack_dir, game, data):
+def s2_launch(pack_dir, game, data, generic=False):
     """A Switch 2 game's start (Cherry Native's GameActivity.start and Pack.romfsPath / aocLinks): DM_ROMFS, the add-on links in DM_AOC_DIR, each program's
     RomFS (DM_ROMFS_PROGRAM_<i>) and the save's title, as KEY=value lines"""
     pack_dir, game, data = Path(pack_dir).resolve(), Path(game).resolve(), Path(data).resolve()
@@ -279,12 +282,73 @@ def s2_launch(pack_dir, game, data):
             if Path(target).is_file(): os.symlink(target, str(aoc / f'{int(idx)}.nup')); linked += 1
         elif (top / rel).is_dir(): os.symlink(str(top / rel), str(aoc / str(int(idx)))); linked += 1
     out += [f'DM_AOC_DIR={aoc}', f'PNL_ADDONS={linked}', f'PNL_SAVE_ID={(one("application") or tid).upper()}']
-    # A generated profile (Asterwake's shared host, nxhost_generic): the pack's game.tsv and what it must match, as Native.configure hands them over on Android
+    # A generated profile (Asterwake's shared host, nxhost_generic): the pack's game.tsv and what it must match, as Native.configure hands them over on Android.
+    # generic: the launcher runs the shared host on a pack made with one of Asterwake's own profiles (aw-profile): the runtime part of that game.tsv, as the
+    # shared host reads a generated one (android/host/generic/generic_profile.c: one build row, provisional 1, graphics nvn), goes into game.generic.tsv
     gt = pack_dir / 'game.tsv'
-    if gt.is_file() and any(l.split('\t')[:2] == ['provisional', '1'] for l in gt.read_text(encoding='utf-8', errors='replace').splitlines()):
-        out += [f'DM_GENERIC_PROFILE={gt}', f'DM_GENERIC_TITLE={tid}', f'DM_GENERIC_MODULES={one("modules")}',
-                'DM_GENERIC_BUILD=v' + one('version') + '\t' + '\t'.join(rows.get('build', []))]
+    lines = gt.read_text(encoding='utf-8', errors='replace').splitlines() if gt.is_file() else []
+    want = 'v' + one('version')
+    if any(l.split('\t')[:2] == ['provisional', '1'] for l in lines):
+        prof = gt
+    elif generic and lines:
+        kv, builds = {}, []
+        for l in lines:
+            c = l.split('\t')
+            if len(c) < 2 or l.startswith('#'): continue
+            if c[0] == 'build': builds.append(c)
+            else: kv.setdefault(c[0], c[1].strip())
+        b = [c for c in builds if c[1].strip() == want]
+        if not b: fail(f'Asterwake\'s profile of this game has no build {want}: press Build again')
+        g = [f'title_id\t{tid}', f'program_id\t{kv.get("program_id", tid)}', f'modules\t{one("modules")}']
+        for k in ('mem_reserve', 'mem_alias', 'mem_stack', 'app_pool'):
+            if k not in kv: fail(f'Asterwake\'s profile of this game has no {k}')
+            g.append(f'{k}\t{kv[k]}')
+        g += [f'sys_resource\t{kv.get("sys_resource", "0x2000000")}', f'mem_used\t{kv.get("mem_used", "0x4000000")}',
+              f'op_mode\t{"handheld" if kv.get("op_mode") == "handheld" else "console"}', '\t'.join(x.strip() for x in b[0]), 'provisional\t1', 'graphics\tnvn']
+        prof = pack_dir / 'game.generic.tsv'
+        prof.write_text('\n'.join(g) + '\n', encoding='utf-8')
+    else:
+        prof = None
+    if prof is not None:
+        out += [f'DM_GENERIC_PROFILE={prof}', f'DM_GENERIC_TITLE={tid}', f'DM_GENERIC_MODULES={one("modules")}',
+                'DM_GENERIC_BUILD=' + want + '\t' + '\t'.join(rows.get('build', []))]
     print('\n'.join(out))
+
+
+def aw_profile(tid, url, commit, root):
+    """Asterwake's own profile of a Switch 1 game (dm/games/<title id>/ at the engine's commit), downloaded into <root>/<title id>/ for the shared host's packer
+    (DM_GAMES_DIR): the release ships the hosts of a few games only, and a game's own profile has its shader tables, which a survey of the game may not find.
+    Prints "hand=1" (in place), "hand=0" (Asterwake has none) or "hand=?" (GitHub could not be reached: the packer surveys the game instead)"""
+    import re, subprocess
+    tid = tid.upper(); root = Path(root); d = root / tid; stamp = d / '.aw-hand'
+    if (d / 'game.tsv').is_file() and stamp.is_file() and stamp.read_text().strip() == commit: print('hand=1'); return 0
+    m = re.match(r'https://github\.com/([^/]+)/([^/.]+)', url)
+    if not m: print('hand=?'); return 0
+    def get(u, dst=None):
+        args = ['curl', '-sSL', '--retry', '2', '--connect-timeout', '20', '--max-time', '600', '-H', 'User-Agent: peanuts-native-linux', '-w', '%{http_code}']
+        if dst is None: args += ['-H', 'Accept: application/vnd.github+json']
+        r = subprocess.run(args + ['-o', str(dst) if dst else '-', u], capture_output=True)
+        if r.returncode: return None, b''
+        body, code = r.stdout[:-3], r.stdout[-3:].decode(errors='replace')
+        return code, body
+    code, body = get(f'https://api.github.com/repos/{m.group(1)}/{m.group(2)}/contents/dm/games/{tid}?ref={commit}')
+    if code == '404': print('hand=0'); return 0
+    try: items = json.loads(body) if code == '200' else None
+    except ValueError: items = None
+    if not isinstance(items, list) or not any(i.get('name') == 'game.tsv' for i in items): print('hand=0' if isinstance(items, list) else 'hand=?'); return 0
+    tmp = root / f'.{tid}.download'
+    shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+    for i in items:
+        if i.get('type') != 'file': continue
+        name = i['name']
+        if '/' in name or name.startswith('.'): continue
+        raw = f'https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{commit}/dm/games/{tid}/{name}'
+        code, _ = get(raw, tmp / name)
+        if code != '200' or (tmp / name).stat().st_size != i.get('size', -1):
+            shutil.rmtree(tmp, ignore_errors=True); print(f'{name}: download failed ({code})', file=sys.stderr); print('hand=?'); return 0
+    (tmp / '.aw-hand').write_text(commit + '\n')
+    shutil.rmtree(d, ignore_errors=True); os.replace(tmp, d)
+    print('hand=1'); return 0
 
 
 def catalog(src, dst):
@@ -939,6 +1003,8 @@ def main():
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
     if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
     if len(a) == 4 and a[0] == 's2-launch': return s2_launch(a[1], a[2], a[3])
+    if len(a) == 5 and a[0] == 's2-launch' and a[4] == 'generic': return s2_launch(a[1], a[2], a[3], True)
+    if len(a) == 5 and a[0] == 'aw-profile': return aw_profile(*a[1:])
     if len(a) == 3 and a[0] == 'catalog': return catalog(a[1], a[2])
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])

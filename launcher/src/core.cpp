@@ -609,10 +609,25 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
                 env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
-                if (aw_generic(g.tid)) {   // the shared host: the packer surveys the game and writes its profile into this private folder (an unlisted game's DM_GAMES_DIR)
-                    std::string prof = d + "/profiles"; mkdirs(prof);
+                // The shared host: the game's profile in this private folder (DM_GAMES_DIR). Asterwake's own profile of the game when its repository has one (the
+                // release builds the hosts of a few games only; its own profile has the game's shader tables, which a survey may not find: FINAL FANTASY RESONANCE),
+                // else, or when the pack refuses it (another update of the game), one the packer makes from the game files
+                bool hand = false; std::string prof = d + "/profiles", nohand = d + "/.aw-nohand", commit = trim(read_file(P.cherry + "/CHERRY_COMMIT")), ro, T = g.tid;
+                for (auto &c : T) c = (char)toupper((unsigned char)c);
+                if (aw_generic(g.tid)) {
+                    mkdirs(prof);
                     env.push_back("DM_GAMES_DIR=" + prof);
-                    j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)");
+                    if (trim(read_file(nohand)) != commit) {
+                        std::string url = trim(read_file(P.cherry + "/CHERRY_URL")), o;
+                        if (url.empty()) url = "https://github.com/Link-248/asterwake.git";
+                        j.set_phase("Downloading Asterwake's profile of the game");
+                        run_capture({P.python, P.engine + "/pnl_tool.py", "aw-profile", g.tid, url, commit, prof}, tool_env(), o);
+                        hand = o.find("hand=1") != std::string::npos;
+                        if (o.find("hand=?") != std::string::npos) j.add_line("Asterwake's profile of this game could not be downloaded (offline?): one is made from your game files");
+                    }
+                    if (hand && read_file(pack + "/game.tsv").find("provisional\t1") != std::string::npos) run_capture({"rm", "-rf", pack}, {}, ro);   // made with a surveyed profile before
+                    if (hand) j.add_line("Using Asterwake's own profile of this game (from its repository), with its shared program");
+                    else { run_capture({"rm", "-rf", prof + "/" + T}, {}, ro); j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)"); }
                 }
                 j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
@@ -624,6 +639,15 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     unsigned d = 0, t = 0; char ph[128];
                     if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                 });
+                if (rc && hand) {   // Asterwake's profile did not fit this copy of the game: once more with a profile made from the game files (and not again for this engine)
+                    j.add_line("[RED] Asterwake's own profile did not work for your copy of the game: making one from your game files instead");
+                    write_file(nohand, commit + "\n"); run_capture({"rm", "-rf", prof + "/" + T, pack}, {}, ro);
+                    j.set_phase("Rewriting the game's code"); j.progress = 0.f;
+                    rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                        unsigned d = 0, t = 0; char ph[128];
+                        if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                    });
+                }
                 if (rc) return rc;
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
@@ -784,7 +808,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string src = g.base;
     if (!(g.cat && g.cat->s2)) { src = trim(read_file(aw_dir(g) + "/.aw-src")); if (src.empty() || !(is_file(src) || is_dir(src))) { error = "The game files this build was made from are gone: press Build again."; return -1; } }
     std::string out; std::vector<std::string> env; std::string save_id = g.tid;
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, src, P.data}, tool_env(), out);
+    std::vector<std::string> la = {P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, src, P.data};
+    if (aw_generic(g.tid)) la.push_back("generic");   // a pack made with Asterwake's own profile: its runtime part for the shared host (game.generic.tsv)
+    int rc = run_capture(la, tool_env(), out);
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
         if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
