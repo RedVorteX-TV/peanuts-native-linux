@@ -1,20 +1,21 @@
 #!/bin/bash
-# Switch 2 games: Cherry Native's engine (Banana Native's Switch 2 host, with its aarch64 Linux front end, linux/host) built natively here, one program per game
-# (the game's profile is compiled in, as on Android and in Cherry's own Linux build), and the parts of its tree its packer needs (scripts/pack_android.py).
+# Switch 2 games: Asterwake's engine (ci/cherry.txt; Banana Native's Switch 2 host, with its aarch64 Linux front end, linux/host) built natively here, one program per game
+# (the game's profile is compiled in, as on Android and in its own Linux build), and the parts of its tree its packer needs (scripts/pack_android.py).
 #
 #   ci/build_s2.sh <work folder> <SDL3 prefix> <out folder>
-#     env: CHERRY_REF  the skoghostz/cherry-native commit (default: ci/cherry.txt)
+#     env: CHERRY_URL, CHERRY_REF  the engine's repository and commit (default: ci/cherry.txt)
 # Writes <out>/bin/nxhost_<title ID> for each game of ci/s2_games.txt that builds, <out>/engine (the packer's tree) and <out>/CHERRY_COMMIT.
 # The programs are kept in <work folder>/s2cache/<commit>: a release whose Cherry commit did not change builds nothing again.
 set -euo pipefail
 W=${1:?work}; PFX=${2:?SDL3 prefix}; OUT=${3:?out}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-REF=${CHERRY_REF:-$(grep -v '^#' "$HERE/ci/cherry.txt" | head -1)}
+read -r URL0 REF0 < <(grep -v '^#' "$HERE/ci/cherry.txt" | head -1)
+URL=${CHERRY_URL:-$URL0}; REF=${CHERRY_REF:-$REF0}
 J=$(nproc)
 C=$W/cherry
-if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF" ]; then
+if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF" ] || [ "$(git -C "$C" remote get-url origin 2>/dev/null)" != "$URL" ]; then
   rm -rf "$C"
-  git clone -q --filter=blob:none --no-checkout https://github.com/skoghostz/cherry-native.git "$C"
+  git clone -q --filter=blob:none --no-checkout "$URL" "$C"
   git -C "$C" sparse-checkout set --no-cone '/*' '!/s1/' '!/wiki/' '!/docs/' '!/android/app/' '!/dm/games/01*/' '!/dm/ios/' '!/dm/mac/'
   git -C "$C" checkout -q "$REF"
 fi
@@ -38,7 +39,7 @@ if "aw_companion" not in s:
 PY
 # M_PURGE is Bionic's; glibc gives free heap pages back with malloc_trim
 sed -i 's/mallopt(M_PURGE, 0);/malloc_trim(0);/' "$C/dm/gfx/vk_android/vka_pso.c"
-echo "Cherry Native $SHA"
+echo "Switch 2 engine: $URL $SHA"
 CACHE=$W/s2cache/$SHA; mkdir -p "$CACHE"
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G

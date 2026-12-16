@@ -565,7 +565,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", g.base, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
                 auto env = tool_env();
                 env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
-                j.add_line("Switch 2 game: Cherry Native's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
+                j.add_line("Switch 2 game: Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
                 int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
                     std::string ll = lower(l);
@@ -743,7 +743,7 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
     mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp); mkdirs(hm);
     env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "HOME=" + hm,
-                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " cherry " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
+                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
     std::string fw = P.data + "/firmware/fonts";
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
@@ -756,11 +756,12 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
     { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
+    env.push_back("NX_COMPANION_PANEL=0");   // Asterwake's own lower-panel lease (linux/host/companion_panel.c) stays off: the Thor's lower screen is Peanuts' companion's
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
-    std::string head = "Peanuts Native " + P.version + " (Switch 2: Cherry Native " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
+    std::string head = "Peanuts Native " + P.version + " (Switch 2: Asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
     for (auto &e : env) head += "  " + e + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
     if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
