@@ -86,8 +86,27 @@ if "DM_GENERIC_PROFILE" not in t:
 PY
 # M_PURGE is Bionic's; glibc gives free heap pages back with malloc_trim
 sed -i 's/mallopt(M_PURGE, 0);/malloc_trim(0);/' "$C/dm/gfx/vk_android/vka_pso.c"
+# Rhythm Heaven Groove's Yum Bot song asks for two corrupt images (48000x1 with 49 levels, 1x270533254 with 257 samples) and the Thor's Turnip crashes in
+# tu_image_init on them: the same vkCreateImage wrapper as the Peanuts engine's (scripts/patch_upstream.py), which logs an image the driver does not support
+# and with PNL_IMG_GUARD=1 refuses it; pnl_img_dump lists the last images at a crash
+python3 - "$HERE/scripts" "$C" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1]); import patch_upstream as P
+root = sys.argv[2]
+ed = [(f, o, n.replace('#ifdef PEANUTS_LINUX', '#ifdef NX_LINUX')) for f, o, n in P.EDITS if f == 'dm/gfx/vk_android/vka_dev.c' and 'pnl_img' in n]
+assert len(ed) == 2, ed
+ed.append(('dm/host/crash.c', '    dm_backtrace(PLAT_UC_FP(uc));\n',
+           '    {   extern void pnl_img_dump(void) __attribute__((weak)); if (pnl_img_dump) pnl_img_dump(); }   // PNL: the images last asked of the driver (vka_dev.c)\n    dm_backtrace(PLAT_UC_FP(uc));\n'))
+for f, o, n in ed:
+    path = f'{root}/{f}'; t = open(path).read()
+    if 'pnl_img' in t and f.endswith('crash.c'): continue
+    if n in t: continue
+    assert t.count(o) == 1, (f, t.count(o))
+    open(path, 'w').write(t.replace(o, n))
+print('PNL image guard in', root)
+PY
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(sha1sum "$0" | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
