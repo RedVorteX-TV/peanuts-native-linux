@@ -147,6 +147,8 @@ struct Library {
 extern Library LIB;
 std::string builds_root();
 void refresh_build(Game &g);
+std::string aw_host(const std::string &tid);   // Asterwake's program for a game: its own, else the shared nxhost_generic; "" when this release has neither
+bool aw_mode(const Game &g);                   // the game plays with Asterwake (a Switch 2 game, or Game settings' engine)
 
 // ---------- Setup ----------
 bool keys_ok();

@@ -1,4 +1,4 @@
-# Switch 2 games built into the AppImage (ci/build_s2.sh): Cherry Native's tested list (its README), "not playable yet" ones left out
+# Hosts of their own built into the AppImage (ci/build_s2.sh): the Switch 2 games of the engine's tested list, and Switch 1 games whose own profile beats the shared host (nxhost_generic, always built)
 040074A01BF12000	Donkey Kong Bananza
 04007EF01F8AE000	Fire Emblem: Fortune's Weave
 0400C3F00006E000	Mario Kart World
@@ -14,3 +14,4 @@
 04004D300C5AE001	Kirby and the Forgotten Land - Nintendo Switch 2 Edition
 040057C02159A000	Nintendo Switch 2 Welcome Tour
 040077201BE50000	Kirby Air Riders
+0100D9F01D474000	Rhythm Heaven Groove (Switch 1: a host of its own for the opt-in Asterwake engine; every other Switch 1 game uses nxhost_generic)
