@@ -162,6 +162,18 @@ B=$W RUNTIME=$DL/runtime-aarch64 SYSROOT=$PFX INTER=$W/inter STRIP=strip PYTHON_
 # (each prints its usage and exits non-zero: the output is kept and looked at, as pipefail would count the exit status)
 o=$("$W/AppDir/usr/bin/peanuts-run" 2>&1 || true); grep -q "usage: peanuts-run" <<<"$o" || { echo "peanuts-run does not start:"; echo "$o"; exit 1; }
 o=$("$W/AppDir/usr/bin/peanuts-bottom" 2>&1 || true); grep -q "usage:" <<<"$o" || { echo "peanuts-bottom does not start:"; echo "$o"; exit 1; }
+# Asterwake's packer, as the launcher runs it (core.cpp cherry_ok / build_job): a writable copy, the translator wrapper beside its dlls, the bundled Python,
+# .NET and spirv-val. The shader build with an empty package must get past its tool checks (chain version, spirv-val, the translator's lock) to the package
+if [ -d "$W/AppDir/usr/share/peanuts-native/cherry-engine" ]; then
+  T=$W/awtest; rm -rf "$T"; mkdir -p "$T/pkg" "$T/out"; cp -a "$W/AppDir/usr/share/peanuts-native/cherry-engine" "$T/eng"; chmod -R u+w "$T/eng"
+  XB=$T/eng/dm/gfx/tools/dmsh_xlate_bin
+  printf '#!/bin/sh\nexec "%s/usr/lib/dotnet/dotnet" "%s/dmsh_xlate.dll" "$@"\n' "$W/AppDir" "$XB" > "$XB/dmsh_xlate-linux"; chmod +x "$XB/dmsh_xlate-linux"
+  o=$(cd "$T" && DM_GAME=0100D9F01D474000 XLATE="$XB/dmsh_xlate-linux" SPIRV_VAL="$W/AppDir/usr/bin/spirv-val" DOTNET_ROOT="$W/AppDir/usr/lib/dotnet" \
+      timeout 900 "$W/AppDir/usr/python/bin/python3" "$T/eng/dm/gfx/tools/vk_android_build.py" --target vulkan "$T/pkg" "$T/out" 2>&1 || true)
+  echo "Asterwake shader build check:"; echo "$o" | tail -5
+  if grep -qE "Traceback|No such file|does not match the lock|does not hold the current|no spirv-val|does not run" <<<"$o"; then echo "Asterwake's packer cannot build shaders from the AppImage's copy"; exit 1; fi
+  rm -rf "$T"
+fi
 ( cd "$OUT" && sha256sum PeanutsNative-aarch64.AppImage > PeanutsNative-aarch64.AppImage.sha256 )
 printf 'peanuts-native\t%s\t%s\t%s\neden-duo-companions\t%s\nport\t%s\n' "$PNV" "$UP" "$UP_DATE" "$EDC" "$(cd "$HERE" && git rev-parse HEAD 2>/dev/null || echo unknown)" > "$OUT/upstream.txt"
 {

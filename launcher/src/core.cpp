@@ -259,15 +259,19 @@ bool tools_ok(std::string *why) {
 bool cherry_ok(std::string *why) {
     std::string want = trim(read_file(P.cherry_src + "/CHERRY_COMMIT"));
     if (want.empty()) { if (why) *why = "this release has no Switch 2 engine"; return false; }
-    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || !is_file(P.cherry + "/scripts/pack_android.py")) {
+    // copied again for another engine commit, or another release of this launcher (a release can change what the copy holds with the same commit)
+    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || trim(read_file(P.cherry + "/.pnl-release")) != P.version || !is_file(P.cherry + "/scripts/pack_android.py")) {
         std::string o;
         int rc = run_capture({"sh", "-c", "rm -rf \"$2.part\" && cp -a \"$1\" \"$2.part\" && chmod -R u+w \"$2.part\" && rm -rf \"$2\" && mv \"$2.part\" \"$2\"", "sh", P.cherry_src, P.cherry}, {}, o);
-        if (rc) { if (why) *why = "the Switch 2 packer could not be copied: " + trim(o); return false; }
+        if (rc) { if (why) *why = "Asterwake's packer could not be copied: " + trim(o); return false; }
+        write_file(P.cherry + "/.pnl-release", P.version + "\n");
     }
     // the shader translator: the portable dlls under the bundled .NET runtime (Cherry's linux/tools/linux-pack.sh writes the same wrapper; written at each
     // build, as the AppImage's mount folder changes from run to run)
-    write_file(P.cherry + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll\" \"$@\"\n");
-    chmod((P.cherry + "/dmsh_xlate-linux").c_str(), 0755);
+    // beside the dlls (as linux-pack.sh puts it): vk_android_build.py checks the translator's dlls in the folder of the XLATE it is given (dmsh_chain.XLATE_DIR)
+    std::string xb = P.cherry + "/dm/gfx/tools/dmsh_xlate_bin";
+    write_file(xb + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + xb + "/dmsh_xlate.dll\" \"$@\"\n");
+    chmod((xb + "/dmsh_xlate-linux").c_str(), 0755);
     return true;
 }
 bool engine_ok() {
@@ -604,7 +608,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 write_file(d + "/.aw-src", src + "\n");   // the game the pack was made from, which play_start_s2 gives the host
                 long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
-                env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
                 if (aw_generic(g.tid)) {   // the shared host: the packer surveys the game and writes its profile into this private folder (an unlisted game's DM_GAMES_DIR)
                     std::string prof = d + "/profiles"; mkdirs(prof);
                     env.push_back("DM_GAMES_DIR=" + prof);

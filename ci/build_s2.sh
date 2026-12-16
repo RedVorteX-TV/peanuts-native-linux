@@ -16,7 +16,7 @@ C=$W/cherry
 if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF" ] || [ "$(git -C "$C" remote get-url origin 2>/dev/null)" != "$URL" ]; then
   rm -rf "$C"
   git clone -q --filter=blob:none --no-checkout "$URL" "$C"
-  git -C "$C" sparse-checkout set --no-cone '/*' '!/s1/' '!/wiki/' '!/docs/' '!/android/app/' '!/dm/games/01*/' '!/dm/ios/' '!/dm/mac/' \
+  git -C "$C" sparse-checkout set --no-cone '/*' '!/s1/' '!/wiki/' '!/docs/' '!/android/app/' '!/dm/games/01*/' '!/dm/ios/' '/dm/ios/tools/ios_metal.py' '!/dm/mac/' \
     $(grep -o '^01[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt" | sed 's|.*|/dm/games/&/|')
   git -C "$C" checkout -q "$REF"
 fi
@@ -112,8 +112,17 @@ echo "Switch 2 programs: $ok built${bad:+, not built:$bad}"
 [ "$ok" -gt 0 ] || exit 1
 # the packer's tree: what scripts/pack_android.py and the tools it runs read (dm/games for the Switch 2 profiles, dm/tools, dm/gfx/tools, scripts)
 E=$OUT/engine; mkdir -p "$E/dm/gfx" "$E/dm/games"
-( cd "$C" && tar cf - --exclude='*/__pycache__' scripts dm/tools dm/gfx/tools dm/gfx/nvn linux/tools ) | ( cd "$E" && tar xf - )
+# + what the shader tools hash (dmsh_chain.py FILES: dm/ios/tools/ios_metal.py and Ryujinx's shader sources; xlate_tree.py: the Ryujinx projects)
+( cd "$C" && tar cf - --exclude='*/__pycache__' scripts dm/tools dm/gfx/tools dm/gfx/nvn linux/tools dm/ios/tools/ios_metal.py \
+    dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader dm/third_party/ryujinx/src/Ryujinx.Common dm/third_party/ryujinx/src/Spv.Generator ) | ( cd "$E" && tar xf - )
 cp "$C"/dm/games/*.py "$E/dm/games/" 2>/dev/null || true
 for f in "$C"/dm/games/*; do [ -f "$f" ] && cp "$f" "$E/dm/games/"; done
 for id in $(cd "$OUT/bin" && ls | sed 's/^nxhost_//'); do if [ -d "$C/dm/games/$id" ]; then cp -a "$C/dm/games/$id" "$E/dm/games/"; fi; done
+# a generated profile's guess (profile_guess.py) needs the host's hook names, which it reads from dm/host's sources unless they are packed (the APK's nxPackHostHooks)
+python3 "$C/dm/games/profile_guess.py" --write-host-hooks "$E/dm/games/host_hooks.txt"
+[ -s "$E/dm/games/host_hooks.txt" ] || { echo "no host_hooks.txt"; exit 1; }
+# The packer must work from this copy alone: its shader chain version is the one the hosts were compiled with (dm/gfx/nvn/dmsh_chain.h)
+V=$(cd "$E" && python3 dm/gfx/tools/dmsh_chain.py)
+grep -q "$V" "$C/dm/gfx/nvn/dmsh_chain.h" || { echo "the packer's shader chain $V is not the hosts' ($(grep -o '"[0-9a-f]\{12\}"' "$C/dm/gfx/nvn/dmsh_chain.h" | head -1)): a file it hashes is missing from the copy"; exit 1; }
+echo "shader chain $V"
 echo "$SHA" > "$OUT/CHERRY_COMMIT"
