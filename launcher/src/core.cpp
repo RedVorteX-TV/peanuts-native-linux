@@ -11,6 +11,10 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
 #include <fcntl.h>
 #include <regex>
 #include <set>
@@ -69,6 +73,7 @@ void Paths::init() {
     x = getenv("XDG_CONFIG_HOME"); config = (x && *x ? std::string(x) : home() + "/.config") + "/peanuts-native";
     x = getenv("XDG_CACHE_HOME"); cache = (x && *x ? std::string(x) : home() + "/.cache") + "/peanuts-native";
     engine = data + "/engine"; logs = data + "/logs";
+    cherry_bin = dirname_of(bin) + "/lib/cherry"; cherry_src = share + "/cherry-engine"; cherry = data + "/cherry-engine";
     version = trim(read_file(share + "/VERSION")); if (version.empty()) version = "dev";
     engine_version = trim(read_file(engine_src + "/PNL_ENGINE_VERSION"));
     mkdirs(data); mkdirs(config); mkdirs(cache); mkdirs(logs);
@@ -187,7 +192,46 @@ void Catalog::load(const std::string &path) {
         by_tid[e.tid] = e;
     }
 }
-const CatalogEntry *Catalog::find(const std::string &tid) const { auto i = by_tid.find(tid); return i == by_tid.end() ? nullptr : &i->second; }
+const CatalogEntry *Catalog::find(const std::string &tid) const { std::lock_guard<std::mutex> l(mu); auto i = by_tid.find(tid); return i == by_tid.end() ? nullptr : &i->second; }
+std::string provisional_dir() { return P.data + "/game-profiles"; }
+void Catalog::load_extra(const std::string &dir) {
+    DIR *d = opendir(dir.c_str()); if (!d) return;
+    while (dirent *e = readdir(d)) {
+        std::string tid = e->d_name; if (tid.size() != 16 || tid.find('.') != std::string::npos) continue;
+        std::string tsv = read_file(dir + "/" + tid + "/game.tsv"); if (tsv.empty()) continue;
+        CatalogEntry ce; ce.tid = tid; ce.provisional = true;
+        for (auto &l : split(tsv, '\n')) {
+            auto c = split(l, '\t');
+            if (c.size() >= 2 && c[0] == "name") ce.name = c[1];
+            if (c.size() >= 3 && c[0] == "build" && c[1].size() > 1 && c[1][0] == 'v') {
+                uint32_t v = (uint32_t)strtoul(c[1].c_str() + 1, nullptr, 10);
+                ce.builds.push_back({c[2] == "?" || c[2].empty() ? c[1] : c[2], v});
+            }
+        }
+        if (ce.name.empty()) ce.name = tid;
+        std::lock_guard<std::mutex> l(mu);
+        if (!by_tid.count(tid)) by_tid[tid] = ce;
+    }
+    closedir(d);
+}
+// Switch 2 games: each title ID this release has an engine program for, named by its Cherry Native profile (name and build rows, as load_extra reads them)
+void Catalog::load_s2() {
+    DIR *d = opendir(P.cherry_bin.c_str()); if (!d) return;
+    while (dirent *e = readdir(d)) {
+        std::string n = e->d_name; if (n.rfind("nxhost_", 0) != 0) continue;
+        std::string tid = n.substr(7); if (tid.size() != 16) continue;
+        for (auto &c : tid) c = (char)toupper((unsigned char)c);
+        CatalogEntry ce; ce.tid = tid; ce.s2 = true;
+        for (auto &l : split(read_file(P.cherry_src + "/dm/games/" + n.substr(7) + "/game.tsv"), '\n')) {
+            auto c = split(l, '\t');
+            if (c.size() >= 2 && c[0] == "name") ce.name = trim(c[1]);
+            if (c.size() >= 3 && c[0] == "build" && c[1].size() > 1 && c[1][0] == 'v') ce.builds.push_back({c[2].empty() ? c[1] : c[2], (uint32_t)strtoul(c[1].c_str() + 1, nullptr, 10)});
+        }
+        if (ce.name.empty()) ce.name = tid;
+        std::lock_guard<std::mutex> l(mu); by_tid[tid] = ce;
+    }
+    closedir(d);
+}
 std::string Game::supported_versions() const {
     if (!cat) return "";
     std::string s; for (auto &b : cat->builds) { if (!s.empty()) s += ", "; s += b.first; }
@@ -200,7 +244,8 @@ static std::vector<std::string> tool_env() {
     return {"PATH=" + path, "NX_IMPORTER=" + P.bin + "/nximport_cli", "NX_KEYS=" + C.get("keys"), "DOTNET_ROOT=" + P.dotnet,
             "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_gcServer=0",
             "PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),   // pack.tsv's packer row (no git in the engine copy)
+            "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),
+            "DM_GAMES_DIR=" + provisional_dir(),   // experimental profiles (Try it anyway), searched after the engine's dm/games   // pack.tsv's packer row (no git in the engine copy)
             "PNL_JAVA=" + dirname_of(P.bin) + "/lib/jre/bin/java", "PNL_MODPORT_JAR=" + P.share + "/modport.jar"};   // mod ports (pnl_tool.py import-mod)   // pack.tsv's packer row (no git in the engine copy)
 }
 bool keys_ok() { std::string k = C.get("keys"); return is_file(k) && read_file(k, 1 << 16).find("header_key") != std::string::npos; }
@@ -208,6 +253,21 @@ bool tools_ok(std::string *why) {
     struct { const char *what; std::string path; } need[] = {{"the game player", P.bin + "/peanuts-run"}, {"the importer", P.bin + "/nximport_cli"},
         {"Python", P.python}, {".NET", P.dotnet + "/dotnet"}, {"spirv-val", P.bin + "/spirv-val"}};
     for (auto &n : need) if (!is_file(n.path)) { if (why) *why = std::string(n.what) + " is missing (" + n.path + ")"; return false; }
+    return true;
+}
+// The Switch 2 packer runs from a writable copy of the AppImage's (its tools write beside themselves); copied again when the AppImage brings another Cherry commit
+bool cherry_ok(std::string *why) {
+    std::string want = trim(read_file(P.cherry_src + "/CHERRY_COMMIT"));
+    if (want.empty()) { if (why) *why = "this release has no Switch 2 engine"; return false; }
+    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || !is_file(P.cherry + "/scripts/pack_android.py")) {
+        std::string o;
+        int rc = run_capture({"sh", "-c", "rm -rf \"$2.part\" && cp -a \"$1\" \"$2.part\" && chmod -R u+w \"$2.part\" && rm -rf \"$2\" && mv \"$2.part\" \"$2\"", "sh", P.cherry_src, P.cherry}, {}, o);
+        if (rc) { if (why) *why = "the Switch 2 packer could not be copied: " + trim(o); return false; }
+    }
+    // the shader translator: the portable dlls under the bundled .NET runtime (Cherry's linux/tools/linux-pack.sh writes the same wrapper; written at each
+    // build, as the AppImage's mount folder changes from run to run)
+    write_file(P.cherry + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll\" \"$@\"\n");
+    chmod((P.cherry + "/dmsh_xlate-linux").c_str(), 0755);
     return true;
 }
 bool engine_ok() {
@@ -263,7 +323,9 @@ int ui_accent() {
     mode = m; rgb = -1;
     if (m == "steam") {
         std::string out; run_capture({P.python, P.engine_src + "/pnl_tool.py", "steam-accent"}, tool_env(), out);
-        out = trim(out); rgb = out.size() == 7 && out[0] == '#' ? (int)strtoul(out.c_str() + 1, nullptr, 16) : 0x1a9fff;
+        // The helper's stderr shares the pipe: started from Steam, its LD_PRELOAD (the overlay) makes ld.so print errors before the colour, so read the last line
+        std::string last; for (auto &l : split(out, '\n')) if (!trim(l).empty()) last = trim(l);
+        rgb = last.size() == 7 && last[0] == '#' && strspn(last.c_str() + 1, "0123456789abcdefABCDEF") == 6 ? (int)strtoul(last.c_str() + 1, nullptr, 16) : 0x1a9fff;
     }
     return rgb;
 }
@@ -280,6 +342,8 @@ static void walk(const std::string &dir, int depth, std::vector<std::pair<std::s
         std::string n = e->d_name; if (n.empty() || n[0] == '.') continue;
         std::string p = dir + "/" + n; struct stat st; if (stat(p.c_str(), &st)) continue;
         bool nup;
+        // a Switch 2 game's dump folder (base/ with exefs/ or program/, Cherry Native's layout): listed with a trailing "/", not walked into
+        if (S_ISDIR(st.st_mode) && (is_dir(p + "/base/exefs") || is_dir(p + "/base/program"))) { out.push_back({p + "/", 0}); continue; }
         if (S_ISDIR(st.st_mode)) { if (depth < 4) walk(p, depth + 1, out); }
         else if (S_ISREG(st.st_mode) && game_ext(n, &nup)) out.push_back({p, (uint64_t)st.st_size});
     }
@@ -301,6 +365,14 @@ void refresh_build(Game &g) {
     g.pack_dir.clear(); g.nup.clear(); g.direct_manifest.clear(); g.built_version.clear();
     std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
     std::string tsv = read_file(pack + "/pack.tsv");
+    if (g.cat && g.cat->s2) {   // a Switch 2 game: Cherry Native's pack, played from the game's own .nup or dump folder; its stamp names the engine's commit
+        for (auto &l : split(tsv, '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; }
+        std::string stamp = trim(read_file(g.build_dir + "/.pnl-built"));
+        if (!tsv.empty() && !stamp.empty()) g.pack_dir = pack;
+        g.state = g.pack_dir.empty() ? GameState::NeedsBuild : stamp == "s2 " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version) ? GameState::Ready : GameState::NeedsRebuild;
+        std::string icon = P.cache + "/icons/" + g.tid + ".png"; g.icon_path = is_file(icon) ? icon : "";
+        return;
+    }
     if (!tsv.empty()) {
         std::string romfs;
         for (auto &l : split(tsv, '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; if (c.size() >= 2 && c[0] == "romfs") romfs = c[1]; }
@@ -312,6 +384,9 @@ void refresh_build(Game &g) {
                 if (is_file(g.direct_manifest)) g.pack_dir = pack;
             } else if (k != std::string::npos && romfs.substr(0, k).find('/') == std::string::npos && is_file(nup)) { g.pack_dir = pack; g.nup = nup; }
         }
+    }
+    if (!g.cat && (g.cat = CAT.find(g.tid))) {   // an experimental profile made since the scan (Try it anyway)
+        g.version_supported = false; for (auto &b : g.cat->builds) if (b.second == g.version) g.version_supported = true;
     }
     if (!g.cat) g.state = GameState::Unsupported;
     else if (g.pack_dir.empty()) g.state = GameState::NeedsBuild;
@@ -362,9 +437,10 @@ void Library::rescan() {
         };
         for (auto &f : to_probe) {
             bool nup; game_ext(f, &nup);
-            if (nup) {
-                std::string out; run_capture({P.python, P.engine + "/pnl_tool.py", "probe-nup", f}, tool_env(), out);
-                ProbeLine pl{}; pl.kind = "nup";
+            bool dump = !f.empty() && f.back() == '/';
+            if (nup || dump) {
+                std::string out; run_capture({P.python, P.engine + "/pnl_tool.py", dump ? "probe-dump" : "probe-nup", dump ? f.substr(0, f.size() - 1) : f}, tool_env(), out);
+                ProbeLine pl{}; pl.kind = dump ? "dump" : "nup";
                 for (auto &l : split(out, '\n')) { size_t k = l.find(' '); if (k == std::string::npos) continue; std::string key = l.substr(0, k), v = l.substr(k + 1);
                     if (key == "title") pl.title = v; else if (key == "app") pl.app = v; else if (key == "version") pl.version = (uint32_t)atoi(v.c_str()); else if (key == "name") pl.name = v; }
                 found[f] = pl.app.empty() ? std::vector<ProbeLine>{} : std::vector<ProbeLine>{pl}; scan_done++;
@@ -387,6 +463,7 @@ void Library::rescan() {
             else if (pl.kind == "update") { GameFile u; u.path = f.first; u.version = pl.version; u.kind = "update"; u.size = f.second; g.updates.push_back(u); if (g.name.empty() && !pl.name.empty()) g.name = pl.name; }
             else if (pl.kind == "dlc") g.dlcs.push_back(f.first);
             else if (pl.kind == "nup") { if (g.base.empty() || !g.is_nup) { g.base = f.first; g.is_nup = true; g.version = pl.version; } if (g.name.empty()) g.name = pl.name; }
+            else if (pl.kind == "dump") { g.base = f.first.substr(0, f.first.size() - 1); g.is_nup = true; g.is_dump = true; g.version = pl.version; if (g.name.empty()) g.name = pl.name; }
         }
         // Installed packages survive removal of the original dump. Only read the
         // package named by a completed build, never loose files in a work tree.
@@ -493,10 +570,38 @@ std::vector<Game> Library::snapshot() { std::lock_guard<std::mutex> g(mu); retur
 std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     Game g = g0;
     std::string log = P.logs + "/build-" + g.tid + "-" + now_stamp() + ".log";
-    return start_job("Building " + g.name, log, {
-        [g, force](Job &j) {
+    bool experimental = !g.cat || g.cat->provisional;   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
+    return start_job((experimental ? "Trying " : "Building ") + g.name, log, {
+        [g, force, experimental](Job &j) {
+            if (g.cat && g.cat->s2) {   // a Switch 2 game: Cherry Native's packer (scripts/pack_android.py, as its Linux linux-pack.sh runs it) from the .nup or dump folder
+                std::string why;
+                j.set_phase("Preparing the Switch 2 packer");
+                if (!cherry_ok(&why)) { j.add_line("[RED] " + why); return 1; }
+                mkdirs(g.build_dir); unlink((g.build_dir + "/.pnl-built").c_str());
+                std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
+                long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
+                std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", g.base, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
+                auto env = tool_env();
+                env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                j.add_line("Switch 2 game: Cherry Native's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
+                j.set_phase("Rewriting the game's code");
+                int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                    std::string ll = lower(l);
+                    if (ll.find("shader") != std::string::npos || ll.find("translat") != std::string::npos) jj.set_phase("Translating shaders (the longest step)");
+                    else if (ll.find("rewrit") != std::string::npos || ll.find("patch_nso") != std::string::npos) jj.set_phase("Rewriting the game's code");
+                    else if (ll.find("done:") != std::string::npos) jj.set_phase("Finishing");
+                    unsigned d = 0, t = 0; char ph[128];
+                    if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                });
+                if (rc) return rc;
+                if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
+                write_file(g.build_dir + "/.pnl-built", "s2 " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version) + "\n");
+                j.set_phase("Ready to play"); j.progress = 1.f;
+                return 0;
+            }
             if (!engine_ok()) { j.add_line("[RED] the build engine is not ready: restart Peanuts Native"); return 1; }
             mkdirs(g.build_dir);
+            if (experimental) j.add_line("Experimental: Peanuts Native has no profile for this game, so one is guessed from its files on this handheld. It may not start or may not draw right: send the build log and the game's log.");
             std::vector<std::string> argv = {P.python, P.engine + "/peanuts/scripts/peanuts_build.py"};
             if (g.is_nup) argv.push_back(g.base);
             else {
@@ -506,7 +611,9 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 for (auto &d : g.dlcs) argv.push_back(d);
             }
             auto env = tool_env();
-            if (C.on("nsp_direct", false) && !g.is_nup) {
+            if (experimental) { mkdirs(provisional_dir()); env.push_back("PNL_NEW_PROFILE=" + provisional_dir()); env.push_back("PNL_GAME_NAME=" + g.name);
+                env.push_back("DM_NVN_SHDUMP_DIR=" + provisional_dir() + "/" + g.tid + ".shdump"); }   // the shaders saved in play (pnl_tool.py launch), for the build's split as for the profile's
+            if (C.on("nsp_direct", false) && !g.is_nup && !experimental) {   // (Try it anyway reads the game from its .nup)
                 // An XCI may contain its own update or DLC. Pass each container once.
                 std::vector<std::string> files;
                 bool eligible = true;
@@ -544,7 +651,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             // code mods (exefs / exefs_patches of the mods that are on): pack_android.py patches the modules before it rewrites them
             {
                 std::vector<std::string> modules;
-                for (auto &l : split(read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"), '\n')) if (l.rfind("modules\t", 0) == 0) modules = split(trim(l.substr(8)), ' ');
+                std::string ptsv = read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"); if (ptsv.empty()) ptsv = read_file(provisional_dir() + "/" + g.tid + "/game.tsv");
+                for (auto &l : split(ptsv, '\n')) if (l.rfind("modules\t", 0) == 0) modules = split(trim(l.substr(8)), ' ');
                 std::vector<std::string> extra;
                 for (auto &m : mods_of(g.tid)) {
                     if (!m.enabled || !m.code) continue;
@@ -581,6 +689,8 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             auto on_line = [](Job &jj, const std::string &l) {
                 // the steps peanuts_build.py and pack_android.py print, as phases for the screen
                 static const std::pair<const char *, const char *> marks[] = {
+                    {"provisional profile", "Making a profile for the game (experimental)"}, {"survey:", "Reading the game's files (experimental)"},
+                    {"full split", "Finding the game's shaders (the first try of a game: up to an hour)"},
                     {"building the importer", "Preparing the importer"}, {"import", "Importing your game files"}, {"nximport_cli", "Importing your game files"},
                     {"pack_android.py", "Rewriting the game's code"}, {"rewrit", "Rewriting the game's code"}, {"patch_nso", "Rewriting the game's code"},
                     {"shader", "Translating shaders (the longest step)"}, {"split", "Reading the game's shaders"}, {"translat", "Translating shaders (the longest step)"},
@@ -668,7 +778,51 @@ std::string latest_capture(const std::string &tid) {
     return best;
 }
 static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
+// A Switch 2 game: Cherry Native's engine for it (P.cherry_bin/nxhost_<title id>), started in its pack folder with the paths its Linux README names
+static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &error) {
+    std::string host = P.cherry_bin + "/nxhost_" + g.tid;
+    if (!is_file(host)) { error = "This release has no Switch 2 engine for " + g.tid + "."; return -1; }
+    if (g.pack_dir.empty()) { error = "This game is not built yet."; return -1; }
+    std::string out; std::vector<std::string> env; std::string save_id = g.tid;
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, g.base, P.data}, tool_env(), out);
+    for (auto &l : split(out, '\n')) {
+        if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
+        if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
+        if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
+    }
+    if (rc) { error = "The game could not be prepared (" + std::to_string(rc) + "): " + trim(out); return -1; }
+    std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
+    mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp); mkdirs(hm);
+    env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "HOME=" + hm,
+                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " cherry " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
+    std::string fw = P.data + "/firmware/fonts";
+    if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
+    { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
+      std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
+      if (drv != "system" && is_file(icd)) { env.push_back("VK_DRIVER_FILES=" + icd); env.push_back("VK_ICD_FILENAMES=" + icd); } }
+    // Cherry's Linux notes (linux/README.md): no swap on a 12 GB handheld: the texture cache held at 2300 MB; a cache prune that does not hold a frame for a second
+    { long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+      if (pages > 0 && psz > 0 && (double)pages * psz < 14.0 * 1073741824.0) env.push_back("DM_VK_IMG_LIMIT_MB=2300"); }
+    env.push_back("DM_VK_PRUNE_MS=3");
+    std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
+    if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
+    { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
+    for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
+    log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
+    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
+    std::string head = "Peanuts Native " + P.version + " (Switch 2: Cherry Native " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
+    for (auto &e : env) head += "  " + e + "\n";
+    if (write(fd, head.data(), head.size()) < 0) {}
+    if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
+    pid_t pid = spawn({"sh", "-c", "cd \"$1\" && exec \"$2\" \"$1\"", "sh", g.pack_dir, host}, e2, fd, true);
+    close(fd);
+    if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); return -1; }
+    return pid;
+}
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
+    if (g.cat && g.cat->s2) return play_start_s2(g, log_path, error);
     const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
     if (g.pack_dir.empty() || source.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;
@@ -724,16 +878,25 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Every game too (first found in Mystery Dungeon DX, then FINAL FANTASY RESONANCE: text and sprites scrambled, models bursting into spikes and flickering
     // the longer it ran): the texture pool reads off, and compute work (skinning, particles) not run beside the draws. "DM_VK_POOL_FB=1" / "DM_VK_CS_ASYNC=1"
     // in a game's extra environment turn them back on
-    if (!aw) { env.push_back("DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
-    // Every game: copies into a texture are not mirrored into its storage in the game's memory. On the Thor the mirror wrote over memory the game had moved on to
-    // using (FINAL FANTASY RESONANCE: its shader code changed under it, models broke and the render thread crashed; with it off, no shader code changed at all).
-    // "DM_VK_B2T_MIRROR=1" in a game's extra environment turns it back on (LEGO CITY UNDERCOVER moves its textures that way)
-    // Except The Legend of Zelda: Echoes of Wisdom (upstream's default, mirror on): its letters (NintendoWare Font's glyph cache) and some models went missing with it off,
-    // the cache texture being uploaded again from its storage each frame, which the copies had not reached. "DM_VK_B2T_MIRROR=0" in the game's extra environment turns it off
-    if (!aw) env.push_back(g.tid == "01008CF01BAAC000" ? "DM_VK_B2T_MIRROR=1" : "DM_VK_B2T_MIRROR=0");
+    // Rhythm Heaven Groove keeps the texture pool reads on (upstream's default, as it plays on Android): with them off, a texture its shaders read only through the pool
+    // is never made and reads as nothing (the Yum Bot game: no bot, words missing)
+    if (!aw) { env.push_back(g.tid == "0100D9F01D474000" ? "DM_VK_POOL_FB=1" : "DM_VK_POOL_FB=0"); env.push_back("DM_VK_CS_ASYNC=0"); }
+    // Copies into a texture are mirrored into its storage in the game's memory (upstream's default) in every game but FINAL FANTASY RESONANCE: on the Thor the mirror
+    // wrote over memory that game had moved on to using (its shader code changed under it, models broke and the render thread crashed). It was off for every game
+    // for a while, and three games then lost what the copies make: The Legend of Zelda: Echoes of Wisdom (letters of its glyph cache, some models), DRAGON BALL
+    // Xenoverse 2 (garbled text, no character models) and Rhythm Heaven Groove (the Yum Bot game drew nothing). "DM_VK_B2T_MIRROR=0" / "=1" in a game's extra environment
+    if (!aw) env.push_back(g.tid == "0100606026F12000" ? "DM_VK_B2T_MIRROR=0" : "DM_VK_B2T_MIRROR=1");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
+    // Rhythm Heaven Groove: an image the driver says it does not support is refused, not handed to it (the Yum Bot game crashed Turnip in tu_image_init at the
+    // start of its song). The engine logs every such image in every game; "PNL_IMG_GUARD=0" in the game's extra environment hands them over again
+    if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
+    // Rhythm Heaven Groove: a texture object carrying another texture's serial gets its own (the Yum Bot game drew the bot into a letter's texture: no bot, a word lost);
+    // "PNL_TEX_SERIAL_FIX=0" in the game's extra environment turns it off
+    if (g.tid == "0100D9F01D474000") env.push_back("PNL_TEX_SERIAL_FIX=1");
+    // Rhythm Heaven Groove, diagnostic for the Yum Bot game (no bot): each draw's targets and textures, what they stand for, from frame 1500 (the menus before it are shorter)
+    if (g.tid == "0100D9F01D474000") { env.push_back("DM_VK_TEX_PEEK=all"); env.push_back("DM_VK_LOG_FROM=1500"); env.push_back("DM_VK_LOG_LINES=4000"); }
     // FINAL FANTASY RESONANCE on the Thor: storage buffers that compute work writes count as GPU writes (DM_VK_SB_GW, the profile key sb_gw), so a draw does not read
     // them through a copy of the CPU's bytes taken before the dispatch wrote them; with the copy, models burst into huge stretched shapes (orange smears over the
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
@@ -754,6 +917,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
     // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
     if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
+    // DRAGON BALL Xenoverse 2 on the Thor: the first mission's models burst into huge stretched shapes over the screen, as above: DM_VK_SB_GW=1, and vertex fetches past
+    // a buffer read 0 as on the Switch (PNL_ROBUST_BUF). "DM_VK_SB_GW=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
+    if (!aw && g.tid == "010078D000F88000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("PNL_ROBUST_BUF=1"); }
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
@@ -805,6 +971,15 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     env.push_back("PNL_RUMBLE=" + C.game(g.tid, "rumble", "1"));
     env.push_back("PNL_QUIT_COMBO=" + C.get("quit_combo", "1"));
     env.push_back("PNL_FPS_SAVE=" + fps_file(g.tid));   // the in-game menu's cap pick, kept for the next start
+    // Peanuts Local (Game settings › Local play): the start lines upstream's app writes (android dev.peanuts.local.ArmedStart.lines). Host: the game's own
+    // local play makes the room; join: the host's room, by its room code or address. A DM_COOP line in the extra environment wins ("DM_COOP=off": none)
+    { std::string lm = C.game(g.tid, "local_play", "off"), jh; int jp = 0;
+      bool ok = lm == "host" || (lm == "join" && local_join_parse(C.game(g.tid, "local_join", ""), jh, jp));
+      if (ok) {
+          env.push_back(lm == "host" ? std::string("DM_COOP=auto") : "DM_COOP=join:" + jh + ":" + std::to_string(jp));
+          env.push_back("DM_COOP_DISCOVERY=0"); env.push_back("DM_UID=" + local_player_id()); env.push_back("DM_COOP_MODS=" + local_mods_value(g.tid));
+          env.push_back("DM_COOP_INTERNET=0"); env.push_back("DM_COOP_ROOM=");
+      } }
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
     log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
@@ -1221,3 +1396,123 @@ std::shared_ptr<Job> update_job(const UpdateInfo &u) {
 namespace pn {
 bool amiibo_on(const std::string &tid) { return C.game(tid, "amiibo", amiibo_fitting(tid).empty() ? "0" : "1") == "1"; }
 }
+
+// ---------- Peanuts Local ----------
+namespace pn {
+static const char LOCAL_B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+static const int LOCAL_PORT = 47600;
+static std::string local_b32(uint64_t v, int n) { std::string o((size_t)n, '0'); for (int i = n - 1; i >= 0; i--) { o[(size_t)i] = LOCAL_B32[v & 31]; v >>= 5; } return o; }
+std::string local_room_code(uint32_t ip, int port) {
+    std::string code;
+    if (ip >> 16 == 0xC0A8) code = "C" + local_b32(ip & 0xFFFF, 4);
+    else if (ip >> 20 == 0xAC1) code = "B" + local_b32(ip & 0xFFFFF, 4);
+    else if (ip >> 24 == 10) code = "A" + local_b32(ip & 0xFFFFFF, 5);
+    else code = "D" + local_b32(ip, 7);
+    return port == LOCAL_PORT ? code : code + local_b32((uint64_t)port, 4);
+}
+static int local_digit(char u) { for (int i = 0; i < 32; i++) if (LOCAL_B32[i] == u) return i; return -1; }
+static bool local_normalize(const std::string &in, std::string &out) {   // upper case without spaces and '-', I and L as 1, O as 0 (upstream's RoomCode.normalize)
+    out.clear();
+    for (char ch : in) {
+        if (ch == ' ' || ch == '-') continue;
+        char u = (char)toupper((unsigned char)ch);
+        if (u == 'I' || u == 'L') u = '1'; else if (u == 'O') u = '0';
+        if (local_digit(u) < 0) return false;
+        out += u;
+    }
+    return true;
+}
+static bool local_decode(const std::string &s, uint32_t &ip, int &port) {
+    if (s.empty()) return false;
+    int body; uint64_t max;
+    switch (s[0]) { case 'C': body = 4; max = 1ull << 16; break; case 'B': body = 4; max = 1ull << 20; break; case 'A': body = 5; max = 1ull << 24; break; case 'D': body = 7; max = 1ull << 32; break; default: return false; }
+    if ((int)s.size() != 1 + body && (int)s.size() != 1 + body + 4) return false;
+    auto value = [&](size_t a, size_t b) { uint64_t v = 0; for (size_t i = a; i < b; i++) v = v << 5 | (uint64_t)local_digit(s[i]); return v; };
+    uint64_t v = value(1, (size_t)(1 + body));
+    if (v >= max) return false;
+    ip = s[0] == 'C' ? 0xC0A80000u | (uint32_t)v : s[0] == 'B' ? 0xAC100000u | (uint32_t)v : s[0] == 'A' ? 0x0A000000u | (uint32_t)v : (uint32_t)v;
+    port = LOCAL_PORT;
+    if ((int)s.size() > 1 + body) { uint64_t p = value((size_t)(1 + body), s.size()); if (p < 1 || p > 65535) return false; port = (int)p; }
+    return true;
+}
+static int local_decimal(const std::string &s, size_t digits, int max) {
+    if (s.empty() || s.size() > digits) return -1;
+    int v = 0; for (char ch : s) { if (ch < '0' || ch > '9') return -1; v = v * 10 + (ch - '0'); }
+    return v > max ? -1 : v;
+}
+static bool local_address(const std::string &text, uint32_t &ip, int &port) {   // a.b.c.d with an optional :port
+    std::string s = trim(text); size_t colon = s.find(':');
+    auto parts = split(colon == std::string::npos ? s : s.substr(0, colon), '.');
+    if (parts.size() != 4) return false;
+    ip = 0; for (auto &p : parts) { int o = local_decimal(p, 3, 255); if (o < 0) return false; ip = ip << 8 | (uint32_t)o; }
+    port = colon == std::string::npos ? LOCAL_PORT : local_decimal(s.substr(colon + 1), 5, 65535);
+    return port >= 1;
+}
+static bool local_lan(uint32_t ip) { return ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 || ip >> 16 == 0xA9FE; }
+std::string local_join_error(const std::string &input) {
+    std::string t = trim(input); uint32_t ip = 0; int port = 0;
+    if (t.empty()) return "Type the host's room code or address.";
+    if (t.find('.') != std::string::npos) {
+        if (!local_address(t, ip, port) || ip >> 24 == 0 || ip >> 28 >= 14) return "That address is not complete. It looks like 192.168.x.y.";
+        return local_lan(ip) ? "" : "That address is on the internet, not on this Wi-Fi.";
+    }
+    std::string s;
+    if (!local_normalize(t, s)) return "That code has a letter codes don't use. Check it with the host.";
+    if (s.size() == 16) return "That's an online room code. Online play is not available.";
+    if (s.size() < 5 || s.size() > 12) return "Room codes have 5 to 12 characters.";
+    if (!local_decode(s, ip, port)) return "That isn't a room code. Check it with the host.";
+    return local_lan(ip) ? "" : "That address is on the internet, not on this Wi-Fi.";
+}
+bool local_join_parse(const std::string &input, std::string &host, int &port) {
+    if (!local_join_error(input).empty()) return false;
+    std::string t = trim(input), s; uint32_t ip = 0;
+    bool ok = t.find('.') != std::string::npos ? local_address(t, ip, port) : (local_normalize(t, s) && local_decode(s, ip, port));
+    if (!ok) return false;
+    char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); host = b;
+    return true;
+}
+std::vector<uint32_t> local_lan_ipv4s() {
+    std::vector<uint32_t> wifi, other;
+    struct ifaddrs *ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) return {};
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        uint32_t ip = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        if (!local_lan(ip) || ip >> 24 == 127) continue;
+        std::string n = i->ifa_name ? i->ifa_name : "";
+        auto &v = n.rfind("wl", 0) == 0 ? wifi : other;   // wlan0, wlp1s0: the Wi-Fi first
+        if (std::find(v.begin(), v.end(), ip) == v.end()) v.push_back(ip);
+    }
+    freeifaddrs(ifs);
+    wifi.insert(wifi.end(), other.begin(), other.end());
+    return wifi;
+}
+std::string local_player_id() {
+    auto valid = [](const std::string &s) {
+        if (s.size() != 32 || s == "78626c000000000153574e4154495645" || s == std::string(32, '0')) return false;   // the first user's fixed Uid, every device's
+        for (char ch : s) if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return false;
+        return true; };
+    std::string id = C.get("local_player_id");
+    if (valid(id)) return id;
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned char b[16] = {0}; bool got = false;
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { got = read(fd, b, sizeof b) == (ssize_t)sizeof b; close(fd); }
+        if (!got) { srand((unsigned)time(nullptr) ^ ((unsigned)getpid() << 8) ^ (unsigned)tries); for (auto &x : b) x = (unsigned char)(rand() & 255); }
+        char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]);
+        id = h;
+        if (valid(id)) { C.set("local_player_id", id); return id; }
+    }
+    return "5045414e5554534c494e555800000001";
+}
+std::string local_mods_value(const std::string &tid) {
+    std::vector<std::string> on;
+    for (auto &m : mods_of(tid)) if (m.enabled && (m.romfs || m.code)) on.push_back(m.name);
+    if (on.empty()) return "0000000000000000";   // upstream's value for a start without mods (ModsFingerprint.NONE)
+    std::sort(on.begin(), on.end());
+    uint64_t h = 1469598103934665603ull;   // FNV-1a of the names: devices with the same mods on agree, one with others is turned away at the join
+    for (auto &n : on) { for (unsigned char ch : n) { h ^= ch; h *= 1099511628211ull; } h ^= 0xff; h *= 1099511628211ull; }
+    if (!h) h = 1;
+    char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)h); return b;
+}
+}  // namespace pn

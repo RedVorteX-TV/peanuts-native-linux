@@ -14,7 +14,11 @@
 #include "pnl.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <math.h>
+#include <time.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -97,6 +101,7 @@ static void *host_thread(void *p) {
 #define MAXPAD 8
 static struct { SDL_Gamepad *gp; SDL_JoystickID id; int has_accel, has_gyro, rumble; float acc[3]; int have_acc; Uint32 held; Uint64 combo_since; Uint32 pend; Uint64 pend_since; Uint64 menu_since; int stick_dir; } g_pads[MAXPAD];
 static int g_labelled;   // 1 = PNL_LAYOUT=xbox
+static _Atomic int g_builtin = -1;   // the SDL id of the handheld's own controls, whose player the Thor's IMU drives (deck_imu_thread)
 static int pad_slot(SDL_JoystickID id) { for (int i = 0; i < MAXPAD; i++) if (g_pads[i].gp && g_pads[i].id == id) return i; return -1; }
 static int button_key(SDL_GamepadButton b) {
     switch (b) {
@@ -139,10 +144,14 @@ static void pad_add(SDL_JoystickID id) {
     SDL_PropertiesID pr = SDL_GetGamepadProperties(gp);
     g_pads[s].rumble = env_int("PNL_RUMBLE", 1) && SDL_GetBooleanProperty(pr, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     if (player >= 0) nxhost_rumble_route(player, g_pads[s].rumble);
-    note("controller: %s → player %d%s%s%s", name ? name : "?", player + 1, g_pads[s].has_gyro ? ", motion" : "", g_pads[s].rumble ? ", rumble" : "", pad_labelled(gp) ? ", by labels" : "");
+    int expected = -1;   // the handheld's own controls: the first Valve pad without motion of its own (Steam Input's pad, or InputPlumber's 28de:11ff), driven by the Thor's IMU (deck_imu_thread)
+    if (SDL_GetGamepadVendor(gp) == 0x28de && !g_pads[s].has_gyro) atomic_compare_exchange_strong(&g_builtin, &expected, (int)id);
+    note("controller: %s → player %d%s%s%s%s", name ? name : "?", player + 1, g_pads[s].has_gyro ? ", motion" : "", g_pads[s].rumble ? ", rumble" : "", pad_labelled(gp) ? ", by labels" : "",
+         atomic_load(&g_builtin) == (int)id ? ", the handheld's motion sensor" : "");
 }
 static void pad_remove(SDL_JoystickID id) {
     int s = pad_slot(id); if (s < 0) return;
+    int was = (int)id; atomic_compare_exchange_strong(&g_builtin, &was, -1);
     nxhost_input_device_removed((int)id);
     SDL_CloseGamepad(g_pads[s].gp); memset(&g_pads[s], 0, sizeof g_pads[s]);
 }
@@ -185,6 +194,78 @@ static void pad_sensor(SDL_JoystickID id, int sensor, const float d[3]) {
     if (sensor == SDL_SENSOR_ACCEL) { memcpy(g_pads[s].acc, d, sizeof g_pads[s].acc); g_pads[s].have_acc = 1; return; }
     if (sensor == SDL_SENSOR_GYRO && g_pads[s].have_acc) nxhost_input_motion((int)id, g_pads[s].acc, d);   // m/s² and rad/s, Android's frame and units
 }
+// ---- The handheld's motion sensor (from Sparus42/peanuts-native's Linux host, input_sdl.c) ----
+// On ArmadaOS InputPlumber reads the AYN Thor's IMU and puts it, mount matrix and calibration applied, into a Steam Deck-format HID device of its own (28de:12f0, a hidraw node
+// the user may read) for Steam Input; the pad SDL sees carries no motion. This thread reads that hidraw alongside Steam (hidraw gives each reader every report) and feeds the
+// accelerometer and gyroscope to the handheld's pad. Deck report 0x09: int16 accelerometer x, y, z at bytes 24, 26, 28 (16384 = 1 G), gyroscope at 30, 32, 34 (32768 = 2000 deg/s),
+// already in Android's controller frame (x right, y to the top edge, z out of the face). PNL_GYRO=0 or PNL_DECK_IMU=0 leaves it off; PNL_DECK_IMU=<path> names the hidraw node.
+// In console mode (docked) player 1 is a Pro Controller, which games read as held level (left / right is a turn about its z), while the Thor is held upright: the frame is
+// turned about x by the smoothed gravity's tilt, so the game sees a level controller. PNL_MOTION_LEVEL=0 leaves that off
+__attribute__((weak)) int dm_opmode(void);
+static int deck_hidraw(char *path, size_t n) {   // the first hidraw whose HID_ID is Valve's 12f0 (InputPlumber's) or 1205 (a Deck's own)
+    DIR *d = opendir("/sys/class/hidraw"); if (!d) return 0;
+    int found = 0;
+    for (struct dirent *e; !found && (e = readdir(d));) {
+        if (strncmp(e->d_name, "hidraw", 6)) continue;
+        char u[300], line[256]; snprintf(u, sizeof u, "/sys/class/hidraw/%s/device/uevent", e->d_name);
+        FILE *f = fopen(u, "r"); if (!f) continue;
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "HID_ID=", 7) && (strcasestr(line, ":000028DE:000012F0") || strcasestr(line, ":000028DE:00001205"))) { found = 1; snprintf(path, n, "/dev/%s", e->d_name); }
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+#define LEVEL_TAU_S 1.5f
+typedef struct { float y, z; int on; } level_state;
+static void level_apply(level_state *l, float acc[3], float gyro[3], float dt) {
+    if (!l->on) { l->y = acc[1]; l->z = acc[2]; l->on = 1; }
+    else { float k = dt > 0 ? fminf(1.f, dt / LEVEL_TAU_S) : 0; l->y += k * (acc[1] - l->y); l->z += k * (acc[2] - l->z); }
+    float n = sqrtf(l->y * l->y + l->z * l->z); if (n < 1.f) return;   // gravity along x (on its side): no tilt to take off
+    float c = l->z / n, s = l->y / n;   // the rotation about x that takes the smoothed up direction (0, y, z) to (0, 0, n)
+    float ay = acc[1] * c - acc[2] * s, az = acc[1] * s + acc[2] * c; acc[1] = ay; acc[2] = az;
+    float gy = gyro[1] * c - gyro[2] * s, gz = gyro[1] * s + gyro[2] * c; gyro[1] = gy; gyro[2] = gz;
+}
+static int level_wanted(void) { return env_int("PNL_MOTION_LEVEL", 1) && dm_opmode && dm_opmode() != 0; }
+static void *deck_imu_thread(void *arg) {
+    (void)arg;
+    const char *e = getenv("PNL_DECK_IMU"); char path[64]; int logged_none = 0;
+    for (;;) {
+        int have = e && *e == '/' ? (snprintf(path, sizeof path, "%s", e), 1) : deck_hidraw(path, sizeof path);
+        int fd = have ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+        if (fd < 0) {
+            if (!logged_none++) note("no Steam Deck-format motion sensor (%s%s%s): the handheld's gyroscope is not read", have ? path : "no Valve hidraw", have ? ": " : "", have ? strerror(errno) : "");
+            sleep(2); continue;
+        }
+        note("the handheld's gyroscope and accelerometer from %s (InputPlumber's Steam Deck-format device)", path); logged_none = 0;
+        uint8_t r[64]; ssize_t n; int first = 0, lv_mode = -1; level_state lv = {0}; uint64_t last_ns = 0;
+        while ((n = read(fd, r, sizeof r)) > 0) {
+            if (n < 36 || r[0] != 1 || r[2] != 9) continue;   // the Deck state report only
+            int dev = atomic_load(&g_builtin); if (dev < 0) continue;
+            float acc[3], gyro[3];
+            for (int i = 0; i < 3; i++) {
+                int16_t a = (int16_t)(r[24 + 2 * i] | r[25 + 2 * i] << 8), w = (int16_t)(r[30 + 2 * i] | r[31 + 2 * i] << 8);
+                acc[i] = a / 16384.f * 9.80665f; gyro[i] = w / 32768.f * 2000.f * 3.14159265f / 180.f;
+            }
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            int lw = level_wanted();   // the mode can change while the game runs (the in-game menu's Console mode)
+            if (lw != lv_mode) { lv_mode = lw; lv.on = 0; note("the handheld's motion %s", lw ? "as a controller held flat (docked: its tilt taken off)" : "in its own frame"); }
+            if (lw) level_apply(&lv, acc, gyro, last_ns ? (float)((double)(now - last_ns) / 1e9) : 0);
+            last_ns = now;
+            if (!first++) note("the handheld's motion drives controller %d (player %d)", dev, nxhost_input_device_player(dev) + 1);
+            if (!nxhost_input_motion(dev, acc, gyro)) { close(fd); note("motion is off in the host: the handheld's sensor is not read"); return NULL; }
+        }
+        close(fd);
+        note("%s stopped (%s): looking for it again", path, n < 0 ? strerror(errno) : "end of file");
+        sleep(2);
+    }
+    return NULL;
+}
+static void deck_imu_start(void) {
+    const char *e = getenv("PNL_DECK_IMU"); if (!env_int("PNL_GYRO", 1) || (e && !strcmp(e, "0"))) return;
+    pthread_t t; if (!pthread_create(&t, NULL, deck_imu_thread, NULL)) pthread_detach(t);
+}
+
 static void rumble(void *ctx, int player, float intensity, float sharpness) {
     (void)ctx;
     for (int i = 0; i < MAXPAD; i++) if (g_pads[i].gp && g_pads[i].rumble && nxhost_input_device_player((int)g_pads[i].id) == player) {
@@ -350,6 +431,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) { note("[RED] SDL does not start: %s", SDL_GetError()); return 4; }
+    deck_imu_start();
     audio_devices_init();   // the outputs SDL has now, to compare with after a report (audio_devices_tick)
     if (!SDL_Vulkan_LoadLibrary(NULL)) { note("[RED] no Vulkan driver: %s", SDL_GetError()); return 5; }
 

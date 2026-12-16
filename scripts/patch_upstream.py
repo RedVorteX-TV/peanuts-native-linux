@@ -375,8 +375,8 @@ EDITS = [
      'void vka_tex_writeback(VkCommandBuffer cb) {\n',
      '#ifdef PEANUTS_LINUX\n// PNL (scripts/patch_upstream.py): the GPU\'s writes of copied-back textures into guest memory (a linear texture\'s vkCmdCopyImageToBuffer, a block-linear one\'s packing\n// compute pass) are not in the GPU-write log (vka_tex_gw_*), and the CPU\'s page protections do not see them. FINAL FANTASY RESONANCE: shader code in a live pool\n// changed with no CPU write, pool event or logged GPU write over it, next to "texture serial ... 960x540: the CPU wrote it after its copy-back". A ring of the last\n// copy-backs, dumped over the range when shader code changes (hle_nvn.c nvn_prog_rekey)\ntypedef struct { uint64_t serial, lo, hi, frame, fence; const void *pool; uint64_t pgen, live; uint32_t w, h, fmt; int kind; } pnl_wbe;\nenum { PNL_NWB = 4096 };\nstatic pnl_wbe g_pnl_wb[PNL_NWB]; static _Atomic uint64_t g_pnl_nwb;\nstatic void pnl_wb_note(const vka_img *im, uint64_t bytes, int kind) {\n    uint64_t k = atomic_fetch_add(&g_pnl_nwb, 1); pnl_wbe *e = &g_pnl_wb[k % PNL_NWB];\n    e->serial = im->serial; e->lo = (uint64_t)(uintptr_t)im->mem; e->hi = e->lo + bytes; e->frame = vka_frame(); e->fence = vka_fence_last();\n    e->pool = im->pool; e->pgen = im->pgen; e->live = im->pool ? nvn_pool_live(im->pool, NULL, NULL) : 0; e->w = im->w; e->h = im->h; e->fmt = im->d.format; e->kind = kind;\n}\nvoid pnl_wb_dump(uint64_t lo, uint64_t hi) {\n    uint64_t n = atomic_load(&g_pnl_nwb), m = n < PNL_NWB ? n : PNL_NWB; int shown = 0;\n    fprintf(stderr, "[dm]   (%llu copy-backs so far; the replay is at frame %llu)\\n", (unsigned long long)n, (unsigned long long)vka_frame());\n    for (uint64_t i = 0; i < m && shown < 12; i++) {\n        const pnl_wbe *e = &g_pnl_wb[(n - 1 - i) % PNL_NWB];\n        if (e->hi <= lo || e->lo >= hi) continue;\n        shown++;\n        fprintf(stderr, "[dm]   %s copy-back of texture serial %llu %ux%u format %#x into %#llx+%#llx at frame %llu (fence %llu): its pool %p gen %llu, live gen then %llu%s\\n",\n                e->kind ? "block-linear" : "linear", (unsigned long long)e->serial, e->w, e->h, e->fmt, (unsigned long long)e->lo, (unsigned long long)(e->hi - e->lo),\n                (unsigned long long)e->frame, (unsigned long long)e->fence, e->pool, (unsigned long long)e->pgen, (unsigned long long)e->live,\n                e->pgen && e->live != e->pgen ? " (ITS POOL WAS GONE)" : "");\n    }\n    if (!shown) fprintf(stderr, "[dm]   none in the last %llu\\n", (unsigned long long)m);\n}\n#endif\n' + 'void vka_tex_writeback(VkCommandBuffer cb) {\n'),
     ('dm/gfx/vk_android/vka_tex.c',
-     '        vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);\n',
-     '        vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);\n#ifdef PEANUTS_LINUX\n        pnl_wb_note(im, (uint64_t)row * (h - 1) + (uint64_t)im->w * bpb, 0);   // PNL (above)\n#endif\n'),
+     '        for (int k = 0; k < nrun; k++) vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, cbuf[k], 1, &cs[k]);\n',
+     '        for (int k = 0; k < nrun; k++) vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, cbuf[k], 1, &cs[k]);\n#ifdef PEANUTS_LINUX\n        pnl_wb_note(im, (uint64_t)row * (h - 1) + (uint64_t)im->w * bpb, 0);   // PNL (above)\n#endif\n'),
     ('dm/gfx/vk_android/vka_tex.c',
      '            if (tiled_wb_record(cb, im, im->tiled_wb_levels)) any = 0;',
      '#ifdef PEANUTS_LINUX\n            pnl_wb_note(im, im->m.size, 1);   // PNL (above)\n#endif\n            if (tiled_wb_record(cb, im, im->tiled_wb_levels)) any = 0;'),
@@ -639,6 +639,221 @@ def pc_decode_extra(root):
                      f'decode\toodle\tPNL: {why}\n', encoding='utf-8')
         n += 1
     if n: print(f'wrote pc_build.tsv for {n} game(s) (Oodle decode)')
+# A code mod's patch into a module's bss (Pokémon Legends: Z-A's Dynamic 60 FPS mod writes past its main's data): Eden and Atmosphère patch the module's whole memory,
+# bss included, so such a mod works there; the builder refused it ("past the ...-byte limit"). The image may now grow into bss, and the patched NSO's data
+# segment grows over what was written while bss shrinks by as much: the module's memory keeps its size and every address. A record past bss is still refused
+EDITS += [
+    ('dm/tools/patch_ips.py',
+     'def apply_patches(image, patch_paths):\n',
+     'def apply_patches(image, patch_paths, bss=0):   # PNL: bss, the module\'s bss size: a patch may write into it (Eden, Atmosphère)\n'),
+    ('dm/tools/patch_ips.py',
+     '            out = ips.apply(out, data, max_size=len(image), header=ips.NSO_HEADER)\n',
+     '            out = ips.apply(out, data, max_size=len(image) + bss, header=ips.NSO_HEADER)   # PNL: into bss too\n'),
+    ('dm/tools/patch_ips.py',
+     "    struct.pack_into('<I', hdr, 0x3c, mod.bss)\n    body = b''\n    for i, (mo, sz) in enumerate(mod.segments):\n",
+     "    segs, bss = list(mod.segments), mod.bss\n"
+     "    dmo, dsz = segs[2]\n"
+     "    if len(image) > dmo + dsz:   # PNL: a patch wrote into bss: the data segment takes those bytes, bss shrinks by as much (the module's memory stays the same)\n"
+     "        extra = len(image) - (dmo + dsz)\n"
+     "        if extra > bss: raise ips.Error(f'the patched image reaches {extra:#x} bytes past the data segment, more than the module\\'s bss ({bss:#x})')\n"
+     "        segs[2] = (dmo, dsz + extra); bss -= extra\n"
+     "    struct.pack_into('<I', hdr, 0x3c, bss)\n    body = b''\n    for i, (mo, sz) in enumerate(segs):\n"),
+    ('dm/tools/patch_ips.py',
+     '        image = apply_patches(mod.image, paths)\n',
+     '        image = apply_patches(mod.image, paths, mod.bss)   # PNL: into bss too\n'),
+    ('scripts/pack_android.py',
+     '        image = patch_ips.apply_patches(mod.image, paths)\n',
+     '        image = patch_ips.apply_patches(mod.image, paths, mod.bss)   # PNL: a patch into bss (Eden, Atmosphère)\n'),
+]
+
+# A damaged DLC file no longer stops the build (DRAGON BALL Xenoverse 2 with an 83-file DLC pack, one of them with a RomFS that fails its checksum): the import is
+# run again without each DLC file the importer names as damaged, and the build says which were left out. PNL_SKIP_BAD_DLC=0 stops on it as before
+EDITS += [
+    ('peanuts/scripts/peanuts_build.py',
+     "    cmd = [str(importer), '--keys', str(keys), 'nup', str(tmp), plan.app.lower(), str(plan.base_file)]\n"
+     "    if plan.update_file: cmd.append(str(plan.update_file))\n"
+     "    cmd += [str(f) for f in plan.dlc_files]\n"
+     "    say(f'importing into {nup}')\n"
+     "    ok = False\n"
+     "    try:\n"
+     "        rc, _ = run(cmd, dry, 'nup')\n"
+     "        if rc: die(f'nup failed (exit code {rc})')\n",
+     "    dlc = list(plan.dlc_files)   # PNL: less each damaged one the importer names\n"
+     "    say(f'importing into {nup}')\n"
+     "    ok = False\n"
+     "    try:\n"
+     "        while True:\n"
+     "            cmd = [str(importer), '--keys', str(keys), 'nup', str(tmp), plan.app.lower(), str(plan.base_file)]\n"
+     "            if plan.update_file: cmd.append(str(plan.update_file))\n"
+     "            cmd += [str(f) for f in dlc]\n"
+     "            if dry or not dlc or os.environ.get('PNL_SKIP_BAD_DLC') == '0':\n"
+     "                rc, _ = run(cmd, dry, 'nup')\n"
+     "                if rc: die(f'nup failed (exit code {rc})')\n"
+     "                break\n"
+     "            print('+ ' + shown(cmd), flush=True)\n"
+     "            tail = ''\n"
+     "            try:\n"
+     "                pr = subprocess.Popen(cmd, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+     "                for chunk in iter(lambda: pr.stdout.read1(65536), b''):\n"
+     "                    t = chunk.decode('utf-8', 'replace'); sys.stdout.write(t); sys.stdout.flush(); tail = (tail + t)[-65536:]\n"
+     "                rc = pr.wait()\n"
+     "            except OSError as e: die(f'nup: cannot run {cmd[0]}: {e}')\n"
+     "            if not rc: break\n"
+     "            bad = [f for f in dlc if any(Path(f).name + ': the DLC ' in l and ' is damaged' in l for l in tail.splitlines())]\n"
+     "            if not bad: die(f'nup failed (exit code {rc})')\n"
+     "            for f in bad:\n"
+     "                say(f'[RED] left out the damaged DLC {Path(f).name} (it fails its checksum: download it again to have it); importing the rest again')\n"
+     "                dlc.remove(f)\n"
+     "            Path(str(tmp)).unlink(missing_ok=True)\n"),
+]
+
+# Try it anyway (the launcher's experimental build of a game Peanuts Native has no profile for): PNL_NEW_PROFILE=<profiles folder>. The profile check lets the
+# game through, and once the .nup is there pnl_tool.py new-profile writes a provisional profile into that folder (DM_GAMES_DIR), which the pack then uses.
+# A profile in DM_GAMES_DIR also counts for the check (a game tried before)
+EDITS += [
+    ('peanuts/scripts/peanuts_build.py',
+     "def check_profile(app, version, any_version):\n    tsv = REPO / 'dm' / 'games' / app / 'game.tsv'\n    if not tsv.is_file(): die(f'no profile for {app} in dm/games: the pack cannot be made')\n",
+     "def check_profile(app, version, any_version):\n    tsv = REPO / 'dm' / 'games' / app / 'game.tsv'\n"
+     "    if not tsv.is_file():   # PNL: a provisional profile (DM_GAMES_DIR), or one made after the import (PNL_NEW_PROFILE)\n"
+     "        tsv = next((Path(d) / app / 'game.tsv' for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and (Path(d) / app / 'game.tsv').is_file()), tsv)\n"
+     "    if not tsv.is_file() and os.environ.get('PNL_NEW_PROFILE'): say(f'no profile for {app}: a provisional one is made from the game files after the import'); return\n"
+     "    if not tsv.is_file(): die(f'no profile for {app} in dm/games: the pack cannot be made')\n"),
+    ('peanuts/scripts/peanuts_build.py',
+     "    if 'DM_UE_DECODE' in pc:   # the folder the split decodes the Unreal archives into",
+     "    if os.environ.get('PNL_NEW_PROFILE') and not args.dry_run and nup and app:   # PNL: Try it anyway: the provisional profile from the .nup (pnl_tool.py new-profile)\n"
+     "        rc = subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'new-profile', str(nup), app, os.environ['PNL_NEW_PROFILE'], os.environ.get('PNL_GAME_NAME', '')], env=ENV)\n"
+     "        if rc: die(f'the provisional profile was not made (exit code {rc})')\n"
+     "    if 'DM_UE_DECODE' in pc:   # the folder the split decodes the Unreal archives into"),
+    # after the pack: the experimental profile's mem_used from the rewritten modules (pnl_tool.py after-pack), which the launcher's runtime profile reads at each start
+    ('peanuts/scripts/peanuts_build.py',
+     "    timings['pack'] = time.monotonic() - t\n",
+     "    timings['pack'] = time.monotonic() - t\n"
+     "    if os.environ.get('PNL_NEW_PROFILE') and not args.dry_run:   # PNL: Try it anyway\n"
+     "        for pid, pack_dir in packs:\n"
+     "            if pid: subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'after-pack', str(pack_dir), pid, os.environ['PNL_NEW_PROFILE']], env=ENV)\n"),
+]
+
+# DRAGON BALL Xenoverse 2 aborts at its title screen (nn::diag abort, Result 0x2a2, main+0x93a188) when nn::friends::UserPresence::Initialize or Commit fails: it
+# checks both. A console offline still takes a presence (it is kept until the next connection), so the offline host takes it too and sends it nowhere, as
+# dm/peanuts/net/pn_friends.c does online. SetDescription likewise. No game was seen to need the failure
+EDITS += [
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence unavailable (cut)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence kept, sent nowhere (PNL)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_OK; }'),
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence unavailable (cut)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence kept, sent nowhere (PNL)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_OK; }'),
+    ('dm/host/hle_friends.c',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence unavailable (cut)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_FAIL; }',
+     'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence kept, sent nowhere (PNL)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_OK; }'),
+]
+
+
+# DM_NVN_SHDUMP saves each missing shader once: a program with a missing key is not kept on Linux (PNL rekey above), so its next draws come here again and
+# would write the same two files at every draw. pnl_tool.py launch sets DM_NVN_SHDUMP for an experimental profile (Try it anyway)
+EDITS += [
+    ('dm/gfx/vk_android/vka_shader.c',
+     'static int mem_read(uint64_t addr, void *out, size_t n) {',
+     '#ifdef PEANUTS_LINUX   // PNL: a key saved once (DM_NVN_SHDUMP): 1 the first time; 0 after, or when the table is full\n'
+     'static int pnl_dump_once(uint64_t key) {\n'
+     '    static _Atomic uint64_t seen[16384];\n'
+     '    if (!key) key = 1;\n'
+     '    for (unsigned i = (unsigned)(key ^ key >> 29) & 16383, n = 0; n < 16384; i = (i + 1) & 16383, n++) {\n'
+     '        uint64_t z = 0;\n'
+     '        if (atomic_compare_exchange_strong(&seen[i], &z, key)) return 1;\n'
+     '        if (z == key) return 0;\n'
+     '    }\n'
+     '    return 0;\n'
+     '}\n'
+     '#endif\n'
+     'static int mem_read(uint64_t addr, void *out, size_t n) {'),
+    ('dm/gfx/vk_android/vka_shader.c',
+     'if (shd && p->sd[i].control) {',
+     'if (shd && p->sd[i].control\n#ifdef PEANUTS_LINUX\n                && pnl_dump_once(key)   // (PNL)\n#endif\n                ) {'),
+]
+
+
+# A shader package split before the profile's map gained shaders (Try it anyway: the shaders saved in play, pnl_tool.py new-profile) is split again, not
+# reused: vk_android_build.py stops on keys the package lacks ("91 of the 4054 shaders to build are not in the package", Xenoverse 2). Only the work folder's
+# own package, and only for keys not listed as another build's (_absent.tsv)
+EDITS += [
+    ('scripts/pack_android.py',
+     "        if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet",
+     "        if pkg.is_dir() and not a.shader_pkg and (g.dir / 'shader_map.tsv').is_file() and pkg.with_name('shader_map.tsv').is_file():   # PNL\n"
+     "            gone = map_keys(g.dir / 'shader_map.tsv') - map_keys(pkg.with_name('shader_map.tsv'))\n"
+     "            if gone and (pkg / '_absent.tsv').is_file(): gone -= set((pkg / '_absent.tsv').read_text().split())\n"
+     "            if gone:\n"
+     "                print(f'shaders: the profile has {len(gone)} shaders the saved package {pkg} lacks: splitting again', flush=True)\n"
+     "                shutil.rmtree(pkg, ignore_errors=True)\n"
+     "        if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet"),
+]
+
+
+# Image creation through a PNL wrapper: a ring of the last create infos for the crash report, and the driver's own support query before each one (Rhythm Heaven
+# Groove's Yum Bot game: Turnip crashed in tu_image_init). PNL_IMG_GUARD=1 refuses what the driver says it does not support
+EDITS += [
+    ('dm/gfx/vk_android/vka_dev.c', '#include "vka_auto.h"\n', '#include "vka_auto.h"\n#ifdef PEANUTS_LINUX\n// PNL: every vkCreateImage goes through here (scripts/patch_upstream.py). Rhythm Heaven Groove\'s Yum Bot game crashed the Thor\'s Turnip (Mesa 27.0-devel) inside\n// tu_image_init, at the start of the song, on a create info the driver cannot take. The image\'s description is kept in a ring (pnl_img_dump prints it at a\n// crash), one the driver says it does not support (vkGetPhysicalDeviceImageFormatProperties, the view formats of a VkImageFormatListCreateInfo) is logged,\n// and with PNL_IMG_GUARD=1 refused with VK_ERROR_FORMAT_NOT_SUPPORTED instead of handed to the driver\ntypedef struct { uint32_t fmt, type, tiling, usage, flags, w, h, d, mips, layers, samples, nview, view[6]; } pnl_img_rec;\nstatic pnl_img_rec g_pnl_img[8]; static _Atomic unsigned g_pnl_img_n;\nstatic PFN_vkCreateImage g_pnl_img_real;\nvoid pnl_img_dump(void) {\n    unsigned n = atomic_load(&g_pnl_img_n);\n    if (!n) return;\n    fprintf(stderr, "[dm] PNL: the last %u images asked of the driver, newest last:\\n", n < 8 ? n : 8);\n    for (unsigned i = n < 8 ? 0 : n - 8; i < n; i++) { const pnl_img_rec *r = &g_pnl_img[i & 7];\n        fprintf(stderr, "[dm]   #%u VkFormat %u type %u tiling %u usage %#x flags %#x %ux%ux%u mips %u layers %u samples %u views", i, r->fmt, r->type, r->tiling, r->usage, r->flags, r->w, r->h, r->d, r->mips, r->layers, r->samples);\n        for (uint32_t k = 0; k < r->nview && k < 6; k++) fprintf(stderr, " %u", r->view[k]);\n        fprintf(stderr, r->nview ? " (%u)\\n" : " none\\n", r->nview); }\n}\nstatic VKAPI_ATTR VkResult VKAPI_CALL pnl_img_create(VkDevice dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *al, VkImage *out) {\n    if (!ci) return g_pnl_img_real(dev, ci, al, out);\n    const VkImageFormatListCreateInfo *fl = NULL;\n    for (const VkBaseInStructure *b = ci->pNext; b; b = b->pNext) if (b->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) fl = (const VkImageFormatListCreateInfo *)b;\n    unsigned slot = atomic_fetch_add(&g_pnl_img_n, 1) & 7; pnl_img_rec *r = &g_pnl_img[slot];\n    *r = (pnl_img_rec){ci->format, ci->imageType, ci->tiling, ci->usage, ci->flags, ci->extent.width, ci->extent.height, ci->extent.depth, ci->mipLevels, ci->arrayLayers, ci->samples, fl ? fl->viewFormatCount : 0, {0}};\n    for (uint32_t k = 0; fl && k < fl->viewFormatCount && k < 6; k++) r->view[k] = fl->pViewFormats ? fl->pViewFormats[k] : 0xffffffffu;\n    char why[160] = "";\n    if (ci->tiling == VK_IMAGE_TILING_OPTIMAL || ci->tiling == VK_IMAGE_TILING_LINEAR) {\n        VkImageFormatProperties p; VkResult q = VK_SUCCESS;\n        if (!(ci->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))   // (with it the image\'s own format need not take every usage)\n            q = vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, ci->format, ci->imageType, ci->tiling, ci->usage, ci->flags, &p);\n        if (ci->format == VK_FORMAT_UNDEFINED) snprintf(why, sizeof why, "format UNDEFINED");\n        else if (q) snprintf(why, sizeof why, "the driver does not support format, usage and flags together (%d)", q);\n        else if (!(ci->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && (ci->extent.width > p.maxExtent.width || ci->extent.height > p.maxExtent.height || ci->extent.depth > p.maxExtent.depth ||\n                 ci->mipLevels > p.maxMipLevels || ci->arrayLayers > p.maxArrayLayers || !(ci->samples & p.sampleCounts)))\n            snprintf(why, sizeof why, "past the driver\'s limits (max %ux%ux%u, %u levels, %u layers, samples %#x)", p.maxExtent.width, p.maxExtent.height, p.maxExtent.depth, p.maxMipLevels, p.maxArrayLayers, p.sampleCounts);\n        for (uint32_t k = 0; !why[0] && fl && k < fl->viewFormatCount; k++) {\n            VkFormat vf = fl->pViewFormats ? fl->pViewFormats[k] : VK_FORMAT_UNDEFINED; VkFormatProperties fp = {0};\n            if (vf != VK_FORMAT_UNDEFINED) vk.vkGetPhysicalDeviceFormatProperties(V.pd, vf, &fp);\n            if (vf == VK_FORMAT_UNDEFINED || !(fp.optimalTilingFeatures | fp.linearTilingFeatures)) snprintf(why, sizeof why, "view format %u of the format list is not one the driver knows", (unsigned)vf);\n        }\n    }\n    if (why[0]) {\n        static _Atomic int nl; int guard = VKA_ENV("PNL_IMG_GUARD", 0) != 0;\n        if (atomic_fetch_add(&nl, 1) < 24) VRED("PNL: image VkFormat %u type %u tiling %u usage %#x flags %#x %ux%ux%u mips %u layers %u samples %u: %s%s", ci->format, ci->imageType, ci->tiling, ci->usage, ci->flags,\n                                               ci->extent.width, ci->extent.height, ci->extent.depth, ci->mipLevels, ci->arrayLayers, ci->samples, why, guard ? ": refused (PNL_IMG_GUARD)" : ": handed to the driver anyway (PNL_IMG_GUARD=1 refuses it)");\n        if (guard) { if (out) *out = VK_NULL_HANDLE; return VK_ERROR_FORMAT_NOT_SUPPORTED; }\n    }\n    return g_pnl_img_real(dev, ci, al, out);\n}\n#endif\n'),
+    ('dm/gfx/vk_android/vka_dev.c', '    VKA_DEVICE_FNS(D)\n#undef D\n', '    VKA_DEVICE_FNS(D)\n#undef D\n#ifdef PEANUTS_LINUX\n    if (vk.vkCreateImage && VKA_ENV("PNL_IMG_WRAP", 1)) { g_pnl_img_real = vk.vkCreateImage; vk.vkCreateImage = pnl_img_create; }   // PNL (above)\n#endif\n'),
+    ('dm/host/crash.c', '    {   extern void pnl_gw_dump(uint64_t lo, uint64_t hi) __attribute__((weak));\n', '    {   extern void pnl_img_dump(void) __attribute__((weak)); if (pnl_img_dump) pnl_img_dump(); }   // PNL: the images last asked of the driver (vka_dev.c)\n    {   extern void pnl_gw_dump(uint64_t lo, uint64_t hi) __attribute__((weak));\n'),
+    # Rhythm Heaven Groove's Yum Bot: a render target object carrying a letter texture's serial (pnl_tex_fix)
+    ('dm/gfx/nvn/hle_nvn.c',
+     'static int texpool_reg_id(const NVNtexturePool *tp, int id) {',
+     '#ifdef PEANUTS_LINUX\n// PNL (scripts/patch_upstream.py): a texture object whose serial names another texture. Rhythm Heaven Groove\'s Yum Bot game draws every frame into a render target whose\n// object carries serial 64, a 23x33 R8 letter texture, while its own description is RGBA8 at other storage: the object\'s description changed without an\n// nvnTextureInitialize (copied over a slot that held the letter, its serial left behind). The bot was drawn into the letter (no bot on screen, the letter\'s word lost).\n// Each Initialize notes its serial\'s storage, format and size; an object met with a serial whose note differs takes the serial of the last texture initialized with its\n// own storage and shape, else a new one. PNL_TEX_SERIAL_FIX=1 (the launcher sets it for Rhythm Heaven Groove)\ntypedef struct { uint64_t serial; const void *mem; uint32_t fmt, w, h; } pnl_tsn;\n#define PNL_TSN 8192\nstatic pnl_tsn g_pnl_by_serial[PNL_TSN], g_pnl_by_mem[PNL_TSN]; static pthread_mutex_t g_pnl_ts_mu = PTHREAD_MUTEX_INITIALIZER;\nstatic int pnl_ts_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("PNL_TEX_SERIAL_FIX"); on = e && atoi(e) != 0; } return on; }\nstatic unsigned pnl_ts_h(uint64_t v) { v *= 0x9E3779B97F4A7C15ull; return (unsigned)(v >> 51) & (PNL_TSN - 1); }\nstatic void pnl_ts_note(const tex_t *o) {\n    if (!pnl_ts_on() || !o->serial) return;\n    pnl_tsn n = {o->serial, o->mem, o->d.format, o->d.width, o->d.height};\n    pthread_mutex_lock(&g_pnl_ts_mu);\n    g_pnl_by_serial[pnl_ts_h(o->serial)] = n;\n    if (o->mem) g_pnl_by_mem[pnl_ts_h((uint64_t)(uintptr_t)o->mem)] = n;\n    pthread_mutex_unlock(&g_pnl_ts_mu);\n}\nstatic void pnl_tex_fix(const NVNtexture *t_) {\n    tex_t *o = (tex_t *)t_;\n    if (!o || !pnl_ts_on() || o->magic != MAGIC(\'T\', \'E\', \'X\', 0) || !o->serial) return;\n    pthread_mutex_lock(&g_pnl_ts_mu);\n    const pnl_tsn *n = &g_pnl_by_serial[pnl_ts_h(o->serial)];\n    if (n->serial != o->serial || (n->mem == o->mem && n->fmt == o->d.format && n->w == o->d.width && n->h == o->d.height)) { pthread_mutex_unlock(&g_pnl_ts_mu); return; }\n    uint64_t old = o->serial; const pnl_tsn on = *n;\n    const pnl_tsn *m = o->mem ? &g_pnl_by_mem[pnl_ts_h((uint64_t)(uintptr_t)o->mem)] : NULL;\n    int found = m && m->serial && m->mem == o->mem && m->fmt == o->d.format && m->w == o->d.width && m->h == o->d.height;\n    uint64_t ns = found ? m->serial : nvn_new_serial();\n    o->serial = ns;\n    if (!found) { pnl_tsn nn = {ns, o->mem, o->d.format, o->d.width, o->d.height}; g_pnl_by_serial[pnl_ts_h(ns)] = nn; if (o->mem) g_pnl_by_mem[pnl_ts_h((uint64_t)(uintptr_t)o->mem)] = nn; }\n    pthread_mutex_unlock(&g_pnl_ts_mu);\n    static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16)\n        LOG("[nvn] PNL: texture object %p (format %#x %ux%u, storage %p) carried serial %llu of a texture %#x %ux%u at %p: given serial %llu (%s) (PNL_TEX_SERIAL_FIX)", (void *)o, o->d.format, o->d.width, o->d.height, (void *)o->mem,\n            (unsigned long long)old, on.fmt, on.w, on.h, on.mem, (unsigned long long)ns, found ? "the texture initialized with its storage and shape" : "a new one");\n}\n#endif\nstatic int texpool_reg_id(const NVNtexturePool *tp, int id) {'),
+    ('dm/gfx/nvn/hle_nvn.c',
+     'o->serial = nvn_new_serial(); mtl_tex_init(o);',
+     'o->serial = nvn_new_serial(); mtl_tex_init(o);\n#ifdef PEANUTS_LINUX\n    pnl_ts_note(o);   // PNL (pnl_tex_fix)\n#endif\n   '),
+    ('dm/gfx/nvn/hle_nvn.c',
+     'int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_tex(hid, (const tex_t *)t, (const view_t *)v);',
+     '\n#ifdef PEANUTS_LINUX\n    pnl_tex_fix(t);   // PNL\n#endif\n    int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_tex(hid, (const tex_t *)t, (const view_t *)v);'),
+    ('dm/gfx/nvn/hle_nvn.c',
+     'int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_image(hid, (const tex_t *)t, (const view_t *)v);',
+     '\n#ifdef PEANUTS_LINUX\n    pnl_tex_fix(t);   // PNL\n#endif\n    int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_image(hid, (const tex_t *)t, (const view_t *)v);'),
+    ('dm/gfx/nvn/hle_nvn.c',
+     '    if (!t) return NULL;\n    tex_t *s = (tex_t *)((uint8_t *)rec_ + off) + k;',
+     '    if (!t) return NULL;\n#ifdef PEANUTS_LINUX\n    pnl_tex_fix(t);   // PNL\n#endif\n    tex_t *s = (tex_t *)((uint8_t *)rec_ + off) + k;'),
+]
+
+
+# Game profiles upstream does not have yet (games/ in this repo, games/README.md): copied into dm/games and listed in peanuts/games.json, which the launcher's catalog
+# (builder/pnl_tool.py catalog) reads. One upstream has is upstream's
+EXTRA_GAMES = {   # title id: (name, [(version, number, display)])
+    '0100EBF00E702000': ('STAR OCEAN First Departure R', [('v0', 0, '1.0.0')]),
+    '01006A300BA2C000': ('Umineko no Naku Koro ni Saku ~Nekobako to Musou no Koukyoukyoku~', [('v196608', 196608, '3.0')]),
+}
+def extra_games(root):
+    import json, shutil
+    src = Path(__file__).resolve().parent.parent / 'games'
+    gj = root / 'peanuts/games.json'
+    d = json.loads(gj.read_text(encoding='utf-8'))
+    have = {g['title_id'].upper() for g in d.get('games', [])}
+    for tid, (name, builds) in EXTRA_GAMES.items():
+        dst = root / 'dm/games' / tid
+        if dst.exists() or tid in have:
+            print(f'extra game {tid}: upstream has it, so its profile is kept')
+            continue
+        shutil.copytree(src / tid, dst)
+        d['games'].append({'title_id': tid, 'name': name, 'profile_name': name,
+                           'builds': [{'version': v, 'number': n, 'display': disp} for v, n, disp in builds],
+                           'package': builds[-1][0], 'companion': False, 'profile': f'dm/games/{tid}/game.tsv', 'note': f'dm/games/{tid}/README.md'})
+        print(f'extra game {tid}: {name}')
+    gj.write_text(json.dumps(d, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+
+# Patches as diffs (patches/ in this repo), applied with git apply unless applied already (the marker is in the file)
+DIFFS = [   # (diff, the file it changes, a text only the patched file has)
+    # Sparus42/peanuts-native b240d88: learn each accelerometer's own 1 G (the AYN Thor's reads about 1.14 G at rest through InputPlumber, so the gyro's rest offset
+    # was never taken off and the tilt correction never acted: the aim drifted)
+    ('pad_motion_scale.diff', 'dm/host/android/pad_motion.h', 'PAD_MOTION_SCALE_W'),
+]
+def apply_diffs(root):
+    import subprocess
+    pd = Path(__file__).resolve().parent.parent / 'patches'
+    for diff, rel, marker in DIFFS:
+        if marker in (root / rel).read_text(encoding='utf-8'):
+            continue
+        r = subprocess.run(['git', 'apply', '-p1', str(pd / diff)], cwd=root, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f'[RED] {diff} does not apply (upstream changed):\n{r.stderr}')
+        print(f'applied {diff}')
 
 def main():
     if len(sys.argv) != 2:
@@ -657,6 +872,8 @@ def main():
     ffr_patches(root)
     ryu_fmz(root)
     pc_decode_extra(root)
+    extra_games(root)
+    apply_diffs(root)
 
 if __name__ == '__main__':
     main()

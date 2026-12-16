@@ -5,6 +5,10 @@
       Everything the host needs to start a built game, as KEY=value lines on stdout (what the Android launcher's GameActivity.start and
       GenericProfile.envLines work out): DM_ROMFS, the add-on links (DM_AOC_DIR), the generic host's runtime profile (DM_PROFILE_*), the pack's
       title / version / application. Errors: a line "error: <text>" and exit code 1.
+  pnl_tool.py probe-dump <dump folder>
+      A Switch 2 game's dump folder (base/, updates/<version>/, dlc/): the same lines as probe-nup, from its main.npdm and control.nacp.
+  pnl_tool.py s2-launch <pack folder> <game .nup or dump folder> <data folder>
+      A Switch 2 game's start (Cherry Native's pack): DM_ROMFS, DM_ROMFS_PROGRAM_<i>, the add-on links (DM_AOC_DIR) and PNL_SAVE_ID, as launch does.
   pnl_tool.py probe-nup <file.nup>
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
@@ -21,6 +25,13 @@
   pnl_tool.py import-dsmod <file.dsmod.zip> <companions folder>
       An Eden Duo companion package, checked and unpacked into <companions folder>/<title id>/. Prints "title_id=<id>" and "name=<text>".
       A package whose module is built only for Android (android-arm64-v8a) gets a linux-aarch64 copy that runs on libpnl_bionic.so ("converted=...").
+  pnl_tool.py new-profile <game .nup> <title id> <profiles folder> [name]
+      A provisional profile for a game Peanuts Native has none for (Try it anyway): the survey of the .nup's newest version (code modules, RomFS headers),
+      the keys dm/games/profile_guess.py guesses from it (scripts/build_ipa_from_nsp.py write_profile), then a full shader split into its tables.
+      Written into <profiles folder>/<title id>/ (DM_GAMES_DIR); a profile already there is reused, and only its split is made again while its map is empty.
+  pnl_tool.py after-pack <pack folder> <title id> <profiles folder>
+      An experimental profile after its build: mem_used from the rewritten modules (as build_ipa_from_nsp.py refine_after_rewrite), so a game that sizes its
+      heap as the pool less the used memory leaves room for its code (DRAGON BALL Xenoverse 2: 108 MB of modules, the default 64 MB reported).
   pnl_tool.py steam-accent
       The accent colour of Steam's own interface as "#rrggbb": its --gpColor-Blue, which Decky CSS Loader themes change, read from Steam's
       debugging port (localhost:8080, on while Decky runs) and resolved by Steam itself. Steam's default, #1a9fff, when that port is not there.
@@ -338,11 +349,18 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
         except SystemExit as e:
             if e.code not in (None, 0): fail(f'no runtime profile for {tid} (gen_runtime_profile.py: {e.code})')
     seed = prof / f'{tid}.seed'
-    src = ENGINE / 'dm' / 'games' / tid / 'vk_prewarm.bin'
+    gdir = ENGINE / 'dm' / 'games' / tid
+    if not (gdir / 'game.tsv').is_file():   # an experimental profile (Try it anyway, DM_GAMES_DIR): its tables, and the shaders its library lacks saved for its next split
+        for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep):
+            if d and (Path(d) / tid / 'game.tsv').is_file():
+                gdir = Path(d) / tid
+                if os.environ.get('PNL_SHDUMP', '1') != '0': out.append(f'DM_NVN_SHDUMP={Path(d) / (tid + ".shdump")}')
+                break
+    src = gdir / 'vk_prewarm.bin'
     seed.write_bytes(src.read_bytes() if src.is_file() else b'')
     pairs, seen = bytearray(), set()
     for t in ('shader_pairs.tsv', 'pso_pairs.tsv'):
-        f = ENGINE / 'dm' / 'games' / tid / t
+        f = gdir / t
         if not f.is_file(): continue
         for l in f.read_text(encoding='utf-8', errors='replace').splitlines():
             c = l.strip().split()
@@ -350,7 +368,7 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
             if all(len(x) == 16 and all(ch in '0123456789abcdefABCDEF' for ch in x) for x in c[:2]) and (c[0] + c[1]).lower() not in seen:
                 seen.add((c[0] + c[1]).lower()); pairs += bytes.fromhex(c[0] + c[1])
     pf = prof / f'{tid}.pairs'; pf.write_bytes(bytes(pairs))
-    progs = ENGINE / 'dm' / 'games' / tid / 'vk_programs.bin'
+    progs = gdir / 'vk_programs.bin'
     pg = prof / f'{tid}.programs'
     if progs.is_file() and progs.stat().st_size % 64 == 0: pg.write_bytes(progs.read_bytes())
     elif pg.exists(): pg.unlink()
@@ -375,6 +393,70 @@ def probe_nup(path):
         k = name.find(tag)
         if k > 0: name = name[:k]
     print(f'name {name.strip()}')
+
+
+def probe_dump(folder):
+    """A Switch 2 game's dump folder (Cherry Native's layout: base/[program/<n>/]exefs, updates/<version>/, dlc/): its title ID from main.npdm, the newest update, its name"""
+    f = Path(folder)
+    npdm = next((p for p in (f / 'base/program/0/exefs/main.npdm', f / 'base/exefs/main.npdm') if p.is_file()), None)
+    if npdm is None: fail(f'{f} has no base/exefs/main.npdm')
+    b = npdm.read_bytes()
+    if b[:4] != b'META' or len(b) < 0x78: fail(f'{npdm} is not an NPDM')
+    aci = struct.unpack_from('<I', b, 0x70)[0]
+    if b[aci:aci + 4] != b'ACI0': fail(f'{npdm} has no ACI0')
+    tid = struct.unpack_from('<Q', b, aci + 0x10)[0]
+    vers = [int(d.name) for d in (f / 'updates').iterdir() if d.is_dir() and d.name.isdigit()] if (f / 'updates').is_dir() else []
+    ver = max(vers, default=0)
+    name = ''
+    for c in ([f / f'updates/{ver}/program/0/control/control.nacp', f / f'updates/{ver}/control/control.nacp'] if ver else []) + [f / 'base/program/0/control/control.nacp', f / 'base/control/control.nacp']:
+        if c.is_file():
+            d = c.read_bytes()
+            for i in range(16):
+                t = d[i * 0x300:i * 0x300 + 0x200].split(b'\0', 1)[0].decode('utf-8', 'replace').strip()
+                if t: name = t; break
+            if name: break
+    print(f'title {tid:016X}')
+    print(f'app {tid & ~0xFFF:016X}')
+    print(f'version {ver}')
+    print(f'name {name or f.name}')
+
+
+def s2_launch(pack_dir, game, data):
+    """A Switch 2 game's start (Cherry Native's GameActivity.start and Pack.romfsPath / aocLinks): DM_ROMFS, the add-on links in DM_AOC_DIR, each program's
+    RomFS (DM_ROMFS_PROGRAM_<i>) and the save's title, as KEY=value lines"""
+    pack_dir, game, data = Path(pack_dir).resolve(), Path(game).resolve(), Path(data).resolve()
+    rows, one = read_pack(pack_dir)
+    tid = one('title_id').upper()
+    for m in one('modules').split():
+        if not (pack_dir / f'{m}.patched.bin').is_file(): fail(f'the build has no {m}.patched.bin: build the game again')
+    is_nup = game.is_file()
+    if not is_nup and not game.is_dir(): fail(f'the game {game} is gone: put it back or build the game again')
+    top = game.parent if is_nup else game
+    def where(rel):   # a pack.tsv path: <name>.nup:<package>/... names this game's .nup (or another .nup beside it); a folder's, a path inside it
+        k = rel.find('.nup:')
+        if k < 0: return str(top / rel)
+        name = rel[:k + 4]
+        f = game if is_nup and (name == game.name or not (top / name).is_file()) else top / name
+        return f'{f}:{rel[k + 5:]}'
+    out = [f'PNL_TITLE_ID={tid}', f'PNL_NAME={one("name")}', f'PNL_VERSION={one("version")}', f'DM_ROMFS={where(one("romfs"))}']
+    for v in rows.get('romfs_program', []):
+        i, _, rel = v.partition('\t')
+        if i.isdigit(): out.append(f'DM_ROMFS_PROGRAM_{int(i)}={where(rel)}')
+    aoc = data / 'aoc' / tid
+    aoc.mkdir(parents=True, exist_ok=True)
+    for f in aoc.iterdir():
+        if f.is_symlink() or f.is_file(): f.unlink()
+    linked = 0
+    for v in rows.get('aoc', []):
+        idx, _, rel = v.partition('\t')
+        if not idx.isdigit(): continue
+        k = rel.find('.nup:')
+        if k >= 0:
+            target = where(rel).partition('.nup:')[0] + '.nup'
+            if Path(target).is_file(): os.symlink(target, str(aoc / f'{int(idx)}.nup')); linked += 1
+        elif (top / rel).is_dir(): os.symlink(str(top / rel), str(aoc / str(int(idx)))); linked += 1
+    out += [f'DM_AOC_DIR={aoc}', f'PNL_ADDONS={linked}', f'PNL_SAVE_ID={(one("application") or tid).upper()}']
+    print('\n'.join(out))
 
 
 def catalog(src, dst):
@@ -926,6 +1008,103 @@ def steam_accent():
     print(colour or STEAM_DEFAULT_ACCENT)
 
 
+# ---- a provisional profile (Try it anyway): what build_ipa_from_nsp.py does for a game without a profile, on the .nup, without its Mac heap check ----
+def new_profile(nup_path, tid, out_root, name=''):
+    import subprocess
+    tid = tid.upper()
+    sys.path.insert(0, str(ENGINE / 'scripts')); sys.path.insert(0, str(ENGINE / 'dm' / 'games'))
+    import pack_dump, profile_guess as pg, nacp
+    import build_ipa_from_nsp as B
+    B.pg, B.nacp = pg, nacp   # (its main() imports these as globals)
+    if (ENGINE / 'dm' / 'games' / tid / 'game.tsv').is_file(): fail(f'Peanuts Native has a profile for {tid}: build it as usual')
+    out = Path(out_root) / tid
+    nupp = Path(nup_path).resolve()
+    try: app, vers, dlc = pack_dump.scan(nupp)
+    except Exception as e: fail(f'{nupp.name}: {e}')
+    if f'{app:016X}' != tid: fail(f'{nupp.name} is {app:016X}, not {tid}')
+    ver = max(vers, default=0)
+    exefs, rom = (pack_dump.version_part(nupp, vers, ver, part) for part in ('exefs', 'romfs'))
+    work = Path(out_root) / f'{tid}.work'
+    shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
+    try:
+        if not (out / 'game.tsv').is_file():
+            print(f'survey: the code modules and RomFS of {"update v" + str(ver) if ver else "the base game"} (no game files are written)', flush=True)
+            pack_dump.exefs(exefs, work / 'ExeFS')
+            if not pg.aarch64(work / 'ExeFS' / 'main.npdm'): fail('this game is a 32-bit ARM program: Peanuts Native runs 64-bit game code only, so it cannot be ported')
+            n = 0
+            with open(work / 'romfs_manifest.tsv', 'w', encoding='utf-8') as f:   # path, size and the first 32 bytes of each RomFS file (what pg.facts_of reads)
+                f.write('# path\tbytes\tfirst 32 bytes (hex)\n')
+                for path, size, head in pg.romfs_files(rom):
+                    f.write(f'{path}\t{size}\t{head.hex()}\n'); n += 1
+            print(f'survey: {n} RomFS files', flush=True)
+            F = pg.facts_of(work / 'ExeFS', work / 'romfs_manifest.tsv')
+            print('survey: modules ' + ', '.join(F['mods']) + '; markers ' + ('; '.join(f'{k} ({", ".join(v)})' for k, v in F['markers'].items()) or 'none'), flush=True)
+            tmp = Path(str(out) + '.partial'); shutil.rmtree(tmp, ignore_errors=True)
+            B.write_profile(tmp, app, {'F': F, 'name': name or '', 'display': f'v{ver}', 'version': f'v{ver}', 'survey': 'Peanuts Native for Linux (Try it anyway)'})
+            if 'NVN' not in F['markers'] and ({'Vulkan', 'EGL / OpenGL'} & set(F['markers'])):   # it draws through the Vulkan or OpenGL layer: no NVN shaders to split (pack_android.py no_nvn_shaders)
+                t = (tmp / 'game.tsv').read_text(encoding='utf-8').replace('shaders (provisional profile)', 'shaders (provisional profile): no NVN shaders, it draws with ' + ' and '.join(sorted({'Vulkan', 'EGL / OpenGL'} & set(F['markers']))))
+                (tmp / 'game.tsv').write_text(t, encoding='utf-8')
+            shutil.rmtree(out, ignore_errors=True); os.replace(tmp, out)
+            print(f'provisional profile: {out / "game.tsv"}', flush=True)
+            print((out / 'game.tsv').read_text(encoding='utf-8'), flush=True)
+        else: print(f'provisional profile: reusing {out / "game.tsv"}', flush=True)
+        mapf = out / 'shader_map.tsv'
+        if 'no nvn shaders' in (out / 'game.tsv').read_text(encoding='utf-8', errors='replace').lower():
+            print('shaders: none to split (the game draws through Vulkan or OpenGL)', flush=True); return
+        # the shaders the host saved in play because the library lacked them (pnl_tool.py launch sets DM_NVN_SHDUMP for an experimental profile; shader_split.py
+        # nvn_dumps), and the add-ons' RomFS: the tables are made again when either is not what the last split read
+        shd = Path(out_root) / f'{tid}.shdump'
+        saved = sum(1 for f in shd.iterdir() if f.name.endswith('.code')) if shd.is_dir() else 0
+        aoc = [str(v) for _, v in sorted(dlc.items())]
+        stamp = f'add-ons {len(aoc)}\nsaved shaders {saved}\n'
+        sf = out / 'split.stamp'
+        has = mapf.is_file() and any(l.split('\t')[0].endswith('.bin') for l in mapf.read_text(encoding='utf-8', errors='replace').splitlines() if not l.startswith('#'))
+        if has and sf.is_file() and sf.read_text(encoding='utf-8', errors='replace') == stamp:
+            print(f'shaders: the profile has its shader tables already ({len(aoc)} add-ons, {saved} shaders saved in play)', flush=True); return
+        if has: print(f'shaders: the tables are made again: {len(aoc)} add-ons and {saved} shaders saved in play now (the last split: ' + (sf.read_text(encoding="utf-8", errors="replace").strip().replace(chr(10), ", ") if sf.is_file() else 'the game alone') + ')', flush=True)
+        # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. J=2: the full scan of a game's big
+        # archives with more workers ran the Thor out of memory beside Steam (Sparus42/peanuts-native, Umineko)
+        env = dict(os.environ, DM_GAME=tid, DM_GAMES_DIR=os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(Path(out_root))]),
+                   DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=os.environ.get('J', '2'), DM_SPLIT_DIRECT='1')
+        env.pop('DM_SPLIT_TARGETED', None)
+        if saved: env['DM_NVN_SHDUMP_DIR'] = str(shd)
+        else: env.pop('DM_NVN_SHDUMP_DIR', None)
+        print('shaders: the full split of every RomFS file (a few minutes to an hour for a big game)', flush=True)
+        r = subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
+                            *[str(work / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *(['\x1f'.join(aoc)] if aoc else [])], env=env)
+        if r.returncode: fail(f'the shader split stopped (exit code {r.returncode})')
+        rows = sum(1 for l in (work / 'shader_map.tsv').read_text(encoding='utf-8', errors='replace').splitlines() if l.split('\t')[0].endswith('.bin'))
+        for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'shader_files.tsv'):
+            if (work / f).is_file(): shutil.copyfile(work / f, out / f)
+        print(f'shaders: {rows} shaders in the profile\'s shader_map.tsv', flush=True)
+        if not rows: fail('the shader split found no shader in the game\'s files: it keeps them in a form Peanuts Native does not read yet, so it cannot draw')
+        (out / 'split.stamp').write_text(stamp, encoding='utf-8')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def after_pack(pack_dir, tid, out_root):
+    tid = tid.upper(); p = Path(out_root) / tid / 'game.tsv'
+    if not p.is_file(): return   # not an experimental profile
+    sys.path.insert(0, str(ENGINE / 'dm' / 'games'))
+    import profile_guess as pg, game as gamemod
+    os.environ['DM_GAMES_DIR'] = os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d])
+    mods = gamemod.load(tid).words('modules')
+    try: used = pg.mem_used(pack_dir, mods) or 0x4000000
+    except (OSError, KeyError, ValueError) as e: print(f'[RED] mem_used: the rewritten modules in {pack_dir} do not read ({e}): the profile keeps its value'); return
+    lines, out = p.read_text(encoding='utf-8').splitlines(), []
+    for l in lines:
+        if l.startswith('mem_used\t'):
+            if out and out[-1].startswith('# used memory'): out.pop()
+            continue
+        out.append(l)
+    while out and not out[-1].strip(): out.pop()
+    if used != 0x4000000: out += ['', '# used memory for the rewritten modules (the image less its bss, at least the default 64 MB): pnl_tool.py after-pack', f'mem_used\t{used:#x}']
+    if out != lines:
+        p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+    print(f'mem_used {used:#x}: from the rewritten modules ({", ".join(mods)})', flush=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
@@ -936,12 +1115,16 @@ def main():
             return launch(a[1], a[2], a[3], int(f) if re.fullmatch(r'-?\d+', f) else None, int(o['--hz']) if o.get('--hz', '').isdigit() else 60)
     if len(a) == 2 and a[0] == 'fps-caps': return fps_caps_cmd(a[1])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
+    if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
+    if len(a) == 4 and a[0] == 's2-launch': return s2_launch(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'catalog': return catalog(a[1], a[2])
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'pchtxt': return pchtxt(a[1], a[2])
     if len(a) == 2 and a[0] == 'saves-emu': return saves_emu(a[1])
     if a == ['steam-accent']: return steam_accent()
+    if len(a) in (4, 5) and a[0] == 'new-profile': return new_profile(*a[1:])
+    if len(a) == 4 and a[0] == 'after-pack': return after_pack(a[1], a[2], a[3])
     if len(a) in (4, 5) and a[0] == 'save-import': return save_import(*a[1:])
     if len(a) == 4 and a[0] == 'save-export': return save_export(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'save-backups': return save_backups(a[1], a[2])

@@ -1,0 +1,2 @@
+# skoghostz/cherry-native commit the Switch 2 engine is built from (ci/build_s2.sh); bump to take a newer one
+8d86ac04ced80943cb95df70c2df46a2af117c91
