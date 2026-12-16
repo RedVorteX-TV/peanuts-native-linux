@@ -1,2 +1,3 @@
-# skoghostz/cherry-native commit the Switch 2 engine is built from (ci/build_s2.sh); bump to take a newer one
-8d86ac04ced80943cb95df70c2df46a2af117c91
+# The Switch 2 engine's repository and commit (ci/build_s2.sh): Asterwake (Link-248/asterwake), the Banana Native / Cherry Native line with an
+# aarch64 Linux host of its own, tested on the AYN Thor. One line: <git URL> <commit>; bump the commit to take a newer one
+https://github.com/Link-248/asterwake.git 0a3d7c95bf2c9d4cf5bd545fbb5e3a56b6dbffb0

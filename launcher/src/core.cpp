@@ -219,7 +219,7 @@ void Catalog::load_s2() {
     DIR *d = opendir(P.cherry_bin.c_str()); if (!d) return;
     while (dirent *e = readdir(d)) {
         std::string n = e->d_name; if (n.rfind("nxhost_", 0) != 0) continue;
-        std::string tid = n.substr(7); if (tid.size() != 16) continue;
+        std::string tid = n.substr(7); if (tid.size() != 16 || tid.rfind("04", 0) != 0) continue;   // (Switch 1 hosts and nxhost_generic: the opt-in engine's, aw_host)
         for (auto &c : tid) c = (char)toupper((unsigned char)c);
         CatalogEntry ce; ce.tid = tid; ce.s2 = true;
         for (auto &l : split(read_file(P.cherry_src + "/dm/games/" + n.substr(7) + "/game.tsv"), '\n')) {
@@ -331,6 +331,21 @@ int ui_accent() {
 }
 
 std::string builds_root() { std::string b = C.get("builds_dir"); return b.empty() ? P.data + "/builds" : b; }
+// Asterwake's engine for a game: the program for it, its own (a Switch 2 game's, or a Switch 1 game whose profile it has: ci/s2_games.txt) else the shared host,
+// nxhost_generic, which runs the profile the packer generates from the game's own files (pack_android.py with DM_GAMES_DIR); "" when this release has neither
+std::string aw_host(const std::string &tid) {
+    std::string own = P.cherry_bin + "/nxhost_" + tid, gen = P.cherry_bin + "/nxhost_generic";
+    return is_file(own) ? own : is_file(gen) ? gen : "";
+}
+static bool aw_generic(const std::string &tid) { return basename_of(aw_host(tid)) == "nxhost_generic"; }
+// Played with Asterwake: a Switch 2 game always, any other game when its Game settings' engine is Asterwake
+bool aw_mode(const Game &g) {
+    if (g.cat && g.cat->s2) return true;
+    return C.game(g.tid, "engine", "peanuts") == "asterwake" && !aw_host(g.tid).empty();
+}
+// Where an Asterwake build of a game goes: a Switch 2 game's build folder (as before), else a folder of its own beside the Peanuts build, which stays as it was
+static std::string aw_dir(const Game &g) { return g.cat && g.cat->s2 ? g.build_dir : g.build_dir + "/asterwake"; }
+static std::string aw_stamp(const Game &g) { return std::string(g.cat && g.cat->s2 ? "s2 " : "aw ") + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version); }
 static bool game_ext(const std::string &n, bool *nup) {
     std::string l = lower(n); auto ends = [&](const char *e) { size_t k = strlen(e); return l.size() > k && l.compare(l.size() - k, k, e) == 0; };
     *nup = ends(".nup");
@@ -395,6 +410,12 @@ void refresh_build(Game &g) {
         std::string mk = code_mods_key(g.tid);
         bool same = stamp == P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk);
         g.state = same ? GameState::Ready : GameState::NeedsRebuild;
+    }
+    if (aw_mode(g)) {   // Asterwake's build of a Switch 1 game: its own pack (aw_dir), made from the game's .nup (the Peanuts build's, or one imported for it)
+        std::string d = aw_dir(g), pack = d + "/" + g.tid + "-work/android-pack", stamp = trim(read_file(d + "/.pnl-built"));
+        g.pack_dir = is_file(pack + "/pack.tsv") && !stamp.empty() ? pack : ""; g.direct_manifest.clear();
+        g.built_version.clear(); for (auto &l : split(read_file(pack + "/pack.tsv"), '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; }
+        g.state = g.pack_dir.empty() ? GameState::NeedsBuild : stamp == aw_stamp(g) ? GameState::Ready : GameState::NeedsRebuild;
     }
     std::string icon = P.cache + "/icons/" + g.tid + ".png";
     g.icon_path = is_file(icon) ? icon : "";
@@ -573,17 +594,41 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     bool experimental = !g.cat || g.cat->provisional;   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
     return start_job((experimental ? "Trying " : "Building ") + g.name, log, {
         [g, force, experimental](Job &j) {
-            if (g.cat && g.cat->s2) {   // a Switch 2 game: Cherry Native's packer (scripts/pack_android.py, as its Linux linux-pack.sh runs it) from the .nup or dump folder
+            if (aw_mode(g)) {   // Asterwake's packer (scripts/pack_android.py, as its Linux linux-pack.sh runs it) from the game's .nup or dump folder
+                bool s2 = g.cat && g.cat->s2;
                 std::string why;
-                j.set_phase("Preparing the Switch 2 packer");
+                j.set_phase("Preparing Asterwake's packer");
                 if (!cherry_ok(&why)) { j.add_line("[RED] " + why); return 1; }
-                mkdirs(g.build_dir); unlink((g.build_dir + "/.pnl-built").c_str());
-                std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
-                long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
-                std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", g.base, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
+                std::string d = aw_dir(g);
+                mkdirs(d); unlink((d + "/.pnl-built").c_str());
+                std::string pack = d + "/" + g.tid + "-work/android-pack", src = g.base;
                 auto env = tool_env();
+                if (!s2 && !g.is_nup) {   // a Switch 1 game's files: the Peanuts build's .nup when it holds this update, else one imported for Asterwake (nximport_cli, as peanuts_build.py makes it)
+                    std::string pv; for (auto &l : split(read_file(g.build_dir + "/" + g.tid + "-work/android-pack/pack.tsv"), '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") pv = c[1]; }
+                    if (!g.nup.empty() && is_file(g.nup) && pv == std::to_string(g.version)) { src = g.nup; j.add_line("Using the game files of the Peanuts build: " + basename_of(src)); }
+                    else {
+                        if (g.base.empty()) { j.add_line("[RED] the base game's file is not in your games folder: the build needs it with the update"); return 1; }
+                        src = d + "/game.nup";
+                        std::vector<std::string> cmd = {P.bin + "/nximport_cli", "--keys", C.get("keys"), "nup", src + ".tmp", lower(g.tid), g.base};
+                        for (auto &u : g.updates) if (u.version == g.version) cmd.push_back(u.path);
+                        for (auto &dl : g.dlcs) cmd.push_back(dl);
+                        j.set_phase("Importing your game files");
+                        unlink(src.c_str());
+                        int rc = job_run(j, cmd, env);
+                        if (rc || j.cancelled) { unlink((src + ".tmp").c_str()); return rc ? rc : 130; }
+                        if (rename((src + ".tmp").c_str(), src.c_str())) { j.add_line("[RED] cannot write " + src); return 1; }
+                    }
+                }
+                write_file(d + "/.aw-src", src + "\n");   // the game the pack was made from, which play_start_s2 gives the host
+                long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
+                std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
                 env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
-                j.add_line("Switch 2 game: Cherry Native's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
+                if (aw_generic(g.tid)) {   // the shared host: the packer surveys the game and writes its profile into this private folder (an unlisted game's DM_GAMES_DIR)
+                    std::string prof = d + "/profiles"; mkdirs(prof);
+                    env.push_back("DM_GAMES_DIR=" + prof);
+                    j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)");
+                }
+                j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
                 int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
                     std::string ll = lower(l);
@@ -595,7 +640,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 });
                 if (rc) return rc;
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
-                write_file(g.build_dir + "/.pnl-built", "s2 " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version) + "\n");
+                write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
                 j.set_phase("Ready to play"); j.progress = 1.f;
                 return 0;
             }
@@ -780,11 +825,13 @@ std::string latest_capture(const std::string &tid) {
 static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
 // A Switch 2 game: Cherry Native's engine for it (P.cherry_bin/nxhost_<title id>), started in its pack folder with the paths its Linux README names
 static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &error) {
-    std::string host = P.cherry_bin + "/nxhost_" + g.tid;
-    if (!is_file(host)) { error = "This release has no Switch 2 engine for " + g.tid + "."; return -1; }
+    std::string host = aw_host(g.tid);
+    if (host.empty()) { error = "This release has no Asterwake engine for " + g.tid + "."; return -1; }
     if (g.pack_dir.empty()) { error = "This game is not built yet."; return -1; }
+    std::string src = g.base;
+    if (!(g.cat && g.cat->s2)) { src = trim(read_file(aw_dir(g) + "/.aw-src")); if (src.empty() || !(is_file(src) || is_dir(src))) { error = "The game files this build was made from are gone: press Build again."; return -1; } }
     std::string out; std::vector<std::string> env; std::string save_id = g.tid;
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, g.base, P.data}, tool_env(), out);
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, src, P.data}, tool_env(), out);
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
         if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
@@ -794,7 +841,7 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
     mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp); mkdirs(hm);
     env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "HOME=" + hm,
-                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " cherry " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
+                           "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
     std::string fw = P.data + "/firmware/fonts";
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
@@ -807,11 +854,12 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
     { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
+    env.push_back("NX_COMPANION_PANEL=0");   // Asterwake's own lower-panel lease (linux/host/companion_panel.c) stays off: the Thor's lower screen is Peanuts' companion's
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
-    std::string head = "Peanuts Native " + P.version + " (Switch 2: Cherry Native " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
+    std::string head = "Peanuts Native " + P.version + " (Switch 2: Asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
     for (auto &e : env) head += "  " + e + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
     if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
@@ -822,7 +870,7 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     return pid;
 }
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
-    if (g.cat && g.cat->s2) return play_start_s2(g, log_path, error);
+    if (aw_mode(g)) return play_start_s2(g, log_path, error);
     const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
     if (g.pack_dir.empty() || source.empty()) { error = "This game is not built yet."; return -1; }
     std::string out;

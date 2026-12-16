@@ -456,6 +456,11 @@ def s2_launch(pack_dir, game, data):
             if Path(target).is_file(): os.symlink(target, str(aoc / f'{int(idx)}.nup')); linked += 1
         elif (top / rel).is_dir(): os.symlink(str(top / rel), str(aoc / str(int(idx)))); linked += 1
     out += [f'DM_AOC_DIR={aoc}', f'PNL_ADDONS={linked}', f'PNL_SAVE_ID={(one("application") or tid).upper()}']
+    # A generated profile (Asterwake's shared host, nxhost_generic): the pack's game.tsv and what it must match, as Native.configure hands them over on Android
+    gt = pack_dir / 'game.tsv'
+    if gt.is_file() and any(l.split('\t')[:2] == ['provisional', '1'] for l in gt.read_text(encoding='utf-8', errors='replace').splitlines()):
+        out += [f'DM_GENERIC_PROFILE={gt}', f'DM_GENERIC_TITLE={tid}', f'DM_GENERIC_MODULES={one("modules")}',
+                'DM_GENERIC_BUILD=v' + one('version') + '\t' + '\t'.join(rows.get('build', []))]
     print('\n'.join(out))
 
 

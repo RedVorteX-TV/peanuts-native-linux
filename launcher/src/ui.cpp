@@ -564,12 +564,14 @@ static void screen_game() {
             if (st_saved > st_split)
                 info_row("Shaders", std::to_string(st_saved - st_split) + " new shaders were saved while you played (parts that showed black). Press Build again to add them.", C_WARN);
         }
-    } else info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page.", C_DIM);
+    } else if (!aw_mode(g)) info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page. Asterwake's engine may run it: Game settings, Engine.", C_DIM);
+    if (aw_mode(g) && !(g.cat && g.cat->s2))
+        info_row("Engine", basename_of(aw_host(g.tid)) == "nxhost_generic" ? "Asterwake (experimental), with a profile made from your game files" : "Asterwake (experimental), with its own profile for this game", C_WARN);
     if (!g.pack_dir.empty()) info_row("Build", g.state == GameState::Ready ? "ready, made from your " + version_label(g, g.version) : "older build available to play", g.state == GameState::Ready ? C_OK : C_WARN);
     if (g.files_gone) info_row("Build files", "what this build was made from is no longer in your folders: it plays from its own copy. Put it back to build again", C_DIM);
     ImGui::Dummy(ImVec2(0, px(18)));
     float bw = std::min(w, px(560));
-    if (g.cat) {
+    if (g.cat || aw_mode(g)) {
         if (building) { if (big_button("Show the build", bw, true)) { go(Screen::Build); g_focus_first = true; } focus_here(); }
         else if (g.state == GameState::Ready) {
             if (big_button("Play", bw, true)) start_play(g);
@@ -601,7 +603,7 @@ static void screen_game() {
             ImGui::PopStyleColor(); ImGui::PopFont();
         }
         // an experimental profile: made again from the game files (after a fix in a newer release, or to start over)
-        if (g.cat->provisional && !building && big_button("Make the profile again", bw, false, !(g_job && g_job->running) && (g.is_nup || !g.base.empty()))) {
+        if (g.cat && g.cat->provisional && !aw_mode(g) && !building && big_button("Make the profile again", bw, false, !(g_job && g_job->running) && (g.is_nup || !g.base.empty()))) {
             std::string o; run_capture({"rm", "-rf", provisional_dir() + "/" + g.tid}, {}, o); start_build(g, false);   // (the .nup is kept)
         }
     } else {
@@ -612,6 +614,7 @@ static void screen_game() {
         if (!building) focus_here();
         if (!can && !building) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextUnformatted("Another build is running."); ImGui::PopStyleColor(); }
         if (!g.is_nup && g.base.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WARN)); ImGui::TextWrapped("The base game's file is not in your games folder. Add it and rescan."); ImGui::PopStyleColor(); }
+        if (!aw_host(g.tid).empty() && big_button("Game settings (engine)", bw)) { go(Screen::GameSettings); g_focus_first = true; }
         if (big_button("Back to my games", bw)) back();
         ImGui::PushFont(F_REG, px(21)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
         ImGui::TextWrapped("Try it anyway reads the game's files, guesses a profile for it and builds it with that. The first try of a big game can take an hour or more and needs free space about the size of the game. The game may not start or may not draw right: if it does not work, send the build log and the game's log.");
@@ -1453,6 +1456,13 @@ static void screen_game_settings() {
     w -= px(4);
     auto key = [&](const char *k) { return g.tid + "." + k; };
     auto gv = [&](const char *k, const char *def) { return C.game(g.tid, k, def); };
+    if (!(g.cat && g.cat->s2) && !aw_host(g.tid).empty()) {   // Asterwake's engine (core.cpp aw_mode): its own build beside the Peanuts one, which stays
+        std::string v = gv("engine", "peanuts");
+        if (choice_row("Engine", basename_of(aw_host(g.tid)) == "nxhost_generic" ? "Asterwake is experimental here: it makes a profile from your game files. Needs its own Build"
+                                                                                  : "Asterwake has its own profile for this game (experimental). Needs its own Build", {{"peanuts", "Peanuts Native"}, {"asterwake", "Asterwake"}}, v, w)) {
+            C.set(key("engine"), v); LIB.refresh_builds(); }
+        focus_here();
+    }
     { std::string v = gv("layout", "switch"); if (choice_row("Button layout", nullptr, {{"switch", "Switch"}, {"xbox", "Labels"}}, v, w)) C.set(key("layout"), v); focus_here(); }
     { std::string sys = system_lang_code(), sysname = "English (US)";
       for (auto &l : GAME_LANGUAGES) if (l.first == sys) sysname = l.second;
