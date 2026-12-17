@@ -15,3 +15,4 @@
 040057C02159A000	Nintendo Switch 2 Welcome Tour
 040077201BE50000	Kirby Air Riders
 0100D9F01D474000	Rhythm Heaven Groove (Switch 1: a host of its own for the opt-in Asterwake engine; every other Switch 1 game uses nxhost_generic)
+0100606026F12000	FINAL FANTASY RESONANCE (Switch 1: its profile's tex_dyn_slots and fps_target 60, which the shared host leaves out: 62 shaders skipped, 30 fps)
