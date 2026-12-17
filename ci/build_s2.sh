@@ -105,11 +105,14 @@ for f, o, n in ed:
     open(path, 'w').write(t.replace(o, n))
 print('PNL image guard in', root)
 PY
+# Audio: this port's AAudio over SDL3 (runtime/src/pnl_aaudio.c) in place of Asterwake's linux/shim/shim_aaudio.c, the same functions: 1024-frame chunks from the
+# sound server and a burst as big as the chunk the device really takes (512 and a fixed 256 garbled Octopath Traveler 0 and FINAL FANTASY on the Thor)
+cp "$HERE/runtime/src/pnl_aaudio.c" "$C/linux/shim/shim_aaudio.c"
 # Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
 # ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/runtime/src/pnl_aaudio.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
