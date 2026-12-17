@@ -259,15 +259,19 @@ bool tools_ok(std::string *why) {
 bool cherry_ok(std::string *why) {
     std::string want = trim(read_file(P.cherry_src + "/CHERRY_COMMIT"));
     if (want.empty()) { if (why) *why = "this release has no Switch 2 engine"; return false; }
-    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || !is_file(P.cherry + "/scripts/pack_android.py")) {
+    // copied again for another engine commit, or another release of this launcher (a release can change what the copy holds with the same commit)
+    if (trim(read_file(P.cherry + "/CHERRY_COMMIT")) != want || trim(read_file(P.cherry + "/.pnl-release")) != P.version || !is_file(P.cherry + "/scripts/pack_android.py")) {
         std::string o;
         int rc = run_capture({"sh", "-c", "rm -rf \"$2.part\" && cp -a \"$1\" \"$2.part\" && chmod -R u+w \"$2.part\" && rm -rf \"$2\" && mv \"$2.part\" \"$2\"", "sh", P.cherry_src, P.cherry}, {}, o);
-        if (rc) { if (why) *why = "the Switch 2 packer could not be copied: " + trim(o); return false; }
+        if (rc) { if (why) *why = "Asterwake's packer could not be copied: " + trim(o); return false; }
+        write_file(P.cherry + "/.pnl-release", P.version + "\n");
     }
     // the shader translator: the portable dlls under the bundled .NET runtime (Cherry's linux/tools/linux-pack.sh writes the same wrapper; written at each
     // build, as the AppImage's mount folder changes from run to run)
-    write_file(P.cherry + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll\" \"$@\"\n");
-    chmod((P.cherry + "/dmsh_xlate-linux").c_str(), 0755);
+    // beside the dlls (as linux-pack.sh puts it): vk_android_build.py checks the translator's dlls in the folder of the XLATE it is given (dmsh_chain.XLATE_DIR)
+    std::string xb = P.cherry + "/dm/gfx/tools/dmsh_xlate_bin";
+    write_file(xb + "/dmsh_xlate-linux", "#!/bin/sh\nexec \"" + P.dotnet + "/dotnet\" \"" + xb + "/dmsh_xlate.dll\" \"$@\"\n");
+    chmod((xb + "/dmsh_xlate-linux").c_str(), 0755);
     return true;
 }
 bool engine_ok() {
@@ -622,11 +626,37 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 write_file(d + "/.aw-src", src + "\n");   // the game the pack was made from, which play_start_s2 gives the host
                 long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
-                env.push_back("XLATE=" + P.cherry + "/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
-                if (aw_generic(g.tid)) {   // the shared host: the packer surveys the game and writes its profile into this private folder (an unlisted game's DM_GAMES_DIR)
-                    std::string prof = d + "/profiles"; mkdirs(prof);
+                env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                // The shader step on every core: worker processes (ci/aw/patch_vkbuild.py), as the Peanuts build's DMSH_VK_WORKER; "DMSH_VK_PROC_WORKERS=0" in the environment: threads
+                { const char *pw = getenv("DMSH_VK_PROC_WORKERS"); if (!(pw && *pw)) env.push_back("DMSH_VK_PROC_WORKERS=1");
+                  long w = n > 6 ? 6 : n; env.push_back("DMSH_VK_PROCS=" + std::to_string(w)); }
+                // An Unreal game's shader archives, Oodle-compressed in its paks: Asterwake's Linux split reads them decoded (DM_UE_SHADERS; its NSP script decodes
+                // them on a Mac). The Peanuts build decodes them itself (ue_ondevice.py with the ooz worker) and keeps them beside its shader package: read from there,
+                // nothing decoded or copied again (FINAL FANTASY RESONANCE)
+                if (!s2) {
+                    std::string ue = g.build_dir + "/" + g.tid + "-work/android-shaders/ue_shaders"; bool have = false;
+                    if (DIR *dd = opendir(ue.c_str())) { while (dirent *e = readdir(dd)) { std::string n = e->d_name; if (n.size() > 16 && n.compare(n.size() - 16, 16, ".ushaderbytecode") == 0 && n[0] != '.') have = true; } closedir(dd); }
+                    if (have) { env.push_back("DM_UE_SHADERS=" + ue); j.add_line("Using the Unreal shader archives the Peanuts build decoded: " + ue); }
+                }
+                // The shared host: the game's profile in this private folder (DM_GAMES_DIR). Asterwake's own profile of the game when its repository has one (the
+                // release builds the hosts of a few games only; its own profile has the game's shader tables, which a survey may not find: FINAL FANTASY RESONANCE),
+                // else, or when the pack refuses it (another update of the game), one the packer makes from the game files
+                bool hand = false; std::string prof = d + "/profiles", nohand = d + "/.aw-nohand2", commit = trim(read_file(P.cherry + "/CHERRY_COMMIT")), ro, T = g.tid;
+                for (auto &c : T) c = (char)toupper((unsigned char)c);
+                if (aw_generic(g.tid)) {
+                    mkdirs(prof);
                     env.push_back("DM_GAMES_DIR=" + prof);
-                    j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)");
+                    if (trim(read_file(nohand)) != commit) {
+                        std::string url = trim(read_file(P.cherry + "/CHERRY_URL")), o;
+                        if (url.empty()) url = "https://github.com/Link-248/asterwake.git";
+                        j.set_phase("Downloading Asterwake's profile of the game");
+                        run_capture({P.python, P.engine + "/pnl_tool.py", "aw-profile", g.tid, url, commit, prof}, tool_env(), o);
+                        hand = o.find("hand=1") != std::string::npos;
+                        if (o.find("hand=?") != std::string::npos) j.add_line("Asterwake's profile of this game could not be downloaded (offline?): one is made from your game files");
+                    }
+                    if (hand && read_file(pack + "/game.tsv").find("provisional\t1") != std::string::npos) run_capture({"rm", "-rf", pack}, {}, ro);   // made with a surveyed profile before
+                    if (hand) j.add_line("Using Asterwake's own profile of this game (from its repository), with its shared program");
+                    else { run_capture({"rm", "-rf", prof + "/" + T}, {}, ro); j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)"); }
                 }
                 j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
@@ -638,6 +668,32 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     unsigned d = 0, t = 0; char ph[128];
                     if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                 });
+                bool ue_missing = false;
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.errors) if (e.find("decoded shader code archives") != std::string::npos) ue_missing = true; }
+                bool worker_failed = false;
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("RuntimeError: shader worker") != std::string::npos || e.find("RuntimeError: every shader worker ended") != std::string::npos) worker_failed = true; }
+                if (rc && worker_failed) {   // the worker processes failed: once more on this process's threads (the shaders already translated are kept)
+                    j.add_line("[RED] The shader workers stopped: going on with one process (slower)");
+                    for (auto &e : env) if (e.rfind("DMSH_VK_PROC_WORKERS=", 0) == 0) e = "DMSH_VK_PROC_WORKERS=0";
+                    rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                        unsigned d = 0, t = 0; char ph[128];
+                        if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                    });
+                }
+                if (rc && ue_missing) {   // the shaders, not the profile: a profile made from the game files would stop at the same place, after rewriting the code again
+                    j.add_line("[RED] This Unreal game's shaders are compressed, and Asterwake on Linux reads them only once decoded. Build the game once with Peanuts Native "
+                               "(Game settings > Engine: Peanuts Native, then Build), then switch back to Asterwake and build again: it reuses the shaders Peanuts decoded, and the code it already rewrote");
+                    return rc;
+                }
+                if (rc && hand) {   // Asterwake's profile did not fit this copy of the game: once more with a profile made from the game files (and not again for this engine)
+                    j.add_line("[RED] Asterwake's own profile did not work for your copy of the game: making one from your game files instead");
+                    write_file(nohand, commit + "\n"); run_capture({"rm", "-rf", prof + "/" + T, pack}, {}, ro);
+                    j.set_phase("Rewriting the game's code"); j.progress = 0.f;
+                    rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                        unsigned d = 0, t = 0; char ph[128];
+                        if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                    });
+                }
                 if (rc) return rc;
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
@@ -831,7 +887,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string src = g.base;
     if (!(g.cat && g.cat->s2)) { src = trim(read_file(aw_dir(g) + "/.aw-src")); if (src.empty() || !(is_file(src) || is_dir(src))) { error = "The game files this build was made from are gone: press Build again."; return -1; } }
     std::string out; std::vector<std::string> env; std::string save_id = g.tid;
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, src, P.data}, tool_env(), out);
+    std::vector<std::string> la = {P.python, P.engine + "/pnl_tool.py", "s2-launch", g.pack_dir, src, P.data};
+    if (aw_generic(g.tid)) la.push_back("generic");   // a pack made with Asterwake's own profile: its runtime part for the shared host (game.generic.tsv)
+    int rc = run_capture(la, tool_env(), out);
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
         if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
@@ -854,7 +912,16 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
     { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
-    env.push_back("NX_COMPANION_PANEL=0");   // Asterwake's own lower-panel lease (linux/host/companion_panel.c) stays off: the Thor's lower screen is Peanuts' companion's
+    // The bottom screen: the same companion package Peanuts uses (Game settings › Companion package; converted Android modules run on libpnl_bionic.so, which
+    // LD_LIBRARY_PATH below finds), put in place as for Peanuts and shown by Asterwake on the Thor's lower panel (linux/host/companion_panel.c: Gamescope's lease)
+    { bool on = C.game(g.tid, "bottom_screen", "1") == "1"; std::string why;
+      if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); }
+      else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
+    // Rhythm Heaven Groove's Yum Bot song asks for two corrupt images that crash the Thor's Turnip: refused, as on Peanuts (ci/build_s2.sh puts the same wrapper in)
+    if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
+    // the in-game menu (ci/aw/pnl_aw_menu.c): its title, its A / B by the layout, its highlight colour, as peanuts-run gets them
+    env.push_back("PNL_TITLE=" + g.name); env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
+    if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

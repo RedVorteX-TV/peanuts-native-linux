@@ -16,7 +16,7 @@ C=$W/cherry
 if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF" ] || [ "$(git -C "$C" remote get-url origin 2>/dev/null)" != "$URL" ]; then
   rm -rf "$C"
   git clone -q --filter=blob:none --no-checkout "$URL" "$C"
-  git -C "$C" sparse-checkout set --no-cone '/*' '!/s1/' '!/wiki/' '!/docs/' '!/android/app/' '!/dm/games/01*/' '!/dm/ios/' '!/dm/mac/' \
+  git -C "$C" sparse-checkout set --no-cone '/*' '!/s1/' '!/wiki/' '!/docs/' '!/android/app/' '!/dm/games/01*/' '!/dm/ios/' '/dm/ios/tools/ios_metal.py' '!/dm/mac/' \
     $(grep -o '^01[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt" | sed 's|.*|/dm/games/&/|')
   git -C "$C" checkout -q "$REF"
 fi
@@ -86,8 +86,38 @@ if "DM_GENERIC_PROFILE" not in t:
 PY
 # M_PURGE is Bionic's; glibc gives free heap pages back with malloc_trim
 sed -i 's/mallopt(M_PURGE, 0);/malloc_trim(0);/' "$C/dm/gfx/vk_android/vka_pso.c"
+# Rhythm Heaven Groove's Yum Bot song asks for two corrupt images (48000x1 with 49 levels, 1x270533254 with 257 samples) and the Thor's Turnip crashes in
+# tu_image_init on them: the same vkCreateImage wrapper as the Peanuts engine's (scripts/patch_upstream.py), which logs an image the driver does not support
+# and with PNL_IMG_GUARD=1 refuses it; pnl_img_dump lists the last images at a crash
+python3 - "$HERE/scripts" "$C" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1]); import patch_upstream as P
+root = sys.argv[2]
+ed = [(f, o, n.replace('#ifdef PEANUTS_LINUX', '#ifdef NX_LINUX')) for f, o, n in P.EDITS if f == 'dm/gfx/vk_android/vka_dev.c' and 'pnl_img' in n]
+assert len(ed) == 2, ed
+ed.append(('dm/host/crash.c', '    dm_backtrace(PLAT_UC_FP(uc));\n',
+           '    {   extern void pnl_img_dump(void) __attribute__((weak)); if (pnl_img_dump) pnl_img_dump(); }   // PNL: the images last asked of the driver (vka_dev.c)\n    dm_backtrace(PLAT_UC_FP(uc));\n'))
+for f, o, n in ed:
+    path = f'{root}/{f}'; t = open(path).read()
+    if 'pnl_img' in t and f.endswith('crash.c'): continue
+    if n in t: continue
+    assert t.count(o) == 1, (f, t.count(o))
+    open(path, 'w').write(t.replace(o, n))
+print('PNL image guard in', root)
+PY
+# Audio: this port's AAudio over SDL3 (runtime/src/pnl_aaudio.c) in place of Asterwake's linux/shim/shim_aaudio.c, the same functions: 1024-frame chunks from the
+# sound server and a burst as big as the chunk the device really takes (512 and a fixed 256 garbled Octopath Traveler 0 and FINAL FANTASY on the Thor)
+cp "$HERE/runtime/src/pnl_aaudio.c" "$C/linux/shim/shim_aaudio.c"
+# The companion's reads of memory outside the game's own (ci/aw/patch_companion.py): Unreal games on Asterwake allocate from the host's heap (its rewriter cuts
+# FMallocBinned3), so FINAL FANTASY RESONANCE's name pool was refused and its companion said "Unsupported game version"
+python3 "$HERE/ci/aw/patch_companion.py" "$C"
+# The in-game menu (Start + Select) as on Peanuts (ci/aw/patch_menu.py: runtime/src/pnl_menu.c and ci/aw/pnl_aw_menu.c in linux/shim, front_sdl.c's pad events through it)
+python3 "$HERE/ci/aw/patch_menu.py" "$C" "$HERE"
+# Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
+# ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
+python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(sha1sum "$0" | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
@@ -112,8 +142,18 @@ echo "Switch 2 programs: $ok built${bad:+, not built:$bad}"
 [ "$ok" -gt 0 ] || exit 1
 # the packer's tree: what scripts/pack_android.py and the tools it runs read (dm/games for the Switch 2 profiles, dm/tools, dm/gfx/tools, scripts)
 E=$OUT/engine; mkdir -p "$E/dm/gfx" "$E/dm/games"
-( cd "$C" && tar cf - --exclude='*/__pycache__' scripts dm/tools dm/gfx/tools dm/gfx/nvn linux/tools ) | ( cd "$E" && tar xf - )
+# + what the shader tools hash (dmsh_chain.py FILES: dm/ios/tools/ios_metal.py and Ryujinx's shader sources; xlate_tree.py: the Ryujinx projects)
+( cd "$C" && tar cf - --exclude='*/__pycache__' scripts dm/tools dm/gfx/tools dm/gfx/nvn linux/tools dm/ios/tools/ios_metal.py \
+    dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader dm/third_party/ryujinx/src/Ryujinx.Common dm/third_party/ryujinx/src/Spv.Generator ) | ( cd "$E" && tar xf - )
 cp "$C"/dm/games/*.py "$E/dm/games/" 2>/dev/null || true
 for f in "$C"/dm/games/*; do [ -f "$f" ] && cp "$f" "$E/dm/games/"; done
 for id in $(cd "$OUT/bin" && ls | sed 's/^nxhost_//'); do if [ -d "$C/dm/games/$id" ]; then cp -a "$C/dm/games/$id" "$E/dm/games/"; fi; done
+# a generated profile's guess (profile_guess.py) needs the host's hook names, which it reads from dm/host's sources unless they are packed (the APK's nxPackHostHooks)
+python3 "$C/dm/games/profile_guess.py" --write-host-hooks "$E/dm/games/host_hooks.txt"
+[ -s "$E/dm/games/host_hooks.txt" ] || { echo "no host_hooks.txt"; exit 1; }
+# The packer must work from this copy alone: its shader chain version is the one the hosts were compiled with (dm/gfx/nvn/dmsh_chain.h)
+V=$(cd "$E" && python3 dm/gfx/tools/dmsh_chain.py)
+grep -q "$V" "$C/dm/gfx/nvn/dmsh_chain.h" || { echo "the packer's shader chain $V is not the hosts' ($(grep -o '"[0-9a-f]\{12\}"' "$C/dm/gfx/nvn/dmsh_chain.h" | head -1)): a file it hashes is missing from the copy"; exit 1; }
+echo "shader chain $V"
 echo "$SHA" > "$OUT/CHERRY_COMMIT"
+echo "$URL" > "$OUT/CHERRY_URL"   # the launcher downloads Asterwake's own profile of a game without a host here from it (pnl_tool.py aw-profile)

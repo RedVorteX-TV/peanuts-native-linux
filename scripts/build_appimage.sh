@@ -64,7 +64,7 @@ S=$A/usr/share/peanuts-native
 if [ -d "$B/s2/bin" ] && [ -n "$(ls -A "$B/s2/bin")" ]; then
   mkdir -p "$A/usr/lib/cherry"; cp "$B"/s2/bin/nxhost_* "$A/usr/lib/cherry/"
   for f in "$A"/usr/lib/cherry/nxhost_*; do patchelf --set-rpath '$ORIGIN/..' "$f"; done
-  cp -a "$B/s2/engine" "$S/cherry-engine"; cp "$B/s2/CHERRY_COMMIT" "$S/cherry-engine/"
+  cp -a "$B/s2/engine" "$S/cherry-engine"; cp "$B/s2/CHERRY_COMMIT" "$S/cherry-engine/"; cp "$B/s2/CHERRY_URL" "$S/cherry-engine/" 2>/dev/null || true
 fi
 # mod ports (CTGP Deluxe and the like): Peanuts Native's own ModPort and its file formats (plain Java), with builder/modport/PnlModPort.java to run them,
 # and a small Java runtime (java.base only) for them
