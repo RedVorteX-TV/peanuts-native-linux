@@ -694,7 +694,13 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                         if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                     });
                 }
-                if (rc) return rc;
+                if (rc) {   // a game Asterwake has no profile for and whose shaders its tools cannot read (DRAGON BALL XENOVERSE 2, 2026-12-17): said plainly
+                    bool no_shaders = false;
+                    { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("has no shader in its shader_map.tsv") != std::string::npos) no_shaders = true; }
+                    if (no_shaders) j.add_line("[RED] Asterwake cannot play this game yet: it has no profile for it, and its tools cannot read this game's shaders. "
+                                               "Play it with Peanuts Native (Game settings > Engine: Peanuts Native)");
+                    return rc;
+                }
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
                 j.set_phase("Ready to play"); j.progress = 1.f;
