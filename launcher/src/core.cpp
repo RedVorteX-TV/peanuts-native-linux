@@ -609,6 +609,9 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
                 env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                // The shader step on every core: worker processes (ci/aw/patch_vkbuild.py), as the Peanuts build's DMSH_VK_WORKER; "DMSH_VK_PROC_WORKERS=0" in the environment: threads
+                { const char *pw = getenv("DMSH_VK_PROC_WORKERS"); if (!(pw && *pw)) env.push_back("DMSH_VK_PROC_WORKERS=1");
+                  long w = n > 6 ? 6 : n; env.push_back("DMSH_VK_PROCS=" + std::to_string(w)); }
                 // An Unreal game's shader archives, Oodle-compressed in its paks: Asterwake's Linux split reads them decoded (DM_UE_SHADERS; its NSP script decodes
                 // them on a Mac). The Peanuts build decodes them itself (ue_ondevice.py with the ooz worker) and keeps them beside its shader package: read from there,
                 // nothing decoded or copied again (FINAL FANTASY RESONANCE)
@@ -649,6 +652,16 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 });
                 bool ue_missing = false;
                 { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.errors) if (e.find("decoded shader code archives") != std::string::npos) ue_missing = true; }
+                bool worker_failed = false;
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("RuntimeError: shader worker") != std::string::npos || e.find("RuntimeError: every shader worker ended") != std::string::npos) worker_failed = true; }
+                if (rc && worker_failed) {   // the worker processes failed: once more on this process's threads (the shaders already translated are kept)
+                    j.add_line("[RED] The shader workers stopped: going on with one process (slower)");
+                    for (auto &e : env) if (e.rfind("DMSH_VK_PROC_WORKERS=", 0) == 0) e = "DMSH_VK_PROC_WORKERS=0";
+                    rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                        unsigned d = 0, t = 0; char ph[128];
+                        if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                    });
+                }
                 if (rc && ue_missing) {   // the shaders, not the profile: a profile made from the game files would stop at the same place, after rewriting the code again
                     j.add_line("[RED] This Unreal game's shaders are compressed, and Asterwake on Linux reads them only once decoded. Build the game once with Peanuts Native "
                                "(Game settings > Engine: Peanuts Native, then Build), then switch back to Asterwake and build again: it reuses the shaders Peanuts decoded, and the code it already rewrote");
