@@ -868,6 +868,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
       else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
     // Rhythm Heaven Groove's Yum Bot song asks for two corrupt images that crash the Thor's Turnip: refused, as on Peanuts (ci/build_s2.sh puts the same wrapper in)
     if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
+    // the in-game menu (ci/aw/pnl_aw_menu.c): its title, its A / B by the layout, its highlight colour, as peanuts-run gets them
+    env.push_back("PNL_TITLE=" + g.name); env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
+    if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
     int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
