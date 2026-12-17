@@ -18,6 +18,9 @@ m = rd(os.path.join(src, 'pnl_menu.c'))
 m = sub(m, '#include "../third_party/stb_truetype.h"', '#include "pnl_stb_truetype.h"', 'pnl_menu.c stb')
 # the hosts are in usr/lib/cherry, the fonts in usr/share/peanuts-native/fonts
 m = sub(m, '"%s/../share/peanuts-native/fonts"', '"%s/../../share/peanuts-native/fonts"', 'pnl_menu.c fonts')
+# No live Console mode on Asterwake: FINAL FANTASY RESONANCE switched to docked from the menu flickered its map and UI and fell to 4-13 fps (log 90ae36ae,
+# 2026-12-17). The mode chosen in Game settings before the game starts (DM_OPMODE) stays as it was
+m = sub(m, '    if (it == IT_MODE) return dm_opmode && dm_set_opmode;\n', '    if (it == IT_MODE) return 0;   // (Asterwake: no live switch)\n', 'pnl_menu.c console mode')
 m += '\nint pnl_menu_ok(void) { return M.ok; }\n'
 wr(os.path.join(shim, 'pnl_menu.c'), m)
 for f, to in (('pnl_menu.h', 'pnl_menu.h'), ('pnl_amiibo.h', 'pnl_amiibo.h'), ('../third_party/stb_truetype.h', 'pnl_stb_truetype.h')):
