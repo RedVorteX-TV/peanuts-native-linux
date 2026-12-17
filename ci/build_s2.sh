@@ -108,6 +108,9 @@ PY
 # Audio: this port's AAudio over SDL3 (runtime/src/pnl_aaudio.c) in place of Asterwake's linux/shim/shim_aaudio.c, the same functions: 1024-frame chunks from the
 # sound server and a burst as big as the chunk the device really takes (512 and a fixed 256 garbled Octopath Traveler 0 and FINAL FANTASY on the Thor)
 cp "$HERE/runtime/src/pnl_aaudio.c" "$C/linux/shim/shim_aaudio.c"
+# The companion's reads of memory outside the game's own (ci/aw/patch_companion.py): Unreal games on Asterwake allocate from the host's heap (its rewriter cuts
+# FMallocBinned3), so FINAL FANTASY RESONANCE's name pool was refused and its companion said "Unsupported game version"
+python3 "$HERE/ci/aw/patch_companion.py" "$C"
 # Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
 # ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
