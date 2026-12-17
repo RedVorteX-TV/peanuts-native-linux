@@ -609,10 +609,18 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 8) n = 8;
                 std::vector<std::string> argv = {P.python, P.cherry + "/scripts/pack_android.py", src, "--out", pack, "-J", std::to_string(n), "--shader-python", P.python};
                 env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+                // An Unreal game's shader archives, Oodle-compressed in its paks: Asterwake's Linux split reads them decoded (DM_UE_SHADERS; its NSP script decodes
+                // them on a Mac). The Peanuts build decodes them itself (ue_ondevice.py with the ooz worker) and keeps them beside its shader package: read from there,
+                // nothing decoded or copied again (FINAL FANTASY RESONANCE)
+                if (!s2) {
+                    std::string ue = g.build_dir + "/" + g.tid + "-work/android-shaders/ue_shaders"; bool have = false;
+                    if (DIR *dd = opendir(ue.c_str())) { while (dirent *e = readdir(dd)) { std::string n = e->d_name; if (n.size() > 16 && n.compare(n.size() - 16, 16, ".ushaderbytecode") == 0 && n[0] != '.') have = true; } closedir(dd); }
+                    if (have) { env.push_back("DM_UE_SHADERS=" + ue); j.add_line("Using the Unreal shader archives the Peanuts build decoded: " + ue); }
+                }
                 // The shared host: the game's profile in this private folder (DM_GAMES_DIR). Asterwake's own profile of the game when its repository has one (the
                 // release builds the hosts of a few games only; its own profile has the game's shader tables, which a survey may not find: FINAL FANTASY RESONANCE),
                 // else, or when the pack refuses it (another update of the game), one the packer makes from the game files
-                bool hand = false; std::string prof = d + "/profiles", nohand = d + "/.aw-nohand", commit = trim(read_file(P.cherry + "/CHERRY_COMMIT")), ro, T = g.tid;
+                bool hand = false; std::string prof = d + "/profiles", nohand = d + "/.aw-nohand2", commit = trim(read_file(P.cherry + "/CHERRY_COMMIT")), ro, T = g.tid;
                 for (auto &c : T) c = (char)toupper((unsigned char)c);
                 if (aw_generic(g.tid)) {
                     mkdirs(prof);
@@ -639,6 +647,13 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     unsigned d = 0, t = 0; char ph[128];
                     if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                 });
+                bool ue_missing = false;
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.errors) if (e.find("decoded shader code archives") != std::string::npos) ue_missing = true; }
+                if (rc && ue_missing) {   // the shaders, not the profile: a profile made from the game files would stop at the same place, after rewriting the code again
+                    j.add_line("[RED] This Unreal game's shaders are compressed, and Asterwake on Linux reads them only once decoded. Build the game once with Peanuts Native "
+                               "(Game settings > Engine: Peanuts Native, then Build), then switch back to Asterwake and build again: it reuses the shaders Peanuts decoded, and the code it already rewrote");
+                    return rc;
+                }
                 if (rc && hand) {   // Asterwake's profile did not fit this copy of the game: once more with a profile made from the game files (and not again for this engine)
                     j.add_line("[RED] Asterwake's own profile did not work for your copy of the game: making one from your game files instead");
                     write_file(nohand, commit + "\n"); run_capture({"rm", "-rf", prof + "/" + T, pack}, {}, ro);

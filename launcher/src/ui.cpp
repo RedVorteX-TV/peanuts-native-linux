@@ -592,7 +592,21 @@ static void screen_build() {
     }
     std::string ph = done ? (ok ? (g_job_tid.empty() ? "Done" : "Ready to play") : (g_job->cancelled ? "Stopped" : "The build stopped")) : g_job->get_phase();
     double el = (done ? g_job->ended : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()) - g_job->started;
-    char tm[64]; snprintf(tm, sizeof tm, "%d:%02d", (int)el / 60, (int)el % 60);
+    char tm[128]; snprintf(tm, sizeof tm, "%d:%02d", (int)el / 60, (int)el % 60);
+    // Estimated time left in this step: from how fast the bar moved since the step began (a step's bar starts again at its own 0). Shown once the step has run
+    // 20 seconds and moved 3%; none for a step that reports no progress
+    { static Job *ej = nullptr; static std::string eph; static double et0 = 0; static float ep0 = -1.f;
+      float pr = g_job->progress; double now = el;
+      if (ej != g_job.get() || eph != ph || (pr >= 0 && ep0 >= 0 && pr + 0.02f < ep0)) { ej = g_job.get(); eph = ph; et0 = now; ep0 = pr; }
+      else if (ep0 < 0 && pr >= 0) { et0 = now; ep0 = pr; }
+      if (!done && pr >= 0 && ep0 >= 0 && pr < 1.f && now - et0 >= 20 && pr - ep0 >= 0.03f) {
+          double left = (now - et0) * (1.0 - pr) / (pr - ep0);
+          char eta[64];
+          if (left < 90) snprintf(eta, sizeof eta, "under 2 min left in this step");
+          else if (left < 5400) snprintf(eta, sizeof eta, "about %d min left in this step", (int)(left / 60 + 0.5));
+          else snprintf(eta, sizeof eta, "about %.1f h left in this step", left / 3600);
+          size_t n = strlen(tm); snprintf(tm + n, sizeof tm - n, "  ·  %s", eta);
+      } }
     text_at(dl, F_DISP, 40, ImVec2(o.x + m, o.y + px(136)), done ? (ok ? C_OK : C_ERR) : C_TEXT, ph.c_str());
     ImVec2 ts = text_size(F_REG, 26, tm); text_at(dl, F_REG, 26, ImVec2(o.x + ds.x - m - ts.x, o.y + px(148)), C_DIM, tm);
     float by = o.y + px(206), p = g_job->progress;
