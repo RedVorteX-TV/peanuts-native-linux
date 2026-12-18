@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thor Max build <thor@localhost>
+Date: Fri, 11 Dec 2026 20:00:00 -0700
+Subject: [PATCH] tu: TU_OQ_WFI picks where occlusion query ends wait for idle
+
+Patch 0004 moved the wait for idle after each occlusion query end inside
+a sysmem render pass into the pass's epilogue, once. With conditional
+rendering on those queries' results (Alpine's DM_VK_RC_GPU) the Thor
+Max's Adreno 740 lost the device within seconds; without 0004 it runs,
+and with 0004 and the queries copied but no draw predicated it runs.
+TU_OQ_WFI, read once: 0 waits at every query end (stock Turnip), 1 once
+in the epilogue (0004, the default: nothing changes unset), 2 never.
+Runtime-only: no compiled shader changes.
+
+Generated-by: LLM
+---
+ src/freedreno/vulkan/tu_query_pool.cc | 15 ++++++++++++-
+ 1 file changed
+
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -1584,7 +1584,20 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+        * at every query end drained the GPU between draws: about a thousand
+        * a frame in games that wrap every draw in a query).
+        */
+-      if (pass && TU_DEBUG(SYSMEM) &&
++      /* TU_OQ_WFI (read once): 0 waits at every query end (stock Turnip),
++       * 1 once in a sysmem pass's epilogue as above (the default), 2 never
++       * (availability still comes from RB_DONE_TS, written after the
++       * accumulation). A switch to tell the waits' part in a hang apart from
++       * the rest without another driver build.
++       */
++      static int oq_wfi = -1;
++      if (oq_wfi < 0) {
++         const char *e = getenv("TU_OQ_WFI");
++         oq_wfi = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1;
++      }
++      if (oq_wfi == 2) {
++         /* no wait for idle */
++      } else if (oq_wfi == 1 && pass && TU_DEBUG(SYSMEM) &&
+           cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+          if (!cmdbuf->state.rp.occlusion_epilogue_wfi) {
+             emit_counter_barrier<CHIP>(&cmdbuf->draw_epilogue_cs);
+-- 
+2.43.0

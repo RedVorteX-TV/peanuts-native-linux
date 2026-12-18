@@ -1047,7 +1047,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         std::string fx = read_file(g.pack_dir + "/main.fixups.tsv");
         if (!fx.empty() && fx.find("UE_MALLOC_VT") == std::string::npos) env.push_back("DM_ALIAS_SIZE=0x1040000000");
     }
-    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
+    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main; "alpine", Alpine's Thor Max patches).
     // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
       std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";

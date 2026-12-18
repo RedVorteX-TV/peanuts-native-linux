@@ -5,6 +5,7 @@
 # Writes <out>/<name>/libvulkan_freedreno.so, freedreno_icd.json (its library path relative to the manifest) and VERSION, for each of:
 #   stable   the newest Mesa release (mesa-X.Y.Z tag)
 #   newest   Mesa's main branch as it is now
+#   alpine   Alpine's Turnip for the AYN Thor Max: the Mesa commit its patches are for, with them (ci/turnip-alpine)
 # A driver that does not build is left out (the release goes on without it).
 set -uo pipefail
 W=${1:?work folder}; OUT=${2:?out folder}
@@ -32,10 +33,16 @@ if [ ! -f "$DEPS/.done" ]; then
   touch "$DEPS/.done" || { echo "(turnip: newer libdrm / wayland-protocols did not build: the system's are used)"; tail -15 "$W/libdrm.log" 2>/dev/null; }
 fi
 
-build() {   # <name> <git ref>
-  local name=$1 ref=$2 src=$W/mesa-$1
+build() {   # <name> <git ref> [<Mesa commit> <folder of patches>: that commit, with those applied in name order]
+  local name=$1 ref=$2 commit=${3:-} patches=${4:-} src=$W/mesa-$1
   echo "--- turnip $name ($ref)"
-  rm -rf "$src" && git clone -q --depth 1 --branch "$ref" "$MESA" "$src" || { echo "(turnip $name: clone failed)"; return 0; }
+  if [ -n "$commit" ]; then
+    rm -rf "$src" && git clone -q --filter=blob:none --no-checkout "$MESA" "$src" && git -C "$src" checkout -q --detach "$commit" || { echo "(turnip $name: Mesa $commit not fetched: left out)"; return 0; }
+    local p; for p in "$patches"/*.patch; do git -C "$src" apply "$p" || { echo "(turnip $name: $(basename "$p") does not apply: left out)"; return 0; }; done
+    echo "turnip $name: $(ls "$patches"/*.patch | wc -l) patches applied"
+  else
+    rm -rf "$src" && git clone -q --depth 1 --branch "$ref" "$MESA" "$src" || { echo "(turnip $name: clone failed)"; return 0; }
+  fi
   local rev; rev=$(cd "$src" && git rev-parse --short=10 HEAD); local mv; mv=$(cat "$src/VERSION" 2>/dev/null)
   meson setup "$src/b" "$src" --prefix="$src/inst" -Dbuildtype=release -Db_ndebug=true \
     -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm -Dgallium-drivers= -Dplatforms=x11,wayland \
@@ -48,10 +55,11 @@ build() {   # <name> <git ref>
   cp "$so" "$OUT/$name/"; strip "$OUT/$name/libvulkan_freedreno.so"
   local api; api=$(sed -n 's/.*"api_version": *"\([^"]*\)".*/\1/p' "$(find "$src/inst" -name 'freedreno_icd*.json' | head -1)" 2>/dev/null); [ -n "$api" ] || api=1.4.0
   printf '{\n    "ICD": {\n        "api_version": "%s",\n        "library_path": "./libvulkan_freedreno.so"\n    },\n    "file_format_version": "1.0.1"\n}\n' "$api" > "$OUT/$name/freedreno_icd.json"
-  echo "Mesa $mv ($rev)" > "$OUT/$name/VERSION"
+  echo "Mesa $mv ($rev)${commit:+, Alpine patches}" > "$OUT/$name/VERSION"
   echo "turnip $name: Mesa $mv ($rev), $(du -h "$OUT/$name/libvulkan_freedreno.so" | cut -f1)"
 }
 stable=$(git ls-remote --tags --refs "$MESA" 'mesa-*' | awk -F/ '{print $3}' | grep -E '^mesa-[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
 [ -n "$stable" ] && build stable "$stable"
 build newest main
+build alpine main 01638af585 "$(cd "$(dirname "$0")" && pwd)/turnip-alpine"
 exit 0
