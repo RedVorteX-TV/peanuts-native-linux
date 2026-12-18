@@ -1,0 +1,128 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index e9c7454..11c5c8f 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6326,6 +6326,14 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+    tu_lrz_merge_stencil_tag_state_at_rp_boundary(cmd, *src, cs);
+ 
+    struct tu_render_pass_state *dst = &cmd->state.rp;
++   if (dst->occlusion_wait_pending) {
++      if (cmd->device->physical_device->info->chip >= A8XX)
++         emit_counter_barrier<A8XX>(cs);
++      else
++         emit_counter_barrier<A7XX>(cs);
++   }
++   dst->occlusion_wait_pending = src->occlusion_wait_pending;
++   dst->occlusion_epilogue_wfi |= src->occlusion_epilogue_wfi;
+    dst->xfb_used |= src->xfb_used;
+    dst->has_tess |= src->has_tess;
+    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
+@@ -10820,6 +10828,12 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
+ 
+    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+ 
++   /* Drain deferred occlusion query events before CP_DRAW_PRED_ENABLE_GLOBAL. */
++   if (cmd->state.pass && cmd->state.rp.occlusion_wait_pending) {
++      emit_counter_barrier<CHIP>(cs);
++      cmd->state.rp.occlusion_wait_pending = false;
++   }
++
+    /* Wait for any writes to the predicate to land */
+    if (cmd->state.pass)
+       tu_emit_cache_flush_renderpass<CHIP>(cmd);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 505cd88..37c532f 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -327,6 +327,8 @@ struct tu_render_pass_state
+     * ends (emit_end_occlusion_query): their available writes follow it.
+     */
+    bool occlusion_epilogue_wfi;
++   /* Pending deferred occlusion query ends since the last in-pass barrier. */
++   bool occlusion_wait_pending;
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
+    bool lrz_disable_for_next_rp;
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 4c1bef2..4f65615 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -509,6 +509,18 @@ tu_cs_emit_wfi(struct tu_cs *cs)
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+ }
+ 
++template <chip CHIP>
++static inline void
++emit_counter_barrier(struct tu_cs *cs)
++{
++   tu_cs_emit_wfi(cs);
++
++   if (CHIP >= A8XX) {
++      tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
++      tu_cs_emit(cs, 1);
++   }
++}
++
+ static inline void
+ tu_cs_emit_qw(struct tu_cs *cs, uint64_t value)
+ {
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 0d3e63e..46914d8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1020,8 +1020,12 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
+    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE,
+             "turnip Mesa driver");
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
++   const bool oq_wfi_supported =
++      (pdevice->info->chip == 7 || pdevice->info->chip == 8) &&
++      pdevice->info->props.has_event_write_sample_count;
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
++            oq_wfi_supported ? " [tu-oq-wfi]" : "");
+    p->conformanceVersion = (VkConformanceVersion) {
+       .major = 1,
+       .minor = 4,
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index ecfb311..7fa83ec 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -601,18 +601,6 @@ is_pipeline_query_with_compute_stage(uint32_t pipeline_statistics)
+           VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+ }
+ 
+-template <chip CHIP>
+-static inline void
+-emit_counter_barrier(struct tu_cs *cs)
+-{
+-   tu_cs_emit_wfi(cs);
+-
+-   if (CHIP >= A8XX) {
+-      tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
+-      tu_cs_emit(cs, 1);
+-   }
+-}
+-
+ /* Wait on the the availability status of a query up until a timeout. */
+ static VkResult
+ wait_for_available(struct tu_device *device, struct tu_query_pool *pool,
+@@ -1595,14 +1583,14 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+          const char *e = getenv("TU_OQ_WFI");
+          oq_wfi = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1;
+       }
+-      if (oq_wfi == 2) {
+-         /* no wait for idle */
+-      } else if (oq_wfi == 1 && pass && TU_DEBUG(SYSMEM) &&
+-          cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++      if (pass && cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++          !cmdbuf->state.predication_active &&
++          (oq_wfi == 2 || (oq_wfi == 1 && TU_DEBUG(SYSMEM)))) {
+          if (!cmdbuf->state.rp.occlusion_epilogue_wfi) {
+             emit_counter_barrier<CHIP>(&cmdbuf->draw_epilogue_cs);
+             cmdbuf->state.rp.occlusion_epilogue_wfi = true;
+          }
++         cmdbuf->state.rp.occlusion_wait_pending = true;
+       } else {
+          emit_counter_barrier<CHIP>(cs);
+       }
