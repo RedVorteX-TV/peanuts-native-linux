@@ -1048,11 +1048,12 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
     if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
     // DRAGON BALL Xenoverse 2 on the Thor: models burst into huge stretched shapes over the screen and the rest goes black. In the first mission: vertex fetches past a
-    // buffer read 0 as on the Switch (PNL_ROBUST_BUF) cured it (DM_VK_SB_GW=1 is upstream's default by now). After ~14 minutes of play it came back, with the replay
-    // worker on (v1.3.187) and off (v1.3.188: no change, so the worker is on again), and no line in the log: the replay's per-draw reuse of what the draw before bound
-    // (vertex input and buffers kept by pointer and stamp, driver segments by their inputs, partial push descriptors) is built and pushed whole every draw instead.
-    // "DM_VK_VIN_SKIP=1" / "DM_VK_DRV_MEMO=1" / "DM_VK_DRV_STAMP=1" / "DM_VK_PUSH_DELTA=1" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
-    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_VIN_SKIP=0", "DM_VK_DRV_MEMO=0", "DM_VK_DRV_STAMP=0", "DM_VK_PUSH_DELTA=0"}) env.push_back(e);
+    // buffer read 0 as on the Switch (PNL_ROBUST_BUF) cured it. Later in play it came back (after 2 to 14 minutes) with no line in the log; neither the replay worker
+    // off (v1.3.188) nor the replay's per-draw reuse off (v1.3.190) changed it. Every run logs "shader-code pools: more than 1024 live ... later ones are placed as
+    // before (not in the table)": the game makes over a thousand small SHADER_CODE pools, the first 1024 placed only when a command or texture hands the GPU data in
+    // them (DM_VK_PLACE_SHADER_POOLS=0, the Vulkan default), the rest at once. Every one placed at once, as before that default (DM_VK_PLACE_SHADER_POOLS=1).
+    // "DM_VK_PLACE_SHADER_POOLS=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
+    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
