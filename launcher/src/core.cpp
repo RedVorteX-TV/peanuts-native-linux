@@ -898,8 +898,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     std::string out;
     int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, source, P.data}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
+    // Game settings › Profile frame rate off: none of the frame rate lines pnl_tool.py makes from the profile (profile_env), the game's own rate as before
+    const bool pfps = C.game(g.tid, "profile_fps", "1") == "1";
+    static const char *const FPS_KEYS[] = {"DM_FPS_TARGET=", "DM_FPS_LIMIT=", "DM_FPSLOCKER", "DM_PRESENT_INTERVAL=", "DM_PRESENT_HZ=", "DM_VSYNC_HZ=",
+                                           "DM_FPS_DECOUPLE=", "DM_FPS_ELAPSED_STEP=", "DM_MAIN_HANDOFF_NOTIFY="};
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
+        if (!pfps) { bool f = false; for (auto *k : FPS_KEYS) if (l.rfind(k, 0) == 0) f = true; if (f) continue; }
         if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
         if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
     }

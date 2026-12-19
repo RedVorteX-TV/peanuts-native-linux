@@ -109,6 +109,92 @@ def nacp_languages(n):
     return 0
 
 
+
+def profile_env(gt, main_build):
+    """The environment the Android app's start gives the host from the game's profile (GameActivity.settingsEnv, Profile, FrameRateCaps), with the
+    player's choices at their defaults (this launcher has no frame rate menu): the reviewed FPSLocker rows and the frame limit, the engine frame-limit
+    rows, Unreal's allocator rows, the dynamic-resolution floors and the aspect plan. Before this none reached the host on Linux: a game with FPSLocker
+    rows (Kirby and the Forgotten Land, Luigi's Mansion 3, ...) kept its own 30 fps, and a profile's fps_limit was not applied. Lines of a game's extra
+    environment come later and win"""
+    rows = {}
+    for l in gt.read_text(encoding='utf-8', errors='replace').splitlines():
+        c = [x.strip() for x in l.split('\t')]
+        if c[0] and not c[0].startswith('#'): rows.setdefault(c[0], []).append(c)
+    def join(keys, n, f=None):
+        return ';'.join(','.join(f(c) if f else c[1:n]) for k in keys for c in rows.get(k, []) if len(c) == n)
+    def one(k):
+        r = rows.get(k); return r[0][1] if r and len(r[0]) > 1 else ''
+    def num(k, d=0):
+        v = one(k); return int(v) if v.isdigit() else d
+    locker = join(('fpslocker', 'fps_memory'), 6)
+    plan = join(('fpslocker_plan', 'fps_plan'), 5)
+    plan120 = join(('fps_plan_120',), 5)
+    modes = one('fps_modes')
+    fps_limit, fps_min, fps_max = num('fps_limit'), num('fps_limit_min', 20), num('fps_limit_max', 60)
+    present_only, decoupled, owned_default = 'fps_limit_present' in rows, 'fps_decouple' in rows, 'fps_owned_default' in rows
+    elapsed = 'fps_step_elapsed' in rows
+    mb = main_build[:32].lower()
+    def matches(spec): return not spec or not mb or any(r.startswith(mb + ',') for r in spec.split(';'))
+    out = []
+    v = join(('ue_malloc',), 7)
+    if v: out.append(f'DM_UE_MALLOC={v}')
+    v = join(('fps_lock',), 7)
+    if v: out.append(f'DM_FPS_LOCK_ROWS={v}')
+    v = join(('drs_floor',), 6)
+    if v: out.append(f'DM_DRS_FLOOR_ROWS={v}')
+    v = join(('aspect_plan',), 5)
+    if v and matches(v): out.append(f'DM_ASPECT_PLAN={v}')
+    # the frame rate (GameActivity.settingsEnv with no cap of the player's: 60 fps, or the profile's fps_limit; a 60 Hz display)
+    GAME_OWNED = -2
+    opt_in = present_only and fps_limit == 0 and not decoupled   # Profile.optInPresentRate
+    limited = decoupled or fps_limit > 0 or opt_in or owned_default   # FrameRateCaps.limited
+    owned_before = opt_in or owned_default   # FrameRateCaps.ownedBefore: these start at 60 fps (FrameRateCaps.defaultLimit: every list has 60)
+    pace_max = fps_max if not decoupled and (fps_limit > 0 or opt_in) else 60
+    def normalize(x):
+        if x == GAME_OWNED: return x
+        if pace_max >= 120 and x >= 120: return 120
+        if pace_max >= 90 and x >= 90: return 90
+        return 0 if x <= 0 or x >= 60 else 45 if x >= 45 else 40 if x >= 40 else 30 if x >= 30 else 20
+    mode_caps = [GAME_OWNED] + [0 if int(r) == 60 else int(r) for r in reversed(modes.split(','))] if modes else []
+    def fps_mode(sel):
+        x = 0 if sel in (60, -1) else sel
+        return x if not modes or x in mode_caps else 0
+    pace = normalize(fps_limit if fps_limit > 0 and not owned_before else 0)   # Prefs.paceCap
+    if modes: pace = fps_mode(pace)
+    elif 0 < pace < fps_min: pace = fps_min
+    rate = pace if pace > 0 else 60   # FrameRateCaps.limitRate
+    has_plan = matches(plan)   # Profile.fpsLockerPlanMatches
+    owned = not has_plan or limited and pace == GAME_OWNED
+    if owned: out.append('DM_MAIN_HANDOFF_NOTIFY=0')
+    if not plan120 and (locker or plan) and not owned: out.append('DM_FPSLOCKER_INTERVAL=1')
+    if has_plan and plan: out.append(f'DM_FPSLOCKER_PLAN={plan}')
+    if not plan120 and locker and not owned: out.append(f'DM_FPSLOCKER={locker}')
+    target = lambda sel: 0 if fps_mode(sel) == 120 else 30 if fps_mode(sel) == 30 else 60   # Profile.fpsModeTarget
+    if owned:
+        out += ['DM_FPSLOCKER=', 'DM_FPSLOCKER_OWNED=1', 'DM_FPSLOCKER_INTERVAL=0', 'DM_FPS_TARGET=0', 'DM_FPS_LIMIT=0',
+                'DM_PRESENT_INTERVAL=game', 'DM_PRESENT_HZ=60', 'DM_VSYNC_HZ=60', 'DM_FPS_DECOUPLE=0']
+    elif plan120:   # Profile.fpsModeEnv at a rate of 60 or under
+        r = 30 if fps_mode(pace) == 30 else 60
+        out += ['DM_FPSLOCKER_PLAN=', 'DM_FPSLOCKER=', 'DM_FPSLOCKER_INTERVAL=0', f'DM_FPS_TARGET={target(pace)}', f'DM_FPS_LIMIT={r}',
+                'DM_PRESENT_INTERVAL=game', 'DM_PRESENT_HZ=60', 'DM_VSYNC_HZ=60']
+    elif decoupled:   # Prefs.paced
+        out += ['DM_PRESENT_INTERVAL=display', 'DM_PRESENT_HZ=60', 'DM_FPS_TARGET=0', f'DM_FPS_LIMIT={rate}']
+    elif limited:
+        if plan120 or (modes and not locker and not plan): out.append(f'DM_FPS_TARGET={target(pace)}')   # Profile.usesFpsModeTarget
+        if pace_max > 60 or opt_in:
+            out += ['DM_PRESENT_HZ=60', 'DM_VSYNC_HZ=60']
+            if not elapsed: out.append('DM_FPS_TARGET=0')
+            if opt_in or elapsed: out.append('DM_PRESENT_INTERVAL=display')
+        # Android passes the limit only for a cap of the player's or an owned_before game: the host there takes the profile's fps_limit itself
+        # (hle_fpslock.c: DM_GAME_FPS_LIMIT on Android only), which on Linux takes this line
+        out.append(f'DM_FPS_LIMIT={rate}')
+    elif num('fps_target') == 0:   # the fps_target list: the main screen's default of 60 (FrameRateCaps.targetDefault); a profile's own fps_target the host starts at itself
+        out.append('DM_FPS_TARGET=60')
+    if elapsed: out.append('DM_FPS_ELAPSED_STEP=1')
+    last = {l.partition('=')[0]: l for l in out}   # a key set twice: the later line, as the launcher's environment takes it
+    return [l for l in out if last[l.partition('=')[0]] is l]
+
+
 def launch(pack_dir, nup_path, data):
     import nup
     pack_dir, nup_path, data = Path(pack_dir).resolve(), Path(nup_path).resolve(), Path(data).resolve()
@@ -198,6 +284,10 @@ def launch(pack_dir, nup_path, data):
     pg = prof / f'{tid}.programs'
     if progs.is_file() and progs.stat().st_size % 64 == 0: pg.write_bytes(progs.read_bytes())
     elif pg.exists(): pg.unlink()
+    gt = gdir / 'game.tsv' if (gdir / 'game.tsv').is_file() else pack_dir / 'game.tsv'
+    if gt.is_file():
+        try: out += profile_env(gt, main_id)
+        except Exception as e: print(f'# profile rows not read: {e}', file=sys.stderr)
     out += [f'DM_PROFILE_PATH={pbin}', f'DM_PROFILE_SEED={seed if seed.stat().st_size else ""}',
             f'DM_PROFILE_PAIRS={pf if pairs else ""}', f'DM_PROFILE_PROGRAMS={pg if pg.is_file() else ""}']
     print('\n'.join(out))
