@@ -573,6 +573,79 @@ EDITS = [
 # (FATAL from main+0xb0a34, two minutes into play). The fatal block at main+0xb0a1c is entered only by a branch; it now goes to Free's own epilogue (main+0xb0878, the one
 # the block before it branches to): the block is not freed (leaked) and the game goes on
 FFR_MAIN = '84e182f72ee1da4f477804bd05b54c15'
+# Shaders made while the game runs (pnl_tool.py live-shaders, the launcher's live shader worker): opened by the host as they come
+LIVE_C = r'''#ifdef PEANUTS_LINUX
+// PNL (scripts/patch_upstream.py): shaders made while the game runs. The launcher's live shader worker translates the shaders this host saved because the library
+// lacked them (DM_NVN_SHDUMP) into small libraries in PNL_LIVE_SHLIB_DIR (pnl_tool.py live-shaders: lib-<time>.lib, each written whole and renamed in). Every 2 s
+// (pnl_live_poll, from the draws' program lookup) a new one is opened, checked as a mod's library is, and searched after the game's and the mods' (lib_find). A
+// program with a missing shader is not kept on Linux (the rekey edit), and pnl_live_gen empties the draws' program cache (vka_draw.c prog_ps), so its next draw
+// finds the new shader: the parts that drew nothing draw a few seconds after the worker has made them, without a rebuild. Libraries are never closed (their
+// shaders stay in use)
+#define PNL_LIVE_MAX 64
+static vka_shlib g_live[PNL_LIVE_MAX]; static _Atomic unsigned g_nlive; _Atomic unsigned pnl_live_gen;
+static char g_live_seen[2 * PNL_LIVE_MAX][80]; static unsigned g_nlive_seen;   // the names opened or refused (each tried once)
+static const dmsh_vk_entry *pnl_live_find(uint64_t key, const vka_shlib **L) {
+    unsigned n = atomic_load_explicit(&g_nlive, memory_order_acquire);
+    for (unsigned i = n; i-- > 0;) { const dmsh_vk_entry *e = vka_shlib_find(&g_live[i], key); if (e) { *L = &g_live[i]; return e; } }
+    return NULL;
+}
+static int pnl_live_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+void pnl_live_poll(void) {
+    static const char *dir; static int init; static _Atomic uint64_t next; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (now < atomic_load_explicit(&next, memory_order_relaxed) || g_lib_state <= 0) return;
+    if (pthread_mutex_trylock(&mu)) return;
+    atomic_store(&next, now + 2000000000ull);
+    if (!init) { dir = getenv("PNL_LIVE_SHLIB_DIR"); init = 1; }
+    DIR *d = dir && *dir ? opendir(dir) : NULL;
+    if (d) {
+        static char names[256][80]; unsigned nn = 0; struct dirent *de;
+        while ((de = readdir(d)) && nn < 256) { size_t l = strlen(de->d_name); if (de->d_name[0] != '.' && l > 4 && l < 80 && !strcmp(de->d_name + l - 4, ".lib")) snprintf(names[nn++], 80, "%s", de->d_name); }
+        closedir(d);
+        qsort(names, nn, 80, pnl_live_cmp);
+        unsigned added = 0, n = atomic_load(&g_nlive);
+        for (unsigned i = 0; i < nn && n < PNL_LIVE_MAX && g_nlive_seen < 2 * PNL_LIVE_MAX; i++) {
+            int seen = 0; for (unsigned k = 0; k < g_nlive_seen; k++) if (!strcmp(g_live_seen[k], names[i])) { seen = 1; break; }
+            if (seen) continue;
+            snprintf(g_live_seen[g_nlive_seen++], 80, "%s", names[i]);
+            char p[1200], err[256] = ""; snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+            vka_shlib *L = &g_live[n];
+            if (!vka_shlib_open(L, p, DMSH_CHAIN, DMSH_VK_CHAIN, DM_GAME_ID, DMSH_VK_ABI, err, sizeof err)) { VRED("live shader library %s refused: %s", p, err); continue; }
+            if (L->differs != g_lib.differs || L->h->subgroup_size != g_lib.h->subgroup_size || L->h->ssbo_align != g_lib.h->ssbo_align) {
+                VRED("live shader library %s refused: made for other translator answers or another ABI than the game's library", p); vka_shlib_close(L); continue; }
+            VLOG("live shader library %s: %u shaders made while the game runs, searched after the game's", p, L->h->entry_count);
+            atomic_store_explicit(&g_nlive, ++n, memory_order_release); added++;
+        }
+        if (added) atomic_fetch_add(&pnl_live_gen, 1);
+    }
+    pthread_mutex_unlock(&mu);
+}
+#endif
+'''
+
+LIVE_EDITS = [
+    ('dm/gfx/vk_android/vka_shader.c',
+     'static const dmsh_vk_entry *lib_find(uint64_t key, const vka_shlib **L) {\n',
+     LIVE_C + 'static const dmsh_vk_entry *lib_find(uint64_t key, const vka_shlib **L) {\n'),
+    ('dm/gfx/vk_android/vka_shader.c',
+     '    for (unsigned i = 0; !e && i < g_nmlib; i++) if ((e = vka_shlib_find(&g_mlib[i], key))) *L = &g_mlib[i];\n    return e;\n',
+     '    for (unsigned i = 0; !e && i < g_nmlib; i++) if ((e = vka_shlib_find(&g_mlib[i], key))) *L = &g_mlib[i];\n'
+     '#ifdef PEANUTS_LINUX\n    if (!e) e = pnl_live_find(key, L);   // PNL: shaders made while the game runs (above)\n#endif\n    return e;\n'),
+    ('dm/gfx/vk_android/vka_shader.c',
+     "    mod_libs_load();   // PEANUTS: the mods' own shaders (above)\n",
+     "    mod_libs_load();   // PEANUTS: the mods' own shaders (above)\n#ifdef PEANUTS_LINUX\n    pnl_live_poll();   // PNL: the live libraries made in earlier runs\n#endif\n"),
+    ('dm/gfx/vk_android/vka_draw.c',
+     '    uint64_t sr = p->serial; typeof(g_pm[0]) *m = &g_pm[(sr ^ sr >> 6) & 63];\n',
+     '#ifdef PEANUTS_LINUX   // PNL: a live shader library opened (vka_shader.c pnl_live_poll): the cached programs are looked up again, a missing shader may be there now\n'
+     '    { extern void pnl_live_poll(void); extern _Atomic unsigned pnl_live_gen; static unsigned gen; pnl_live_poll();\n'
+     '      unsigned g = atomic_load_explicit(&pnl_live_gen, memory_order_relaxed); if (g != gen) { memset(g_pm, 0, sizeof g_pm); gen = g; } }\n'
+     '#endif\n'
+     '    uint64_t sr = p->serial; typeof(g_pm[0]) *m = &g_pm[(sr ^ sr >> 6) & 63];\n'),
+]
+EDITS += LIVE_EDITS
+
+
 def ffr_patches(root):
     p = root / 'dm/games/0100606026F12000/patches.py'
     if p.exists():

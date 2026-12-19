@@ -244,6 +244,7 @@ def fps_env(p, chosen, main_build, hz):
     if not p.fps_plan_120 and (p.fps_locker or p.fps_locker_plan) and not owned: env.append('DM_FPSLOCKER_INTERVAL=1')
     if has_plan and p.fps_locker_plan: env.append('DM_FPSLOCKER_PLAN=' + p.fps_locker_plan)
     if not p.fps_plan_120 and p.fps_locker and not owned: env.append('DM_FPSLOCKER=' + p.fps_locker)
+    if owned: env.append('DM_MAIN_HANDOFF_NOTIFY=0')   # upstream b485d7d
     if owned:
         env += ['DM_FPSLOCKER=', 'DM_FPSLOCKER_OWNED=1', 'DM_FPSLOCKER_INTERVAL=0', 'DM_FPS_TARGET=0', 'DM_FPS_LIMIT=0',
                 'DM_PRESENT_INTERVAL=game', 'DM_PRESENT_HZ=60', 'DM_VSYNC_HZ=60', 'DM_FPS_DECOUPLE=0']
@@ -263,6 +264,7 @@ def fps_env(p, chosen, main_build, hz):
     else:
         cap = fps_cap(p, chosen)
         if cap >= 0: env.append(f'DM_FPS_TARGET={cap}')
+    if p.elapsed_frame_step: env.append('DM_FPS_ELAPSED_STEP=1')   # upstream b485d7d
     if p.thermal_cap: env.append('DM_THERMAL_CAP=1')
     kind, ch, _ = fps_choices(p)
     running = GAME_OWNED if owned else (mode if kind == 'limit' else fps_cap(p, chosen))
@@ -280,6 +282,30 @@ def fps_caps_cmd(tid):
     print(f'list {kind}'); print(f'default {dflt}')
     for v, label in ch: print(f'{v}\t{label}')
     return 0
+
+
+def profile_env(gt, main_build):
+    """The rest of the environment the Android app's start gives the host from the game's profile (upstream's profile_env, christianball123 b485d7d):
+    Unreal's allocator rows, the engine frame-limit rows, the dynamic-resolution floors and the aspect plan. The frame rate itself (FPSLocker rows,
+    the frame limit, the player's cap) is fps_env's, which this fork already had with the launcher's Frame rate cap"""
+    rows = {}
+    for l in gt.read_text(encoding='utf-8', errors='replace').splitlines():
+        c = [x.strip() for x in l.split('\t')]
+        if c[0] and not c[0].startswith('#'): rows.setdefault(c[0], []).append(c)
+    def join(keys, n):
+        return ';'.join(','.join(c[1:n]) for k in keys for c in rows.get(k, []) if len(c) == n)
+    mb = main_build[:32].lower()
+    def matches(spec): return not spec or not mb or any(r.startswith(mb + ',') for r in spec.split(';'))
+    out = []
+    v = join(('ue_malloc',), 7)
+    if v: out.append(f'DM_UE_MALLOC={v}')
+    v = join(('fps_lock',), 7)
+    if v: out.append(f'DM_FPS_LOCK_ROWS={v}')
+    v = join(('drs_floor',), 6)
+    if v: out.append(f'DM_DRS_FLOOR_ROWS={v}')
+    v = join(('aspect_plan',), 5)
+    if v and matches(v): out.append(f'DM_ASPECT_PLAN={v}')
+    return out
 
 
 def launch(pack_dir, nup_path, data, fps=None, hz=60):
@@ -375,6 +401,10 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
     pg = prof / f'{tid}.programs'
     if progs.is_file() and progs.stat().st_size % 64 == 0: pg.write_bytes(progs.read_bytes())
     elif pg.exists(): pg.unlink()
+    gt = gdir / 'game.tsv' if (gdir / 'game.tsv').is_file() else pack_dir / 'game.tsv'
+    if gt.is_file():
+        try: out += profile_env(gt, main_id)
+        except Exception as e: print(f'# profile rows not read: {e}', file=sys.stderr)
     out += [f'DM_PROFILE_PATH={pbin}', f'DM_PROFILE_SEED={seed if seed.stat().st_size else ""}',
             f'DM_PROFILE_PAIRS={pf if pairs else ""}', f'DM_PROFILE_PROGRAMS={pg if pg.is_file() else ""}']
     print('\n'.join(out))
@@ -1117,6 +1147,11 @@ def new_profile(nup_path, tid, out_root, name=''):
             print(f'provisional profile: {out / "game.tsv"}', flush=True)
             print((out / 'game.tsv').read_text(encoding='utf-8'), flush=True)
         else: print(f'provisional profile: reusing {out / "game.tsv"}', flush=True)
+        # game patches this release ships for an experimental profile (builder/game-patches/<id>/patches.py, in the engine copy as pnl-game-patches): MATCH_CUTS the
+        # rewrite takes from the profile (DM_GAMES_DIR); a changed file changes the rewrite's key, so the game's code is rewritten with it
+        gp = ENGINE / 'pnl-game-patches' / tid / 'patches.py'
+        if gp.is_file() and (not (out / 'patches.py').is_file() or (out / 'patches.py').read_bytes() != gp.read_bytes()):
+            shutil.copyfile(gp, out / 'patches.py'); print(f'game patches: {gp.parent.name}/patches.py put into the profile', flush=True)
         mapf = out / 'shader_map.tsv'
         if 'no nvn shaders' in (out / 'game.tsv').read_text(encoding='utf-8', errors='replace').lower():
             print('shaders: none to split (the game draws through Vulkan or OpenGL)', flush=True); return
@@ -1174,6 +1209,51 @@ def after_pack(pack_dir, tid, out_root):
     print(f'mem_used {used:#x}: from the rewritten modules ({", ".join(mods)})', flush=True)
 
 
+def live_shaders(dump_dir, game_lib, live_dir):
+    """Shaders made while the game runs (the launcher's live shader worker, while the game is played): the shaders the host saved because its library lacked them
+    (DM_NVN_SHDUMP: <key>.ctl + <key>.code in dump_dir) that neither the game's library (game_lib, or -) nor an earlier live library (live_dir/*.lib) has, translated
+    as upstream translates a mod's own shaders (dm/peanuts/mods/mod_shaders.py: a library the host searches after the game's) into live_dir/lib-<time>.lib. The
+    host opens each new .lib there within a few seconds (scripts/patch_upstream.py PNL_LIVE_SHLIB_DIR), so the parts that were black draw without a rebuild.
+    DM_GAME: the game's profile folder. Prints live=<file>, live=none (nothing new) or the build's [RED] lines"""
+    import time
+    dump_dir, live = Path(dump_dir), Path(live_dir)
+    live.mkdir(parents=True, exist_ok=True)
+    sys.path[:0] = [str(ENGINE / 'dm/peanuts/mods'), str(ENGINE / 'dm/gfx/tools'), str(ENGINE / 'dm/tools')]
+    import mod_shaders as M
+    import shader_split as S
+    def scan(_romfs, split_dir):   # in place of the mod's RomFS scan: the saved shaders alone (shader_split.py nvn_dumps, as a split takes them)
+        dumps = S.nvn_dumps(str(dump_dir))
+        t = S.split_tables([], [], [], dumps, 1, None, {}, None)
+        S.write_outputs(t, os.path.join(split_dir, 'pkg'), *(os.path.join(split_dir, n) for n in M.TABLES))
+        return len(dumps)
+    game_keys = M.library_keys
+    def library_keys(path):   # the game's keys and every earlier live library's: only what none has is translated
+        keys = set(game_keys(path))
+        for f in sorted(live.glob('*.lib')): keys |= game_keys(str(f))
+        return keys
+    M.scan, M.library_keys = scan, library_keys
+    if 'XLATE' not in os.environ:   # the translator as the Peanuts build runs it (pack_android.py peanuts_env)
+        sys.path.insert(0, str(ENGINE / 'peanuts/scripts'))
+        import prepare_pc_translator
+        os.environ['XLATE'] = str(prepare_pc_translator.resolve())
+    os.environ.setdefault('DMSH_VK_ZSTD_LEVEL', '3')
+    out = live / f'.work-{os.getpid()}'
+    shutil.rmtree(out, ignore_errors=True)
+    os.environ['PN_MOD_SHADERS_WORK'] = str(live / f'.scan-{os.getpid()}')
+    try:
+        empty = out / 'romfs'; empty.mkdir(parents=True)
+        code = M.main([str(empty), game_lib, str(out)])
+        if code: print(f'[RED] live shaders: the build ended with code {code}'); return code
+        lib = next(iter(sorted(out.glob('v-*/' + M.LIB))), None)
+        if lib is None: print('live=none'); return 0
+        dst = live / f'lib-{int(time.time() * 1000)}.lib'
+        os.replace(lib, dst)   # one rename: the host opens only whole .lib files
+        print(f'live={dst}')
+        return 0
+    finally:
+        shutil.rmtree(out, ignore_errors=True); shutil.rmtree(live / f'.scan-{os.getpid()}', ignore_errors=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
@@ -1183,6 +1263,7 @@ def main():
             f = o.get('--fps', '')
             return launch(a[1], a[2], a[3], int(f) if re.fullmatch(r'-?\d+', f) else None, int(o['--hz']) if o.get('--hz', '').isdigit() else 60)
     if len(a) == 2 and a[0] == 'fps-caps': return fps_caps_cmd(a[1])
+    if len(a) == 4 and a[0] == 'live-shaders': return live_shaders(a[1], a[2], a[3])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
     if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
     if len(a) == 4 and a[0] == 's2-launch': return s2_launch(a[1], a[2], a[3])

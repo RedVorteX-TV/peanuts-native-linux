@@ -591,6 +591,8 @@ void Library::rescan() {
 void Library::refresh_builds() { std::lock_guard<std::mutex> g(mu); for (auto &x : games) refresh_build(x); generation++; }
 std::vector<Game> Library::snapshot() { std::lock_guard<std::mutex> g(mu); return games; }
 
+// the libraries of the shaders made while the game runs (live_shaders_start)
+static std::string live_lib_dir(const std::string &tid) { return P.data + "/live-shaders/" + tid; }
 // ---------- build ----------
 std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     Game g = g0;
@@ -658,6 +660,16 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     if (hand) j.add_line("Using Asterwake's own profile of this game (from its repository), with its shared program");
                     else { run_capture({"rm", "-rf", prof + "/" + T}, {}, ro); j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)"); }
                 }
+                // A Switch 2 profile without shader tables (Cherry Native's, ci/s2_cherry.txt): the packer takes this dump's (ci/aw/patch_adopt_tables.py) into the
+                // writable copy of the engine, which a new release copies again; they are kept beside the build and put back, so the next build does not scan every file again
+                std::string tabs = d + "/tables", pdir = P.cherry + "/dm/games/" + T;
+                const bool own_tables = s2 && is_dir(P.cherry_src + "/dm/games/" + T) && !is_file(P.cherry_src + "/dm/games/" + T + "/shader_map.tsv");
+                static const char *const TABLES[] = {"shader_map.tsv", "shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"};
+                if (own_tables) {
+                    j.add_line("Switch 2 profile from Cherry Native (experimental, tested on a Mac only): its shaders are found in your game files");
+                    if (!is_file(pdir + "/shader_map.tsv") && is_file(tabs + "/shader_map.tsv"))
+                        for (auto *t : TABLES) if (is_file(tabs + "/" + t)) write_file(pdir + "/" + t, read_file(tabs + "/" + t, 1u << 30));
+                }
                 j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
                 int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
@@ -702,6 +714,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     return rc;
                 }
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
+                if (own_tables && is_file(pdir + "/shader_map.tsv")) { mkdirs(tabs); for (auto *t : TABLES) if (is_file(pdir + "/" + t)) write_file(tabs + "/" + t, read_file(pdir + "/" + t, 1u << 30)); }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
                 j.set_phase("Ready to play"); j.progress = 1.f;
                 return 0;
@@ -815,10 +828,24 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
               const char *w = getenv("DMSH_VK_WORKERS");
               env.push_back("DMSH_VK_WORKER=" + P.python); env.push_back("DMSH_VK_WORKERS=" + std::string(w && *w ? w : std::to_string(n).c_str())); }
             int rc = job_run(j, argv, env, on_line);
+            // A .nup the build reused whose code no longer reads whole ("segment decompresses to ... bytes, not the ... of the header: the file is damaged": Pokémon
+            // Legends: Z-A, its .nup on the SD card damaged since the build that made it). The .nup is made again from the game's own files, once
+            auto damaged = [&] { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("the file is damaged") != std::string::npos) return true; return false; };
+            if (rc && !j.cancelled && !force && damaged()) {
+                j.add_line("The game's .nup from an earlier build is damaged: making it again from your game files");
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("the file is damaged") != std::string::npos) e.replace(e.find("the file is damaged"), 19, "the copy is damaged");
+                  j.errors.clear(); }
+                auto at = std::find(argv.begin(), argv.end(), std::string("--"));
+                argv.insert(at, "--force-nup");
+                rc = job_run(j, argv, env, on_line);
+                if (rc && !j.cancelled && damaged())
+                    j.add_line("[RED] The game's code is damaged in your game files too (the base game, the update or the DLC): dump them again from the console, then build again");
+            }
             if (rc) return rc;
             Game t = g; refresh_build(t);
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
             if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the builder finished without making " + pack + "/pack.tsv"); return 1; }
+            { std::string o; run_capture({"rm", "-rf", live_lib_dir(g.tid)}, {}, o); }   // the shaders made while playing: the new library is made again (an experimental profile's takes them in)
             { std::string mk = code_mods_key(g.tid); write_file(g.build_dir + "/.pnl-built", P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk) + "\n"); }
             // the title's icon the builder writes beside the .nup
             std::string icon = P.cache + "/icons/" + g.tid + ".png";
@@ -942,6 +969,42 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); return -1; }
     return pid;
 }
+// ---------- shaders made while the game runs ----------
+static std::string live_dump_dir(const Game &g) { return g.cat && g.cat->provisional ? provisional_dir() + "/" + g.tid + ".shdump" : P.data + "/shdump/" + g.tid; }
+// The live shader worker, while the game runs: every 3 s the shaders the host saved (a .code and a .ctl each); when there are new ones and none came in the last
+// check, pnl_tool.py live-shaders translates those that no library has yet (at the lowest priority, on two cores) into a library the host opens as it plays.
+// One worker at a time; it ends with the game (a translation it started still finishes: the next start opens its library)
+static std::atomic<bool> g_live_busy{false};
+static void live_shaders_start(pid_t pid, const Game &g, const std::string &dump) {
+    if (g_live_busy.exchange(true)) return;
+    std::string prof = g.cat && g.cat->provisional && is_file(provisional_dir() + "/" + g.tid + "/game.tsv") ? provisional_dir() + "/" + g.tid : P.engine + "/dm/games/" + g.tid;
+    std::string lib = "-";   // the game's own library: the pack's newest shaders/v-*/dmsh_vk.lib
+    { time_t bt = 0; std::string sd = g.pack_dir + "/shaders";
+      if (DIR *d = opendir(sd.c_str())) { while (dirent *e = readdir(d)) { std::string n = e->d_name; if (n.rfind("v-", 0) != 0) continue;
+          std::string f = sd + "/" + n + "/dmsh_vk.lib"; struct stat st; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; lib = f; } } closedir(d); } }
+    std::string live = live_lib_dir(g.tid), log = P.logs + "/" + g.tid + "-live-shaders.log";
+    std::vector<std::string> env = tool_env(); env.push_back("DM_GAME=" + prof); env.push_back("J=2"); env.push_back("TMPDIR=" + P.cache + "/tmp");
+    std::thread([pid, dump, lib, live, log, env] {
+        std::set<std::string> done; size_t last = (size_t)-1;
+        while (kill(pid, 0) == 0) {
+            std::set<std::string> have;
+            if (DIR *d = opendir(dump.c_str())) { while (dirent *e = readdir(d)) { std::string n = e->d_name;
+                if (n.size() > 5 && n.compare(n.size() - 5, 5, ".code") == 0 && is_file(dump + "/" + n.substr(0, n.size() - 5) + ".ctl")) have.insert(n); } closedir(d); }
+            bool fresh = false; for (auto &n : have) if (!done.count(n)) { fresh = true; break; }
+            if (fresh && have.size() == last) {   // new shaders, and none came since the last check: the game is past the place that wanted them
+                std::string out; auto t0 = std::chrono::steady_clock::now();
+                int rc = run_capture({"nice", "-n", "19", P.python, P.engine + "/pnl_tool.py", "live-shaders", dump, lib, live}, env, out);
+                long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                std::string head = now_stamp() + " " + std::to_string(have.size()) + " saved shaders, " + std::to_string(ms / 1000) + " s, exit " + std::to_string(rc) + "\n";
+                if (FILE *f = fopen(log.c_str(), "a")) { fputs(head.c_str(), f); fputs(out.c_str(), f); fputs("\n", f); fclose(f); }
+                done = have;   // a shader the translator refused is not tried again in this run
+            }
+            last = have.size();
+            for (int i = 0; i < 30 && kill(pid, 0) == 0; i++) usleep(100000);
+        }
+        g_live_busy = false;
+    }).detach();
+}
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (aw_mode(g)) return play_start_s2(g, log_path, error);
     const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
@@ -951,8 +1014,13 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     mkdirs(P.data + "/fps");
     int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, source, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
     std::vector<std::string> env; std::string save_id = g.tid;
+    // Game settings › Profile frame rate off: none of the frame rate lines pnl_tool.py makes from the profile (profile_env), the game's own rate as before
+    const bool pfps = C.game(g.tid, "profile_fps", "1") == "1";
+    static const char *const FPS_KEYS[] = {"DM_FPS_TARGET=", "DM_FPS_LIMIT=", "DM_FPSLOCKER", "DM_PRESENT_INTERVAL=", "DM_PRESENT_HZ=", "DM_VSYNC_HZ=",
+                                           "DM_FPS_DECOUPLE=", "DM_FPS_ELAPSED_STEP=", "DM_MAIN_HANDOFF_NOTIFY="};
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
+        if (!pfps) { bool f = false; for (auto *k : FPS_KEYS) if (l.rfind(k, 0) == 0) f = true; if (f) continue; }
         if (l.rfind("PNL_SAVE_ID=", 0) == 0) save_id = l.substr(12);
         if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
     }
@@ -1038,16 +1106,20 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // the list is cut here"), effects drew as boxes of static and a texture copy read a garbage texture address and crashed (vka_tex_get). Inline: 12 minutes at 60 fps,
     // no cut list, no static, no crash. "DM_VK_WORKER=1" / "DM_VK_SB_GW=0" in the game's extra environment turn them back
     if (!aw && g.tid == "01003D200BAA2000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_WORKER=0"); }
-    // DRAGON BALL Xenoverse 2 on the Thor: the first mission's models burst into huge stretched shapes over the screen, as above: DM_VK_SB_GW=1, and vertex fetches past
-    // a buffer read 0 as on the Switch (PNL_ROBUST_BUF). "DM_VK_SB_GW=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
-    if (!aw && g.tid == "010078D000F88000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("PNL_ROBUST_BUF=1"); }
+    // DRAGON BALL Xenoverse 2 on the Thor: models burst into huge stretched shapes over the screen and the rest goes black. In the first mission: vertex fetches past a
+    // buffer read 0 as on the Switch (PNL_ROBUST_BUF) cured it. Later in play it came back (after 2 to 14 minutes) with no line in the log; neither the replay worker
+    // off (v1.3.188) nor the replay's per-draw reuse off (v1.3.190) changed it. Every run logs "shader-code pools: more than 1024 live ... later ones are placed as
+    // before (not in the table)": the game makes over a thousand small SHADER_CODE pools, the first 1024 placed only when a command or texture hands the GPU data in
+    // them (DM_VK_PLACE_SHADER_POOLS=0, the Vulkan default), the rest at once. Every one placed at once, as before that default (DM_VK_PLACE_SHADER_POOLS=1).
+    // "DM_VK_PLACE_SHADER_POOLS=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
+    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
         std::string fx = read_file(g.pack_dir + "/main.fixups.tsv");
         if (!fx.empty() && fx.find("UE_MALLOC_VT") == std::string::npos) env.push_back("DM_ALIAS_SIZE=0x1040000000");
     }
-    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main; "alpine", Alpine's Thor Max patches).
+    // The Vulkan driver: the system's (ArmadaOS's Turnip) or one bundled in the AppImage (ci/build_turnip.sh: "stable", the newest Mesa release; "newest", Mesa's main).
     // A game's own choice wins over Settings'. The loader reads only the bundled manifest, whose library path is relative to it
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
       std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
@@ -1101,6 +1173,15 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
           env.push_back("DM_COOP_DISCOVERY=0"); env.push_back("DM_UID=" + local_player_id()); env.push_back("DM_COOP_MODS=" + local_mods_value(g.tid));
           env.push_back("DM_COOP_INTERNET=0"); env.push_back("DM_COOP_ROOM=");
       } }
+    // Shaders made while the game runs (Game settings › Make missing shaders while playing, on by default): the host saves each shader its library lacks
+    // (DM_NVN_SHDUMP: an experimental profile's .shdump folder, which Build again also reads, else data/shdump/<title ID>), the live shader worker translates them
+    // (live_shaders_start, pnl_tool.py live-shaders) and the host opens what it makes from PNL_LIVE_SHLIB_DIR within a few seconds (scripts/patch_upstream.py)
+    const bool live_sh = replay.empty() && C.game(g.tid, "live_shaders", "1") == "1";
+    if (live_sh) {
+        bool have_dump = false; for (auto &e : env) if (e.rfind("DM_NVN_SHDUMP=", 0) == 0) have_dump = true;
+        if (!have_dump) { mkdirs(live_dump_dir(g)); env.push_back("DM_NVN_SHDUMP=" + live_dump_dir(g)); }
+        mkdirs(live_lib_dir(g.tid)); env.push_back("PNL_LIVE_SHLIB_DIR=" + live_lib_dir(g.tid));
+    }
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
     log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
@@ -1114,6 +1195,7 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     pid_t pid = spawn({P.bin + "/peanuts-run", g.pack_dir}, e2, fd, true);
     close(fd);
     if (pid < 0) { error = "The game player did not start."; clocks(false); return -1; }
+    if (live_sh) { std::string dump = live_dump_dir(g); for (auto &e : env) if (e.rfind("DM_NVN_SHDUMP=", 0) == 0) dump = e.substr(14); live_shaders_start(pid, g, dump); }
     return pid;
 }
 bool play_poll(pid_t pid, int &rc) {

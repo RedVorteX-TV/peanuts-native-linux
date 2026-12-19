@@ -562,7 +562,7 @@ static void screen_game() {
                 if (k != std::string::npos) st_split = atoi(stamp.c_str() + k + 14);
             }
             if (st_saved > st_split)
-                info_row("Shaders", std::to_string(st_saved - st_split) + " new shaders were saved while you played (parts that showed black). Press Build again to add them.", C_WARN);
+                info_row("Shaders", std::to_string(st_saved - st_split) + " new shaders were saved while you played (parts that showed black). They are made while you play (Game settings); Build again also puts them in the game's own library.", C_DIM);
         }
     } else if (!aw_mode(g)) info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page. Asterwake's engine may run it: Game settings, Engine.", C_DIM);
     if (aw_mode(g) && !(g.cat && g.cat->s2))
@@ -896,9 +896,9 @@ static void screen_settings() {
     if (toggle_row("Rumble", nullptr, C.on("rumble", true), w)) C.set("rumble", C.on("rumble", true) ? "0" : "1");
     if (toggle_row("Background shader builds", "Smoother start; a few effects may pop in late the first time", C.on("pso_async", true), w)) C.set("pso_async", C.on("pso_async", true) ? "0" : "1");
     { std::vector<std::pair<std::string, std::string>> o = {{"system", "ArmadaOS's"}};
-      for (const char *d : {"stable", "newest", "alpine"}) { std::string ver = trim(read_file(P.share + "/turnip/" + d + "/VERSION")); if (!ver.empty()) o.push_back({d, std::string(d[0] == 's' ? "Stable " : d[0] == 'n' ? "Newest " : "Alpine ") + ver}); }
+      for (const char *d : {"stable", "newest"}) { std::string ver = trim(read_file(P.share + "/turnip/" + d + "/VERSION")); if (!ver.empty()) o.push_back({d, std::string(d[0] == 's' ? "Stable " : "Newest ") + ver}); }
       std::string v = C.get("gpu_driver", "system");
-      if (o.size() > 1 && choice_row("Graphics driver", "The Turnip GPU driver games use. Try another if models stretch or the picture flickers: Stable is Mesa's newest release, Newest its development version, Alpine the Thor Max-tuned Turnip from the Alpine project", o, v, w)) C.set("gpu_driver", v); }
+      if (o.size() > 1 && choice_row("Graphics driver", "The Turnip GPU driver games use. Try another if models stretch or the picture flickers: Stable is Mesa's newest release, Newest its development version", o, v, w)) C.set("gpu_driver", v); }
     { std::string v = C.get("display", "0");
       if (choice_row("Screen", "Which display games open on (the Thor's top screen is the first)", {{"0", "First"}, {"1", "Second"}}, v, w)) C.set("display", v); }
     if (toggle_row("Play in a window", "For Desktop Mode; F11 switches while playing", C.on("windowed", false), w)) C.set("windowed", C.on("windowed", false) ? "0" : "1");
@@ -1526,6 +1526,8 @@ static void screen_game_settings() {
     { std::string tid = g.tid; bool fits = !amiibo_fitting(tid).empty();
       link_row("amiibo", std::string(amiibo_on(tid) ? "On" : "Off") + (fits ? " · this game uses amiibo" : "") + " · your amiibo and the stand", w, [tid] { g_amiibo_tid = tid; go(Screen::Amiibo); g_focus_first = true; }); }
     if (toggle_row("Background shader builds", nullptr, gv("pso_async", "1") == "1", w)) C.set(key("pso_async"), gv("pso_async", "1") == "1" ? "0" : "1");
+    if (toggle_row("Make missing shaders while playing", "Parts that draw black or invisible are translated in the background and appear a few seconds later, without a rebuild", gv("live_shaders", "1") == "1", w)) C.set(key("live_shaders"), gv("live_shaders", "1") == "1" ? "0" : "1");
+    if (toggle_row("Profile frame rate", "On: the game's profile sets its frame rate as on Android (60 fps unlocks, frame limits). Off: the game's own rate", gv("profile_fps", "1") == "1", w)) C.set(key("profile_fps"), gv("profile_fps", "1") == "1" ? "0" : "1");
     if (toggle_row("RAM saver", "Keeps big texture pools in a file instead of memory (for the largest games)", gv("ram_saver", "0") == "1", w)) C.set(key("ram_saver"), gv("ram_saver", "0") == "1" ? "0" : "1");
     { std::string d = guest_uncached_default(g.tid);
       if (toggle_row("Uncached GPU memory", "Try it if the game shows torn models, garbled text or crashes. Off is faster", gv("guest_uncached", d.c_str()) == "1", w))

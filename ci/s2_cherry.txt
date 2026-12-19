@@ -1,0 +1,34 @@
+# Switch 2 profiles from Cherry Native (skoghostz/cherry-native: nxnative's newer profiles, "experimental, Mac-tested only" there) for games Asterwake has no profile of.
+# ci/build_s2.sh puts each into Asterwake's tree when Asterwake has none of its own and builds its program; one that does not build is left out. They carry no shader
+# tables: the packer takes the dump's (ci/aw/patch_adopt_tables.py). The first line not a comment: the repository and its commit
+https://github.com/skoghostz/cherry-native.git 8d86ac04ced80943cb95df70c2df46a2af117c91
+040000B0196AA000	Red Dead Redemption: Nintendo Switch 2 Edition
+04000470212CE000	Kunitsu-Gami: Path of the Goddess
+0400101024F7A000	Resident Evil 7 Biohazard Gold Edition
+040012F028BC2000	The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition
+040013C00E930000	Hollow Knight: Silksong – Nintendo Switch 2 Edition
+0400152000022000	Mario Kart 8 Deluxe
+0400303021AAC000	DELTARUNE
+0400341027E14000	Stellar Blade Complete Edition
+0400453019AA8001	Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition
+04006F8002326000	Animal Crossing: New Horizons – Nintendo Switch 2 Edition
+040074F013262001	Xenoblade Chronicles 3 – Nintendo Switch 2 Edition
+04007EF00011E001	The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition
+04008C6024BB4000	The Elder Scrolls V: Skyrim Anniversary Edition
+040091C0232EE000	Persona 3 Reload
+04009570209F8000	Hogwarts Legacy
+0400984020BE8000	eFootball Kick-Off!
+0400A3D008C5C000	Pokémon Scarlet – Nintendo Switch 2 Edition
+0400A58024718000	Resident Evil Requiem
+0400A71024D16000	The Elder Scrolls IV: Oblivion Remastered
+0400B6302227E000	The Adventures of Elliot: The Millennium Tales
+0400B7C00933A000	Pikmin 4 – Nintendo Switch 2 Edition
+0400CA902660C000	Devil May Cry 5
+0400D1D02399A000	The Duskbloods Network Test
+0400DC401FCE6000	Bravely Default Flying Fairy HD Remaster
+0400DDB020648000	Cyberpunk 2077
+0400E95004038001	Xenoblade Chronicles 2 – Nintendo Switch 2 Edition
+0400F2C0115B6001	The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition
+0400F43008C44001	Pokémon Legends: Z-A – Nintendo Switch 2 Edition
+0400F5802371E000	ELDEN RING Tarnished Edition
+0400FF500E34A001	Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition
