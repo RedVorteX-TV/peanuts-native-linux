@@ -1087,9 +1087,55 @@ def after_pack(pack_dir, tid, out_root):
     print(f'mem_used {used:#x}: from the rewritten modules ({", ".join(mods)})', flush=True)
 
 
+def live_shaders(dump_dir, game_lib, live_dir):
+    """Shaders made while the game runs (the launcher's live shader worker, while the game is played): the shaders the host saved because its library lacked them
+    (DM_NVN_SHDUMP: <key>.ctl + <key>.code in dump_dir) that neither the game's library (game_lib, or -) nor an earlier live library (live_dir/*.lib) has, translated
+    as upstream translates a mod's own shaders (dm/peanuts/mods/mod_shaders.py: a library the host searches after the game's) into live_dir/lib-<time>.lib. The
+    host opens each new .lib there within a few seconds (scripts/patch_upstream.py PNL_LIVE_SHLIB_DIR), so the parts that were black draw without a rebuild.
+    DM_GAME: the game's profile folder. Prints live=<file>, live=none (nothing new) or the build's [RED] lines"""
+    import time
+    dump_dir, live = Path(dump_dir), Path(live_dir)
+    live.mkdir(parents=True, exist_ok=True)
+    sys.path[:0] = [str(ENGINE / 'dm/peanuts/mods'), str(ENGINE / 'dm/gfx/tools'), str(ENGINE / 'dm/tools')]
+    import mod_shaders as M
+    import shader_split as S
+    def scan(_romfs, split_dir):   # in place of the mod's RomFS scan: the saved shaders alone (shader_split.py nvn_dumps, as a split takes them)
+        dumps = S.nvn_dumps(str(dump_dir))
+        t = S.split_tables([], [], [], dumps, 1, None, {}, None)
+        S.write_outputs(t, os.path.join(split_dir, 'pkg'), *(os.path.join(split_dir, n) for n in M.TABLES))
+        return len(dumps)
+    game_keys = M.library_keys
+    def library_keys(path):   # the game's keys and every earlier live library's: only what none has is translated
+        keys = set(game_keys(path))
+        for f in sorted(live.glob('*.lib')): keys |= game_keys(str(f))
+        return keys
+    M.scan, M.library_keys = scan, library_keys
+    if 'XLATE' not in os.environ:   # the translator as the Peanuts build runs it (pack_android.py peanuts_env)
+        sys.path.insert(0, str(ENGINE / 'peanuts/scripts'))
+        import prepare_pc_translator
+        os.environ['XLATE'] = str(prepare_pc_translator.resolve())
+    os.environ.setdefault('DMSH_VK_ZSTD_LEVEL', '3')
+    out = live / f'.work-{os.getpid()}'
+    shutil.rmtree(out, ignore_errors=True)
+    os.environ['PN_MOD_SHADERS_WORK'] = str(live / f'.scan-{os.getpid()}')
+    try:
+        empty = out / 'romfs'; empty.mkdir(parents=True)
+        code = M.main([str(empty), game_lib, str(out)])
+        if code: print(f'[RED] live shaders: the build ended with code {code}'); return code
+        lib = next(iter(sorted(out.glob('v-*/' + M.LIB))), None)
+        if lib is None: print('live=none'); return 0
+        dst = live / f'lib-{int(time.time() * 1000)}.lib'
+        os.replace(lib, dst)   # one rename: the host opens only whole .lib files
+        print(f'live={dst}')
+        return 0
+    finally:
+        shutil.rmtree(out, ignore_errors=True); shutil.rmtree(live / f'.scan-{os.getpid()}', ignore_errors=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == 'launch': return launch(a[1], a[2], a[3])
+    if len(a) == 4 and a[0] == 'live-shaders': return live_shaders(a[1], a[2], a[3])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
     if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
     if len(a) == 4 and a[0] == 's2-launch': return s2_launch(a[1], a[2], a[3])
