@@ -1,7 +1,7 @@
 # Switch 2 profiles from Cherry Native (skoghostz/cherry-native: nxnative's newer profiles, "experimental, Mac-tested only" there) for games Asterwake has no profile of.
 # ci/build_s2.sh puts each into Asterwake's tree when Asterwake has none of its own and builds its program; one that does not build is left out. They carry no shader
 # tables: the packer takes the dump's (ci/aw/patch_adopt_tables.py). The first line not a comment: the repository and its commit
-https://github.com/skoghostz/cherry-native.git 8d86ac04ced80943cb95df70c2df46a2af117c91
+https://github.com/skoghostz/cherry-native.git 877c5f1396bbc1672399722cd404645625e177e5
 040000B0196AA000	Red Dead Redemption: Nintendo Switch 2 Edition
 04000470212CE000	Kunitsu-Gami: Path of the Goddess
 0400101024F7A000	Resident Evil 7 Biohazard Gold Edition
@@ -32,3 +32,6 @@ https://github.com/skoghostz/cherry-native.git 8d86ac04ced80943cb95df70c2df46a2a
 0400F43008C44001	Pokémon Legends: Z-A – Nintendo Switch 2 Edition
 0400F5802371E000	ELDEN RING Tarnished Edition
 0400FF500E34A001	Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition
+0400000000010000	Super Mario Odyssey – Nintendo Switch 2 Edition
+04006FD0080B2001	Overcooked! 2 – Nintendo Switch 2 Edition
+0400965017338001	Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV
