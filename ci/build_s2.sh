@@ -21,6 +21,17 @@ if [ ! -d "$C/.git" ] || [ "$(git -C "$C" rev-parse HEAD 2>/dev/null)" != "$REF"
   git -C "$C" checkout -q "$REF"
 fi
 SHA=$(git -C "$C" rev-parse HEAD)
+# Switch 2 profiles Asterwake has none of: Cherry Native's (ci/s2_cherry.txt), put into its tree where it has no profile of its own. Not fetched: none of them
+read -r CNURL CNREF < <(grep -v '^#' "$HERE/ci/s2_cherry.txt" | head -1)
+CN=$W/cherry-native
+if [ "$(git -C "$CN" rev-parse HEAD 2>/dev/null)" != "$CNREF" ]; then
+  rm -rf "$CN"; mkdir -p "$CN"
+  { git -C "$CN" init -q && git -C "$CN" remote add origin "$CNURL" && git -C "$CN" sparse-checkout set --no-cone '/dm/games/04*/' &&
+    git -C "$CN" fetch -q --depth 1 --filter=blob:none origin "$CNREF" && git -C "$CN" checkout -q FETCH_HEAD; } || { echo "(Cherry Native's Switch 2 profiles could not be fetched)"; rm -rf "$CN"; }
+fi
+cn=0; for id in $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_cherry.txt"); do
+  if [ ! -d "$C/dm/games/$id" ] && [ -f "$CN/dm/games/$id/game.tsv" ]; then cp -a "$CN/dm/games/$id" "$C/dm/games/"; cn=$((cn + 1)); fi; done
+echo "Cherry Native's Switch 2 profiles: $cn put into Asterwake's tree"
 # Cherry's Linux CMakeLists lags its Android one: the host's companion.c needs the aw_companion library
 python3 - "$C/linux/host/CMakeLists.txt" <<'PY'
 import sys
@@ -115,14 +126,16 @@ python3 "$HERE/ci/aw/patch_companion.py" "$C"
 python3 "$HERE/ci/aw/patch_menu.py" "$C" "$HERE"
 # Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
 # ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
+# A Switch 2 profile without shader tables (ci/s2_cherry.txt) takes the dump's, as Cherry Native's Prepare does (ci/aw/patch_adopt_tables.py)
+python3 "$HERE/ci/aw/patch_adopt_tables.py" "$C"
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 ok=0; bad=
-for id in $(grep -o '^0[14][0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt") generic; do
+for id in $(grep -o '^0[14][0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt") generic $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_cherry.txt"); do
   if [ ! -x "$CACHE/nxhost_$id" ]; then
     [ "$id" = generic ] || [ -f "$C/dm/games/$id/game.tsv" ] || { echo "$id: no profile in this engine commit"; bad="$bad $id"; continue; }
     B=$W/s2b/$id

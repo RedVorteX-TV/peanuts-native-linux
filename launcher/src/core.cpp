@@ -640,6 +640,16 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     if (hand) j.add_line("Using Asterwake's own profile of this game (from its repository), with its shared program");
                     else { run_capture({"rm", "-rf", prof + "/" + T}, {}, ro); j.add_line("Asterwake has no profile of its own for this game: one is made from your game files (experimental)"); }
                 }
+                // A Switch 2 profile without shader tables (Cherry Native's, ci/s2_cherry.txt): the packer takes this dump's (ci/aw/patch_adopt_tables.py) into the
+                // writable copy of the engine, which a new release copies again; they are kept beside the build and put back, so the next build does not scan every file again
+                std::string tabs = d + "/tables", pdir = P.cherry + "/dm/games/" + T;
+                const bool own_tables = s2 && is_dir(P.cherry_src + "/dm/games/" + T) && !is_file(P.cherry_src + "/dm/games/" + T + "/shader_map.tsv");
+                static const char *const TABLES[] = {"shader_map.tsv", "shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"};
+                if (own_tables) {
+                    j.add_line("Switch 2 profile from Cherry Native (experimental, tested on a Mac only): its shaders are found in your game files");
+                    if (!is_file(pdir + "/shader_map.tsv") && is_file(tabs + "/shader_map.tsv"))
+                        for (auto *t : TABLES) if (is_file(tabs + "/" + t)) write_file(pdir + "/" + t, read_file(tabs + "/" + t, 1u << 30));
+                }
                 j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
                 int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
@@ -684,6 +694,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     return rc;
                 }
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
+                if (own_tables && is_file(pdir + "/shader_map.tsv")) { mkdirs(tabs); for (auto *t : TABLES) if (is_file(pdir + "/" + t)) write_file(tabs + "/" + t, read_file(pdir + "/" + t, 1u << 30)); }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
                 j.set_phase("Ready to play"); j.progress = 1.f;
                 return 0;
