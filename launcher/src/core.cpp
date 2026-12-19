@@ -797,6 +797,19 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
               const char *w = getenv("DMSH_VK_WORKERS");
               env.push_back("DMSH_VK_WORKER=" + P.python); env.push_back("DMSH_VK_WORKERS=" + std::string(w && *w ? w : std::to_string(n).c_str())); }
             int rc = job_run(j, argv, env, on_line);
+            // A .nup the build reused whose code no longer reads whole ("segment decompresses to ... bytes, not the ... of the header: the file is damaged": Pokémon
+            // Legends: Z-A, its .nup on the SD card damaged since the build that made it). The .nup is made again from the game's own files, once
+            auto damaged = [&] { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("the file is damaged") != std::string::npos) return true; return false; };
+            if (rc && !j.cancelled && !force && damaged()) {
+                j.add_line("The game's .nup from an earlier build is damaged: making it again from your game files");
+                { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("the file is damaged") != std::string::npos) e.replace(e.find("the file is damaged"), 19, "the copy is damaged");
+                  j.errors.clear(); }
+                auto at = std::find(argv.begin(), argv.end(), std::string("--"));
+                argv.insert(at, "--force-nup");
+                rc = job_run(j, argv, env, on_line);
+                if (rc && !j.cancelled && damaged())
+                    j.add_line("[RED] The game's code is damaged in your game files too (the base game, the update or the DLC): dump them again from the console, then build again");
+            }
             if (rc) return rc;
             Game t = g; refresh_build(t);
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
