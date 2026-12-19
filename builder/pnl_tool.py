@@ -1030,6 +1030,11 @@ def new_profile(nup_path, tid, out_root, name=''):
             print(f'provisional profile: {out / "game.tsv"}', flush=True)
             print((out / 'game.tsv').read_text(encoding='utf-8'), flush=True)
         else: print(f'provisional profile: reusing {out / "game.tsv"}', flush=True)
+        # game patches this release ships for an experimental profile (builder/game-patches/<id>/patches.py, in the engine copy as pnl-game-patches): MATCH_CUTS the
+        # rewrite takes from the profile (DM_GAMES_DIR); a changed file changes the rewrite's key, so the game's code is rewritten with it
+        gp = ENGINE / 'pnl-game-patches' / tid / 'patches.py'
+        if gp.is_file() and (not (out / 'patches.py').is_file() or (out / 'patches.py').read_bytes() != gp.read_bytes()):
+            shutil.copyfile(gp, out / 'patches.py'); print(f'game patches: {gp.parent.name}/patches.py put into the profile', flush=True)
         mapf = out / 'shader_map.tsv'
         if 'no nvn shaders' in (out / 'game.tsv').read_text(encoding='utf-8', errors='replace').lower():
             print('shaders: none to split (the game draws through Vulkan or OpenGL)', flush=True); return
