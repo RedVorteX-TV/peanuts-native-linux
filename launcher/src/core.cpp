@@ -349,6 +349,24 @@ bool aw_mode(const Game &g) {
 }
 // Where an Asterwake build of a game goes: a Switch 2 game's build folder (as before), else a folder of its own beside the Peanuts build, which stays as it was
 static std::string aw_dir(const Game &g) { return g.cat && g.cat->s2 ? g.build_dir : g.build_dir + "/asterwake"; }
+static std::string live_dump_dir(const Game &g);
+// The shaders an Asterwake run saved because its library lacked them (the host's DM_NVN_SHDUMP: <key>.ctl + <key>.code, as Peanuts' host saves them): a Switch 1
+// game's folder is the one Peanuts' runs fill (live_dump_dir), so both engines' saved shaders go into the next build of either; a Switch 2 game's is its own
+static std::string aw_dump_dir(const Game &g) { return g.cat && g.cat->s2 ? aw_dir(g) + "/shdump" : live_dump_dir(g); }
+// Asterwake's run-time shader layer (vka_shader.c DM_VK_LAYER_DIR): the host asks for each shader its library lacks in req/, and shader_layer.py builds them into
+// lib/v-<V>/dmsh_vk.lib, which the host maps while it plays (aw_layer_start). Beside the pack, so it stays between runs and builds
+static std::string aw_layer_dir(const Game &g) { return aw_dir(g) + "/shader-layer"; }
+static size_t shader_files(const std::string &dir, const char *ext) {   // <key><ext> files with their .ctl (".code": a saved shader; ".ctl": a layer request)
+    size_t n = 0; size_t el = strlen(ext);
+    if (DIR *d = opendir(dir.c_str())) { while (dirent *e = readdir(d)) { std::string f = e->d_name;
+        if (f.size() > el && f[0] != '.' && f.compare(f.size() - el, el, ext) == 0 && is_file(dir + "/" + f.substr(0, f.size() - el) + ".ctl")) n++; } closedir(d); }
+    return n;
+}
+int aw_new_saved_shaders(const Game &g) {
+    if (!aw_mode(g) || !aw_generic(g.tid)) return -1;
+    std::string st = aw_dir(g) + "/.aw-dumps"; if (!is_file(st)) return -1;
+    return (int)shader_files(aw_dump_dir(g), ".code") - atoi(read_file(st).c_str());
+}
 static std::string aw_stamp(const Game &g) { return std::string(g.cat && g.cat->s2 ? "s2 " : "aw ") + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")) + " " + std::to_string(g.version); }
 static bool game_ext(const std::string &n, bool *nup) {
     std::string l = lower(n); auto ends = [&](const char *e) { size_t k = strlen(e); return l.size() > k && l.compare(l.size() - k, k, e) == 0; };
@@ -670,6 +688,18 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                     if (!is_file(pdir + "/shader_map.tsv") && is_file(tabs + "/shader_map.tsv"))
                         for (auto *t : TABLES) if (is_file(tabs + "/" + t)) write_file(pdir + "/" + t, read_file(tabs + "/" + t, 1u << 30));
                 }
+                // A profile made from the game files: the shaders the game asked for in play and its library lacked (aw_dump_dir, also Peanuts' runs of a Switch 1 game) go
+                // into its shader split (shader_split.py nvn_dumps: DM_NVN_SHDUMP_DIR). When there are more than the last build read, the split and the library are made again
+                const bool surveyed = aw_generic(g.tid) && !hand; const std::string dumps = aw_dump_dir(g), dstamp = d + "/.aw-dumps";
+                const size_t ndump = surveyed ? shader_files(dumps, ".code") : 0;
+                if (ndump) {
+                    env.push_back("DM_NVN_SHDUMP_DIR=" + dumps);
+                    if (trim(read_file(dstamp)) != std::to_string(ndump)) {
+                        std::string sh = d + "/" + g.tid + "-work/android-shaders";
+                        run_capture({"rm", "-rf", sh + "/pkg", sh + "/lib", prof + "/" + T + "/split.tsv"}, {}, ro);
+                        j.add_line("Using the " + std::to_string(ndump) + " shaders saved while you played: the game's shaders are split and built again with them");
+                    } else j.add_line("Using the " + std::to_string(ndump) + " shaders saved while you played (no new ones since the last build)");
+                }
                 j.add_line(std::string(s2 ? "Switch 2 game" : "Switch 1 game") + ": Asterwake's engine (" + trim(read_file(P.cherry + "/CHERRY_COMMIT")).substr(0, 12) + "), experimental on this handheld");
                 j.set_phase("Rewriting the game's code");
                 int rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
@@ -706,14 +736,22 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                         if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
                     });
                 }
-                if (rc) {   // a game Asterwake has no profile for and whose shaders its tools cannot read (DRAGON BALL XENOVERSE 2, 2026-12-17): said plainly
+                if (rc && !j.cancelled) {   // no shader found in the game's files (DRAGON BALL XENOVERSE 2, 2026-12-17): the code alone, its shaders made while it plays
                     bool no_shaders = false;
-                    { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("has no shader in its shader_map.tsv") != std::string::npos) no_shaders = true; }
-                    if (no_shaders) j.add_line("[RED] Asterwake cannot play this game yet: it has no profile for it, and its tools cannot read this game's shaders. "
-                                               "Play it with Peanuts Native (Game settings > Engine: Peanuts Native)");
-                    return rc;
+                    { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("has no shader in its shader_map.tsv") != std::string::npos || e.find("the shader split read no shader") != std::string::npos) no_shaders = true; }
+                    if (!no_shaders) return rc;
+                    j.add_line("[RED] Asterwake's tools found no shaders in this game's files: the game's code is built alone. Its shaders are made while you play "
+                               "(the first time, things appear as they are built) and saved: press Build again after playing to put them in the game's build");
+                    argv.push_back("--no-shaders");
+                    j.set_phase("Rewriting the game's code"); j.progress = 0.f;
+                    rc = job_run(j, argv, env, [](Job &jj, const std::string &l) {
+                        unsigned d = 0, t = 0; char ph[128];
+                        if (sscanf(l.c_str(), "progress %u %u %127[^\n]", &d, &t, ph) >= 2 && t) jj.progress = (float)d / (float)t;
+                    });
                 }
+                if (rc) return rc;
                 if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the packer finished without making " + pack + "/pack.tsv"); return 1; }
+                if (surveyed) write_file(dstamp, std::to_string(ndump) + "\n");   // the saved shaders this build read
                 if (own_tables && is_file(pdir + "/shader_map.tsv")) { mkdirs(tabs); for (auto *t : TABLES) if (is_file(pdir + "/" + t)) write_file(tabs + "/" + t, read_file(pdir + "/" + t, 1u << 30)); }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
                 j.set_phase("Ready to play"); j.progress = 1.f;
@@ -912,6 +950,38 @@ std::string latest_capture(const std::string &tid) {
     return best;
 }
 static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
+// Asterwake's run-time shader layer while the game runs (the Linux side of its Android LayerService): every 3 s the requests in <layer>/req; when there are ones
+// not built and none came in the last check, shader_layer.py builds them (at the lowest priority, two workers) into the layer the host maps once a second. A run
+// builds a batch: it runs again until every request is settled, or a run settles no more than the last. One worker at a time; it ends with the game
+static std::atomic<bool> g_layer_busy{false};
+static void aw_layer_start(pid_t pid, const Game &g) {
+    if (g_layer_busy.exchange(true)) return;
+    std::string root = aw_layer_dir(g), log = P.logs + "/" + g.tid + "-shader-layer.log", T = g.tid;
+    for (auto &c : T) c = (char)toupper((unsigned char)c);
+    std::vector<std::string> env = tool_env();
+    env.push_back("DM_GAME=" + T); if (aw_generic(g.tid)) env.push_back("DM_GAMES_DIR=" + aw_dir(g) + "/profiles");   // (the profile the build used)
+    env.push_back("XLATE=" + P.cherry + "/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate-linux"); env.push_back("SPIRV_VAL=" + P.bin + "/spirv-val");
+    env.push_back("J=2"); env.push_back("DMSH_VK_PROC_WORKERS=1"); env.push_back("DMSH_VK_PROCS=2"); env.push_back("TMPDIR=" + P.cache + "/tmp");
+    std::vector<std::string> argv = {"nice", "-n", "19", P.python, P.cherry + "/dm/gfx/tools/shader_layer.py", "--game", T, "--root", root, "--build", "--live"};
+    std::thread([pid, root, log, env, argv] {
+        size_t last = (size_t)-1, ran_at = (size_t)-1; long todo_last = -1; bool more = false;
+        while (kill(pid, 0) == 0) {
+            size_t n = shader_files(root + "/req", ".ctl");
+            if (n && n == last && (n != ran_at || more)) {
+                std::string out; auto t0 = std::chrono::steady_clock::now();
+                int rc = run_capture(argv, env, out);
+                long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                if (FILE *f = fopen(log.c_str(), "a")) { fprintf(f, "%s %zu requests, %ld s, exit %d\n%s\n", now_stamp().c_str(), n, ms / 1000, rc, out.c_str()); fclose(f); }
+                long todo = -1; size_t k = out.find(" new of the "); if (k != std::string::npos) todo = atol(out.c_str() + k + 12);   // ("N shaders (M new of the T not built yet": T)
+                more = rc == 0 && todo > 0 && (n != ran_at || todo < todo_last || todo_last < 0) && out.find("every one settled") == std::string::npos;
+                ran_at = n; todo_last = more ? todo : -1;
+            }
+            last = n;
+            for (int i = 0; i < 30 && kill(pid, 0) == 0; i++) usleep(100000);
+        }
+        g_layer_busy = false;
+    }).detach();
+}
 // A Switch 2 game: Cherry Native's engine for it (P.cherry_bin/nxhost_<title id>), started in its pack folder with the paths its Linux README names
 static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &error) {
     std::string host = aw_host(g.tid);
@@ -949,7 +1019,13 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     // LD_LIBRARY_PATH below finds), put in place as for Peanuts and shown by Asterwake on the Thor's lower panel (linux/host/companion_panel.c: Gamescope's lease)
     { bool on = C.game(g.tid, "bottom_screen", "1") == "1"; std::string why;
       if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); }
+      else if (on && C.get("bottom_stats", "1") == "1") { env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("NX_COMPANION_PANEL=auto"); }   // no companion: the stats page there, as on Peanuts (ci/aw/pnl_aw_stats.c)
       else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
+    // Shaders while it plays: the run-time layer (aw_layer_start builds what the host asks for), and the shaders it lacked saved for the next build (aw_dump_dir)
+    { bool have = false; for (auto &e : env) if (e.rfind("DM_VK_LAYER_DIR=", 0) == 0) have = true;
+      if (!have) { mkdirs(aw_layer_dir(g) + "/req"); env.push_back("DM_VK_LAYER_DIR=" + aw_layer_dir(g)); } }
+    { bool have = false; for (auto &e : env) if (e.rfind("DM_NVN_SHDUMP=", 0) == 0) have = true;
+      if (!have) { mkdirs(aw_dump_dir(g)); env.push_back("DM_NVN_SHDUMP=" + aw_dump_dir(g)); } }
     // Rhythm Heaven Groove's Yum Bot song asks for two corrupt images that crash the Thor's Turnip: refused, as on Peanuts (ci/build_s2.sh puts the same wrapper in)
     if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
     // the in-game menu (ci/aw/pnl_aw_menu.c): its title, its A / B by the layout, its highlight colour, as peanuts-run gets them
@@ -967,6 +1043,7 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     pid_t pid = spawn({"sh", "-c", "cd \"$1\" && exec \"$2\" \"$1\"", "sh", g.pack_dir, host}, e2, fd, true);
     close(fd);
     if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); return -1; }
+    aw_layer_start(pid, g);
     return pid;
 }
 // ---------- shaders made while the game runs ----------

@@ -567,6 +567,11 @@ static void screen_game() {
     } else if (!aw_mode(g)) info_row("Status", "Peanuts Native has no profile for this game yet. Supported games are listed on the Peanuts Native page. Asterwake's engine may run it: Game settings, Engine.", C_DIM);
     if (aw_mode(g) && !(g.cat && g.cat->s2))
         info_row("Engine", basename_of(aw_host(g.tid)) == "nxhost_generic" ? "Asterwake (experimental), with a profile made from your game files" : "Asterwake (experimental), with its own profile for this game", C_WARN);
+    if (aw_mode(g)) {   // the shaders an Asterwake run saved (core.cpp aw_dump_dir) since the build read them: checked every 3 s
+        static std::string at_tid; static Uint64 at_at = 0; static int at_new = -1;
+        if (at_tid != g.tid || SDL_GetTicks() - at_at > 3000) { at_tid = g.tid; at_at = SDL_GetTicks(); at_new = aw_new_saved_shaders(g); }
+        if (at_new > 0) info_row("Shaders", std::to_string(at_new) + " new shaders were saved while you played. They are made while you play; Build again also puts them in the game's build.", C_DIM);
+    }
     if (!g.pack_dir.empty()) info_row("Build", g.state == GameState::Ready ? "ready, made from your " + version_label(g, g.version) : "older build available to play", g.state == GameState::Ready ? C_OK : C_WARN);
     if (g.files_gone) info_row("Build files", "what this build was made from is no longer in your folders: it plays from its own copy. Put it back to build again", C_DIM);
     ImGui::Dummy(ImVec2(0, px(18)));

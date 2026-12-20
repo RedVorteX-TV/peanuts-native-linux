@@ -150,6 +150,7 @@ std::string builds_root();
 void refresh_build(Game &g);
 std::string aw_host(const std::string &tid);   // Asterwake's program for a game: its own, else the shared nxhost_generic; "" when this release has neither
 bool aw_mode(const Game &g);                   // the game plays with Asterwake (a Switch 2 game, or Game settings' engine)
+int aw_new_saved_shaders(const Game &g);   // Asterwake, a profile made from the game files: shaders saved in play since its last build (-1: none, or never built)
 
 // ---------- Setup ----------
 bool keys_ok();
