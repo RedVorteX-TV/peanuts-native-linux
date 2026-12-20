@@ -1722,7 +1722,12 @@ int main(int argc, char **argv) {
             if (play_poll(g_play_pid, rc)) {
                 double secs = ImGui::GetTime() - g_play_start; g_play_pid = -1;
                 SDL_ShowWindow(W); SDL_RaiseWindow(W); g_focus_first = true;
-                if (rc != 0 && rc != 143 && !(rc == 130)) {
+                bool hang = false;
+                { std::string t = read_file(g_play_log, 8 << 20); hang = t.find("GPU hang: the host exits") != std::string::npos || t.find("vk: GPU hang:") != std::string::npos; }
+                if (hang)   // the GPU stopped (the driver lost the device): the engine ends the game cleanly, so its exit code is 0
+                    message("The game closed: the GPU stopped responding", "The graphics driver stopped answering after " + std::to_string((int)(secs / 60)) + " min, so the game could not go on (the log says \"GPU hang\").\n\n"
+                            "Try another graphics driver: Settings › Graphics driver (Stable or Newest). If it happens again at the same place, send the log:\n\n" + g_play_log);
+                else if (rc != 0 && rc != 143 && !(rc == 130)) {
                     std::string tail = read_file(g_play_log, 8 << 20); auto lines = split(tail, '\n'); std::string last;
                     for (size_t i = lines.size() > 14 ? lines.size() - 14 : 0; i < lines.size(); i++) last += lines[i] + "\n";
                     message(secs < 15 ? "The game did not start" : "The game stopped", "Exit code " + std::to_string(rc) + ". The end of its log:\n\n" + last + "\nFull log: " + g_play_log);

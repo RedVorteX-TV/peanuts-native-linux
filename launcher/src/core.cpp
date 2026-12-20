@@ -1109,9 +1109,11 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
     // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
     if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
-    // and image loads and stores past an image's edge as on the Switch (read 0, dropped): scripts/patch_upstream.py, vka_dev.c (PNL_ROBUST_IMG=0 in the extra environment: off)
-    if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_IMG=1");
-    if (g.tid == "0100606026F12000") env.push_back("PNL_ROBUST_BUF=1");   // vertex fetches past a buffer read 0, as on the Switch (patch_upstream.py; PNL_ROBUST_BUF=0: off)
+    // Every game: buffer and image accesses past their end as on the Switch (a read gives 0, a write is dropped: scripts/patch_upstream.py, vka_dev.c). Without them
+    // Turnip reads whatever follows (FINAL FANTASY RESONANCE: text and models thrown across the screen), and an access far past the end can stop the GPU: the driver
+    // loses the device and the game closes (Yoshi's Crafted World after 4 minutes, "GPU hang ... the device is lost"). "PNL_ROBUST_BUF=0" / "PNL_ROBUST_IMG=0" in
+    // a game's extra environment turn them off
+    if (!aw) { env.push_back("PNL_ROBUST_BUF=1"); env.push_back("PNL_ROBUST_IMG=1"); }
     // Buffer textures read where they are, never through a snapshot of the CPU's bytes taken before the GPU's own copies into them ran (patch_upstream.py PNL_TBUF_GW_ALL)
     if (g.tid == "0100606026F12000") { env.push_back("PNL_TBUF_GW_ALL=1"); env.push_back("DM_VK_TBUF_COPY=0"); }
     // Diagnostic (one release): the pages of shader code that change after SetShaders are made read-only and the next CPU write there is logged with its writer
