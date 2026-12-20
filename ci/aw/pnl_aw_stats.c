@@ -1,0 +1,85 @@
+// Peanuts Native for Linux: the bottom screen's stats page on Asterwake's Linux hosts, for a game with no companion package (as peanuts-run shows it for
+// Peanuts: runtime/src/pnl_stats.c, Settings > Bottom screen stats). ci/aw/patch_stats.py puts pnl_stats.c into linux/shim and this file into linux/host, has
+// hle_nvn.c's nvnQueuePresentTexture call pnl_aw_ft_note, and has companion_panel_start call pnl_aw_stats_start when the game has no package.
+//   PNL_BOTTOM_STATS=1   the launcher's ask (no companion package, the game's Bottom screen switch on, Settings > Bottom screen stats on)
+//   NX_COMPANION_PANEL   the connector to lease (as for a companion: "auto", the first one offered), 0: none
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "drmlease.h"
+#include <dslease.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+int pnl_stats_init(void);                      // pnl_stats.c
+void pnl_stats_draw(uint32_t *px, int w, int h);
+void pnl_stats_touch(void);
+
+// ---- the frame times (pnl_stats.c reads them with pn_ft_read, as from Peanuts' dm/peanuts/peanuts_frametime.c) ----
+enum { FT_N = 512 };
+static float g_ft[FT_N]; static unsigned g_ft_n; static uint64_t g_ft_last; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+void pnl_aw_ft_note(void) {   // a present of the game's (nvnQueuePresentTexture)
+    uint64_t t = now_ns();
+    pthread_mutex_lock(&g_ft_mu);
+    if (g_ft_last) {
+        uint64_t d = t - g_ft_last;
+        if (d < 2000000000ull) { g_ft[g_ft_n % FT_N] = (float)((double)d / 1e6); g_ft_n++; }   // (a pause of 2 s or more, a load or the menu, is no frame time)
+    }
+    g_ft_last = t;
+    pthread_mutex_unlock(&g_ft_mu);
+}
+int pn_ft_read(float *out, int n) {   // the newest n frame times (ms), oldest first; none once the game has shown nothing for 3 s
+    pthread_mutex_lock(&g_ft_mu);
+    int have = g_ft_n < FT_N ? (int)g_ft_n : FT_N;
+    if (!g_ft_last || now_ns() - g_ft_last > 3000000000ull) have = 0;
+    if (n > have) n = have;
+    for (int i = 0; i < n; i++) out[i] = g_ft[(g_ft_n - (unsigned)n + (unsigned)i) % FT_N];
+    pthread_mutex_unlock(&g_ft_mu);
+    return n;
+}
+
+// ---- the page on the leased lower panel (as companion_panel.c puts a companion's page there) ----
+static void on_touch(const struct dsl_touch_point *p, void *data) { (void)data; if (p->down) pnl_stats_touch(); }   // a touch brings a dimmed page back
+
+static void *stats_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "pnl-stats");
+    // after the game's first frames, as a companion opens its package once the game has drawn
+    for (int i = 0; i < 600; i++) { pthread_mutex_lock(&g_ft_mu); unsigned n = g_ft_n; pthread_mutex_unlock(&g_ft_mu); if (n >= 2) break; struct timespec s = {0, 100000000}; nanosleep(&s, NULL); }
+    if (!pnl_stats_init()) { fprintf(stderr, "[companion] stats page: no font: the lower panel stays as it is\n"); return NULL; }
+    const char *want = getenv("NX_COMPANION_PANEL");
+    int w = 0, h = 0;
+    if (!drmlease_open(want && *want ? want : "auto", &w, &h)) { fprintf(stderr, "[companion] stats page: no lower panel leased\n"); return NULL; }
+    uint32_t *page = calloc((size_t)w * h, 4), *pic = calloc((size_t)w * h, 4);
+    if (!page || !pic) { drmlease_close(); free(page); free(pic); return NULL; }
+    const char *touch = getenv("NX_COMPANION_TOUCH");
+    struct dsl_touch_thread *touches = dsl_touch_thread_start(touch && *touch ? touch : "bottom_touchscreen", on_touch, NULL);
+    fprintf(stderr, "[companion] no companion package: the stats page is on the leased panel, %dx%d\n", w, h);
+    uint64_t next = 0;
+    while (drmlease_alive()) {
+        uint64_t t = now_ns(); int changed = 0;
+        if (t >= next) {   // 4 times a second, as peanuts-run draws it
+            pnl_stats_draw(page, w, h);
+            for (size_t i = 0, n = (size_t)w * h; i < n; i++) { uint32_t v = page[i]; pic[i] = (v & 0xff) << 16 | (v & 0xff00) | (v >> 16 & 0xff); }   // R, G, B bytes -> XRGB8888
+            changed = 1; next = t + 250000000ull;
+        }
+        drmlease_present(pic, w, changed);
+        struct timespec s = {0, 16000000}; nanosleep(&s, NULL);
+    }
+    if (touches) dsl_touch_thread_stop(touches);
+    drmlease_close(); free(page); free(pic);
+    return NULL;
+}
+
+void pnl_aw_stats_start(void) {
+    const char *on = getenv("PNL_BOTTOM_STATS"), *want = getenv("NX_COMPANION_PANEL");
+    if (!on || atoi(on) != 1 || (want && !strcmp(want, "0"))) return;
+    pthread_t t;
+    if (pthread_create(&t, NULL, stats_thread, NULL) == 0) pthread_detach(t);
+}

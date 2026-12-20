@@ -134,13 +134,17 @@ cp "$HERE/runtime/src/pnl_aaudio.c" "$C/linux/shim/shim_aaudio.c"
 python3 "$HERE/ci/aw/patch_companion.py" "$C"
 # The in-game menu (Start + Select) as on Peanuts (ci/aw/patch_menu.py: runtime/src/pnl_menu.c and ci/aw/pnl_aw_menu.c in linux/shim, front_sdl.c's pad events through it)
 python3 "$HERE/ci/aw/patch_menu.py" "$C" "$HERE"
+# The stats page on the bottom screen for games with no companion, as on Peanuts (ci/aw/patch_stats.py: runtime/src/pnl_stats.c and ci/aw/pnl_aw_stats.c in linux/host)
+python3 "$HERE/ci/aw/patch_stats.py" "$C" "$HERE"
 # Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
 # ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
 # A Switch 2 profile without shader tables (ci/s2_cherry.txt) takes the dump's, as Cherry Native's Prepare does (ci/aw/patch_adopt_tables.py)
 python3 "$HERE/ci/aw/patch_adopt_tables.py" "$C"
+# A game with no profile of its own reaches its shader split (ci/aw/patch_generated_split.py): the map was checked before the split filled it
+python3 "$HERE/ci/aw/patch_generated_split.py" "$C"
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" "$HERE/runtime/src/pnl_stats.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
