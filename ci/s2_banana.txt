@@ -1,4 +1,4 @@
 # Banana Native (git.eden-emu.dev/Wick3dPhant0m/BananaNative, MIT): the newer copies of the Switch 2 profiles ci/s2_cherry.txt lists, which Cherry Native imported
 # from it. ci/build_s2.sh takes Banana's copy where it has one and falls back to Cherry's when that game's program does not build with it.
-# The first line not a comment: the repository and its commit (r0.4.0-preview)
-https://git.eden-emu.dev/Wick3dPhant0m/BananaNative.git 3b3805f29b14a73b9a6439ebe146bc70f9886d0b
+# The first line not a comment: the repository and its commit (its android branch, 2026-12-20: after r0.4.0-preview)
+https://git.eden-emu.dev/Wick3dPhant0m/BananaNative.git dff7c0c5af22d1344f29af7bcb58df294d17596b
