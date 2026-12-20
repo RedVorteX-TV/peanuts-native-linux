@@ -142,9 +142,13 @@ python3 "$HERE/ci/aw/patch_stats.py" "$C" "$HERE"
 python3 "$HERE/ci/aw/patch_adopt_tables.py" "$C"
 # A game with no profile of its own reaches its shader split (ci/aw/patch_generated_split.py): the map was checked before the split filled it
 python3 "$HERE/ci/aw/patch_generated_split.py" "$C"
+# H.264 movies and AAC sounds decoded as on Peanuts (ci/aw/patch_media.py: runtime/src/pnl_mediacodec.c as linux/shim/shim_media.c, FFmpeg from the prefix)
+python3 "$HERE/ci/aw/patch_media.py" "$C" "$HERE"
+# A sampler table of 32,768 IDs, as Peanuts' (ci/aw/patch_samplers.py): the samplers of later sampler pools were dropped past 4,096
+python3 "$HERE/ci/aw/patch_samplers.py" "$C"
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" "$HERE/runtime/src/pnl_stats.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" "$HERE/runtime/src/pnl_stats.c" "$HERE/runtime/src/pnl_mediacodec.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
