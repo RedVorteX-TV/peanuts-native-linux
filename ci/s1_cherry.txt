@@ -1,0 +1,27 @@
+# Switch 1 profiles from Cherry Native (skoghostz/cherry-native, s1/dm/games: its Peanuts Native 0.2.2.1 copy, GPL-3.0) for games Peanuts Native has no profile of.
+# Cherry imported them from Banana Native and had not run them yet (most were only run on a Mac, a few started on Android). scripts/build_appimage.sh puts them
+# into the engine copy as pnl-cherry-s1/<id>; pnl_tool.py new-profile starts an experimental profile (Try it anyway) from one in place of the survey's guess.
+# The first line not a comment: the repository and its commit
+https://github.com/skoghostz/cherry-native.git 877c5f1396bbc1672399722cd404645625e177e5
+010019A01E2F2000	Metroid Prime 4: Beyond
+010020D01B890000	Apollo Justice: Ace Attorney Trilogy
+01004680124E6000	Bloodstained: Curse of the Moon 2
+010049900F546000	Super Mario 3D All-Stars
+010049900F546001	Super Mario 3D All-Stars: Super Mario 64
+010049900F546002	Super Mario 3D All-Stars: Super Mario Sunshine
+010063100B2C2000	Cytus α
+01007A3009184000	Princess Peach: Showtime!
+010087701B092000	Persona 5 Tactica
+01008D300C50C000	Super Nintendo Entertainment System – Nintendo Classics
+01008D9022462000	The Rogue Prince of Persia
+01008F701C074000	Sonic Superstars
+010092A0172E4000	It Takes Two
+010095300B6A4000	South Park: The Stick of Truth
+01009BC00C38A000	The Binding of Isaac: Rebirth
+0100A8E016236000	Kirby's Dream Buffet
+0100AA001415E000	FINAL FANTASY VI
+0100AA201415C000	FINAL FANTASY V
+0100C9C00E25C000	Mario Golf: Super Rush
+0100CD701434C000	Twelve Minutes
+0100ED7012DB2000	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
+0100F28011892000	Overcooked! All You Can Eat

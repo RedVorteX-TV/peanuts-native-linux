@@ -54,6 +54,17 @@ PNV=$(cat "$B/pn/peanuts/VERSION" 2>/dev/null | tr -d '\n')
 echo "$ENGINE_VERSION" > "$E/PNL_ENGINE_VERSION"
 # files brought into an installed engine copy without a new identity (core.cpp engine_ok): launcher helpers and patches for builds the identity did not cover
 cp -a "$HERE/builder/game-patches" "$E/pnl-game-patches"   # game patches for experimental profiles (pnl_tool.py new-profile), with their licenses
+# Cherry Native's Switch 1 profiles for games Peanuts Native has none of (ci/s1_cherry.txt): starting profiles for Try it anyway (pnl_tool.py new-profile)
+CNS=$B/cherry-s1; CNURL=$(grep -v '^#' "$HERE/ci/s1_cherry.txt" | head -1 | cut -d' ' -f1); CNREF=$(grep -v '^#' "$HERE/ci/s1_cherry.txt" | head -1 | cut -d' ' -f2)
+IDS=$(grep -o '^01[0-9A-Fa-f]\{14\}' "$HERE/ci/s1_cherry.txt")
+if [ "$(git -C "$CNS" rev-parse HEAD 2>/dev/null)" != "$CNREF" ]; then
+  rm -rf "$CNS"; mkdir -p "$CNS"
+  { git -C "$CNS" init -q && git -C "$CNS" remote add origin "$CNURL" && git -C "$CNS" sparse-checkout set --no-cone $(for i in $IDS; do echo "/s1/dm/games/$i/"; done) &&
+    git -C "$CNS" fetch -q --depth 1 --filter=blob:none origin "$CNREF" && git -C "$CNS" checkout -q FETCH_HEAD; } || { echo "(Cherry Native's Switch 1 profiles could not be fetched)"; rm -rf "$CNS"; }
+fi
+n=0; mkdir -p "$E/pnl-cherry-s1"
+for i in $IDS; do if [ ! -d "$E/dm/games/$i" ] && [ -f "$CNS/s1/dm/games/$i/game.tsv" ]; then cp -a "$CNS/s1/dm/games/$i" "$E/pnl-cherry-s1/"; n=$((n + 1)); fi; done
+echo "Cherry Native's Switch 1 profiles: $n starting profiles for Try it anyway"
 printf '%s\n' dm/games/0100606026F12000/patches.py > "$E/PNL_ENGINE_SYNC"
 (cd "$E" && find pnl-game-patches -type f | sort) >> "$E/PNL_ENGINE_SYNC"
 echo "${UPSTREAM_COMMIT:-unknown}" | cut -c1-12 > "$E/PNL_UPSTREAM_COMMIT"

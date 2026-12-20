@@ -1009,6 +1009,19 @@ def new_profile(nup_path, tid, out_root, name=''):
     work = Path(out_root) / f'{tid}.work'
     shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
     try:
+        seed = ENGINE / 'pnl-cherry-s1' / tid
+        if not (out / 'game.tsv').is_file() and (seed / 'game.tsv').is_file():
+            # Cherry Native's profile of the game (ci/s1_cherry.txt: imported from Banana Native, not yet run there or here) in place of the survey's guess, with its
+            # shader tables: the stamp says they are the ones for this game as it is now, so they are made again only once add-ons or shaders saved in play come
+            tmp = Path(str(out) + '.partial'); shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(seed, tmp)
+            shd0 = Path(out_root) / f'{tid}.shdump'
+            n0 = sum(1 for f in shd0.iterdir() if f.name.endswith('.code')) if shd0.is_dir() else 0
+            if (tmp / 'shader_map.tsv').is_file(): (tmp / 'split.stamp').write_text(f'add-ons {len(dlc)}\nsaved shaders {n0}\n', encoding='utf-8')
+            shutil.rmtree(out, ignore_errors=True); os.replace(tmp, out)
+            for sib in sorted(seed.parent.glob(tid[:15] + '?')):   # the other programs of a game of several (Super Mario 3D All-Stars), beside it
+                if sib.name != tid and not (Path(out_root) / sib.name).exists(): shutil.copytree(sib, Path(out_root) / sib.name)
+            print(f'provisional profile: Cherry Native\'s profile of this game (imported from Banana Native, experimental, not run on this handheld yet): {out / "game.tsv"}', flush=True)
         if not (out / 'game.tsv').is_file():
             print(f'survey: the code modules and RomFS of {"update v" + str(ver) if ver else "the base game"} (no game files are written)', flush=True)
             pack_dump.exefs(exefs, work / 'ExeFS')
