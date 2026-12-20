@@ -1132,7 +1132,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // before (not in the table)": the game makes over a thousand small SHADER_CODE pools, the first 1024 placed only when a command or texture hands the GPU data in
     // them (DM_VK_PLACE_SHADER_POOLS=0, the Vulkan default), the rest at once. Every one placed at once, as before that default (DM_VK_PLACE_SHADER_POOLS=1).
     // "DM_VK_PLACE_SHADER_POOLS=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
-    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1"}) env.push_back(e);
+    // Xenoverse 2: copies into a texture it repeats within 60 frames are not mirrored into its storage (scripts/patch_upstream.py PNL_B2T_REPEAT_FRAMES): with every copy
+    // mirrored the models burst into spikes after 2 to 14 minutes, with none its text and pictures were garbled. "PNL_B2T_REPEAT_FRAMES=0" in the extra environment: all mirrored
+    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1", "PNL_B2T_REPEAT_FRAMES=60"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
