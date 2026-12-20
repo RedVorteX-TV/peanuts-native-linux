@@ -29,9 +29,19 @@ if [ "$(git -C "$CN" rev-parse HEAD 2>/dev/null)" != "$CNREF" ]; then
   { git -C "$CN" init -q && git -C "$CN" remote add origin "$CNURL" && git -C "$CN" sparse-checkout set --no-cone '/dm/games/04*/' &&
     git -C "$CN" fetch -q --depth 1 --filter=blob:none origin "$CNREF" && git -C "$CN" checkout -q FETCH_HEAD; } || { echo "(Cherry Native's Switch 2 profiles could not be fetched)"; rm -rf "$CN"; }
 fi
-cn=0; for id in $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_cherry.txt"); do
-  if [ ! -d "$C/dm/games/$id" ] && [ -f "$CN/dm/games/$id/game.tsv" ]; then cp -a "$CN/dm/games/$id" "$C/dm/games/"; cn=$((cn + 1)); fi; done
-echo "Cherry Native's Switch 2 profiles: $cn put into Asterwake's tree"
+# Banana Native's newer copies of them (ci/s2_banana.txt), preferred; Cherry's is the fallback when a game's program does not build with Banana's (below)
+read -r BNURL BNREF < <(grep -v '^#' "$HERE/ci/s2_banana.txt" | head -1)
+BN=$W/banana-native
+if [ "$(git -C "$BN" rev-parse HEAD 2>/dev/null)" != "$BNREF" ]; then
+  rm -rf "$BN"; mkdir -p "$BN"
+  { git -C "$BN" init -q && git -C "$BN" remote add origin "$BNURL" && git -C "$BN" sparse-checkout set --no-cone '/dm/games/04*/' &&
+    git -C "$BN" fetch -q --depth 1 --filter=blob:none origin "$BNREF" && git -C "$BN" checkout -q FETCH_HEAD; } || { echo "(Banana Native's Switch 2 profiles could not be fetched)"; rm -rf "$BN"; }
+fi
+cn=0; bn=0; for id in $(grep -o '^04[0-9A-Fa-f]\{14\}' "$HERE/ci/s2_cherry.txt"); do
+  [ -d "$C/dm/games/$id" ] && continue
+  if [ -f "$BN/dm/games/$id/game.tsv" ]; then cp -a "$BN/dm/games/$id" "$C/dm/games/"; touch "$C/dm/games/$id/.pnl-banana"; bn=$((bn + 1))
+  elif [ -f "$CN/dm/games/$id/game.tsv" ]; then cp -a "$CN/dm/games/$id" "$C/dm/games/"; cn=$((cn + 1)); fi; done
+echo "Switch 2 profiles Asterwake has none of: $bn from Banana Native, $cn from Cherry Native, put into Asterwake's tree"
 # Cherry's Linux CMakeLists lags its Android one: the host's companion.c needs the aw_companion library
 python3 - "$C/linux/host/CMakeLists.txt" <<'PY'
 import sys
@@ -130,7 +140,7 @@ python3 "$HERE/ci/aw/patch_menu.py" "$C" "$HERE"
 python3 "$HERE/ci/aw/patch_adopt_tables.py" "$C"
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
 echo "Switch 2 engine: $URL $SHA"
-CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
+CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
@@ -143,12 +153,19 @@ for id in $(grep -o '^0[14][0-9A-Fa-f]\{14\}' "$HERE/ci/s2_games.txt") generic $
        ninja -C "$B" -j"$J" >>"$B.log" 2>&1; then
       cp "$B/nxhost_$id" "$CACHE/nxhost_$id"; strip "$CACHE/nxhost_$id" || true
       rm -rf "$B"
+    elif [ -f "$C/dm/games/$id/.pnl-banana" ] && [ -f "$CN/dm/games/$id/game.tsv" ] && rm -rf "$B" "$C/dm/games/$id" && cp -a "$CN/dm/games/$id" "$C/dm/games/" &&
+         echo "$id: did not build with Banana Native's profile: Cherry Native's instead" && tail -15 "$B.log" &&
+         CC=clang CXX=clang++ ASM=clang cmake -S "$C/linux/host" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGAME="$id" -DNX_SYSROOT="$PFX" $L >"$B.log" 2>&1 &&
+         ninja -C "$B" -j"$J" >>"$B.log" 2>&1; then
+      cp "$B/nxhost_$id" "$CACHE/nxhost_$id"; strip "$CACHE/nxhost_$id" || true; touch "$CACHE/cherry_$id"   # (a cached program keeps the profile it was built with)
+      rm -rf "$B"
     else
       echo "$id: did not build:"; tail -40 "$B.log" || true; bad="$bad $id"; rm -rf "$B"
       [ "$ok" = 0 ] && { echo "first Switch 2 build failed: skipping the rest"; break; }
       continue
     fi
   fi
+  if [ -f "$CACHE/cherry_$id" ] && [ -f "$C/dm/games/$id/.pnl-banana" ] && [ -f "$CN/dm/games/$id/game.tsv" ]; then rm -rf "$C/dm/games/$id"; cp -a "$CN/dm/games/$id" "$C/dm/games/"; fi
   cp "$CACHE/nxhost_$id" "$OUT/bin/"; ok=$((ok + 1))
 done
 echo "Switch 2 programs: $ok built${bad:+, not built:$bad}"
