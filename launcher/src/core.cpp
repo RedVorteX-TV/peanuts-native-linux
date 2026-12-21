@@ -1134,7 +1134,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // "DM_VK_PLACE_SHADER_POOLS=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
     // Xenoverse 2: copies into a texture it repeats within 60 frames are not mirrored into its storage (scripts/patch_upstream.py PNL_B2T_REPEAT_FRAMES): with every copy
     // mirrored the models burst into spikes after 2 to 14 minutes, with none its text and pictures were garbled. "PNL_B2T_REPEAT_FRAMES=0" in the extra environment: all mirrored
-    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1", "PNL_B2T_REPEAT_FRAMES=60"}) env.push_back(e);
+    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1", "PNL_B2T_REPEAT_FRAMES=60",
+        // Diagnostic logging (temporary) to find when the model explosions start: memory and image-cache pressure every 15 s, CPU-rewritten texture re-uploads
+        // and uniform-buffer shadow binds every 15 s, every shader-pool use once
+        "DM_VK_MEMLOG=128,img=15", "DM_VK_REUP_LOG=15000", "DM_VK_UB_STATS=15000", "DM_VK_SHPOOL_LOG=1"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
