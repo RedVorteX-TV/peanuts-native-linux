@@ -861,6 +861,18 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 if (rc && !j.cancelled && damaged())
                     j.add_line("[RED] The game's code is damaged in your game files too (the base game, the update or the DLC): dump them again from the console, then build again");
             }
+            // Oodle-compressed game files (Bayonetta 3's .pkz archives) for a game whose profile names no PC decoder (dm/games/<id>/pc_build.tsv): the Android app
+            // decodes them with the game's own code, which needs the phone. The build runs once more with the bundled open-source ooz worker; pack_android.py takes
+            // its output only when every shader key is the profile's, so a wrong decode stops the build instead of giving wrong shaders
+            auto oodle = [&] { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("Oodle- or LZ5-compressed game files") != std::string::npos) return true; return false; };
+            std::string ooz = P.engine + "/peanuts/.build/ooz/unoodle";
+            if (rc && !j.cancelled && oodle() && is_file(ooz) && is_file(P.engine + "/dm/games/" + g.tid + "/shader_map.tsv")
+                && std::none_of(env.begin(), env.end(), [](const std::string &e) { return e.rfind("DM_OODLE_OOZ=", 0) == 0; })) {
+                j.add_line("The game's files are Oodle-compressed: building again with the bundled Oodle decoder");
+                { std::lock_guard<std::mutex> lk(j.mu); j.errors.clear(); }
+                env.push_back("DM_OODLE_OOZ=" + ooz);
+                rc = job_run(j, argv, env, on_line);
+            }
             if (rc) return rc;
             Game t = g; refresh_build(t);
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
