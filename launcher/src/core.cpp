@@ -879,6 +879,18 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 if (rc && !j.cancelled && damaged())
                     j.add_line("[RED] The game's code is damaged in your game files too (the base game, the update or the DLC): dump them again from the console, then build again");
             }
+            // Oodle-compressed game files (Bayonetta 3's .pkz archives) for a game whose profile names no PC decoder (dm/games/<id>/pc_build.tsv): the Android app
+            // decodes them with the game's own code, which needs the phone. The build runs once more with the bundled open-source ooz worker; pack_android.py takes
+            // its output only when every shader key is the profile's, so a wrong decode stops the build instead of giving wrong shaders
+            auto oodle = [&] { std::lock_guard<std::mutex> lk(j.mu); for (auto &e : j.lines) if (e.find("Oodle- or LZ5-compressed game files") != std::string::npos) return true; return false; };
+            std::string ooz = P.engine + "/peanuts/.build/ooz/unoodle";
+            if (rc && !j.cancelled && oodle() && is_file(ooz) && is_file(P.engine + "/dm/games/" + g.tid + "/shader_map.tsv")
+                && std::none_of(env.begin(), env.end(), [](const std::string &e) { return e.rfind("DM_OODLE_OOZ=", 0) == 0; })) {
+                j.add_line("The game's files are Oodle-compressed: building again with the bundled Oodle decoder");
+                { std::lock_guard<std::mutex> lk(j.mu); j.errors.clear(); }
+                env.push_back("DM_OODLE_OOZ=" + ooz);
+                rc = job_run(j, argv, env, on_line);
+            }
             if (rc) return rc;
             Game t = g; refresh_build(t);
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
@@ -1191,7 +1203,12 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // before (not in the table)": the game makes over a thousand small SHADER_CODE pools, the first 1024 placed only when a command or texture hands the GPU data in
     // them (DM_VK_PLACE_SHADER_POOLS=0, the Vulkan default), the rest at once. Every one placed at once, as before that default (DM_VK_PLACE_SHADER_POOLS=1).
     // "DM_VK_PLACE_SHADER_POOLS=0" / "PNL_ROBUST_BUF=0" in the game's extra environment turn them back
-    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1"}) env.push_back(e);
+    // Xenoverse 2: copies into a texture it repeats within 60 frames are not mirrored into its storage (scripts/patch_upstream.py PNL_B2T_REPEAT_FRAMES): with every copy
+    // mirrored the models burst into spikes after 2 to 14 minutes, with none its text and pictures were garbled. "PNL_B2T_REPEAT_FRAMES=0" in the extra environment: all mirrored
+    if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1", "PNL_B2T_REPEAT_FRAMES=60",
+        // Diagnostic logging (temporary) to find when the model explosions start: memory and image-cache pressure every 15 s, CPU-rewritten texture re-uploads
+        // and uniform-buffer shadow binds every 15 s, every shader-pool use once
+        "DM_VK_MEMLOG=128,img=15", "DM_VK_REUP_LOG=15000", "DM_VK_UB_STATS=15000", "DM_VK_SHPOOL_LOG=1"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {

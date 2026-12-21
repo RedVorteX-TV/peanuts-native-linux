@@ -646,6 +646,37 @@ LIVE_EDITS = [
 EDITS += LIVE_EDITS
 
 
+# DRAGON BALL XENOVERSE 2: copies into a texture are mirrored into its storage (DM_VK_B2T_MIRROR, which its text and pictures need), but one small texture it copies
+# into many times a second kept the mirror writing the game's memory and its pending GPU writes in the books all the time; after 2 to 14 minutes the models burst into
+# spikes and the rest went black (with DM_VK_B2T_MIRROR=0 no burst in 8.5 minutes, but garbled text and pictures). PNL_B2T_REPEAT_FRAMES=<n>: a copy into storage the
+# mirror wrote within the last n frames is not mirrored (the copy stands alone, as with the mirror off); one-off copies (glyph caches, pictures) still are
+EDITS += [
+    ('dm/gfx/vk_android/vka_tex.c',
+     '    #undef B2T_SKIP\n    vka_barrier(cb);   // the source: written by the transfers before it; the storage: read by the copies before it\n',
+     '    #undef B2T_SKIP\n'
+     '#ifdef PEANUTS_LINUX\n'
+     '    {   static int win = -1; if (win < 0) { const char *e = getenv("PNL_B2T_REPEAT_FRAMES"); win = e ? atoi(e) : 0; }   // PNL (scripts/patch_upstream.py): repeated copies left alone\n'
+     '        if (win > 0) {\n'
+     '            uint64_t vka_frame(void); uint64_t fr = vka_frame(), key = (uint64_t)(uintptr_t)t->mem + base + ((uint64_t)level << 56) + ((uint64_t)layer << 48);\n'
+     '            static struct { uint64_t key, last; uint32_t n; } tab[1024]; static _Atomic unsigned long long nskip;\n'
+     '            unsigned h = (unsigned)(((key >> 8) ^ (key >> 40)) * 0x9E3779B1u) & 1023u, slot = h;\n'
+     '            for (unsigned p = 0; p < 8; p++) { unsigned q = (h + p) & 1023u; if (tab[q].key == key || !tab[q].key) { slot = q; break; } }\n'
+     '            int rep = tab[slot].key == key && tab[slot].n && fr >= tab[slot].last && fr - tab[slot].last <= (uint64_t)win;\n'
+     '            unsigned gap = tab[slot].key == key && fr >= tab[slot].last ? (unsigned)(fr - tab[slot].last) : 0;\n'
+     '            if (tab[slot].key != key) { tab[slot].key = key; tab[slot].n = 0; }\n'
+     '            tab[slot].last = fr; tab[slot].n++;\n'
+     '            if (rep) {\n'
+     '                unsigned long long k = atomic_fetch_add(&nskip, 1) + 1;\n'
+     '                if (k <= 8 || !(k & (k - 1))) VLOG("buffer -> texture copy into serial %llu %ux%u format %#x level %u layer %u: not mirrored, its storage %p+%#llx was mirrored %u frames ago (PNL_B2T_REPEAT_FRAMES=%d; %llu such copies so far)",\n'
+     '                    (unsigned long long)im->serial, im->w, im->h, t->d.format, level, layer, (void *)t->mem, (unsigned long long)base, gap, win, k);\n'
+     '                return 0;\n'
+     '            }\n'
+     '        }\n'
+     '    }\n'
+     '#endif\n'
+     '    vka_barrier(cb);   // the source: written by the transfers before it; the storage: read by the copies before it\n'),
+]
+
 def ffr_patches(root):
     p = root / 'dm/games/0100606026F12000/patches.py'
     if p.exists():
