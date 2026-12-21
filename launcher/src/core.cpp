@@ -978,8 +978,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     // Rhythm Heaven Groove's Yum Bot song asks for two corrupt images that crash the Thor's Turnip: refused, as on Peanuts (ci/build_s2.sh puts the same wrapper in)
     if (g.tid == "0100D9F01D474000") env.push_back("PNL_IMG_GUARD=1");
     // DRAGON BALL XENOVERSE 2: copies into textures written into their storage too, as on Peanuts (ci/aw/patch_b2t.py): without it parts of its HUD and scenery drew
-    // black or not at all. "DM_VK_B2T_MIRROR=0" in the game's extra environment turns it off
-    if (g.tid == "010078D000F88000") env.push_back("DM_VK_B2T_MIRROR=1");
+    // black or not at all. Its memory pools placed when they are made (DM_VK_PLACE_LAZY=0), as the mirror writes only placed memory: lazily its font caches' pool was not
+    // placed yet and their copies were not mirrored. "DM_VK_B2T_MIRROR=0" / "DM_VK_PLACE_LAZY=1" in the game's extra environment turn them off
+    if (g.tid == "010078D000F88000") { env.push_back("DM_VK_B2T_MIRROR=1"); env.push_back("DM_VK_PLACE_LAZY=0"); }
     // the in-game menu (ci/aw/pnl_aw_menu.c): its title, its A / B by the layout, its highlight colour, as peanuts-run gets them
     env.push_back("PNL_TITLE=" + g.name); env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
