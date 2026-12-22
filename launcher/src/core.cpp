@@ -1147,13 +1147,11 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Xenoverse 2: copies into a texture it repeats within 60 frames are not mirrored into its storage (scripts/patch_upstream.py PNL_B2T_REPEAT_FRAMES): with every copy
     // mirrored the models burst into spikes after 2 to 14 minutes, with none its text and pictures were garbled. "PNL_B2T_REPEAT_FRAMES=0" in the extra environment: all mirrored
     if (!aw && g.tid == "010078D000F88000") for (const char *e : {"DM_VK_SB_GW=1", "PNL_ROBUST_BUF=1", "DM_VK_PLACE_SHADER_POOLS=1", "PNL_B2T_REPEAT_FRAMES=60",
-        // Diagnostic (temporary): the model explosions. Every 10th frame the vertex-side buffers and float vertex attributes are scanned for NaN / infinite / huge
-        // values (scripts/patch_upstream.py PNL_VX_SCAN), so the log names the first shader and buffer that go bad
-        "PNL_VX_SCAN=10",
-        // Workaround, with PNL_VX_SCAN: model data the game is still drawing gets overwritten with other data during loads (texture blocks; the writer is the game's
-        // own loader, no GPU write, copy-back or pool swap over it), and the model bursts into screen-wide sheets. A vertex stream that read clean and then has
-        // NaN / infinite / huge positions is drawn with zeros (nothing shows) until it reads clean again (scripts/patch_upstream.py PNL_VX_HIDE)
-        "PNL_VX_HIDE=1"}) env.push_back(e);
+        // The explosions after 2 to 60 minutes: the game's 1 GB pool was placed by parts of 16 MiB, joined into new memory when a buffer lay across two of them. With the
+        // pool placed whole there is nothing to join (about 450 MiB more memory): 70 minutes without one. "DM_VK_PLACE_PART_MB=1024" in the extra environment: by parts
+        "DM_VK_PLACE_PART_MB=0",
+        // Its heap broke into pieces with large blocks on 64 KB boundaries, and a load never ended (a 98 MB block refused with 505 MB free). "DM_ALLOC_BIG_ALIGN=1": aligned
+        "DM_ALLOC_BIG_ALIGN=0"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
