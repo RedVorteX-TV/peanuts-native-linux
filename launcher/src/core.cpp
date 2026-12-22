@@ -1150,9 +1150,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         // Diagnostic (temporary): the model explosions. Every 10th frame the vertex-side buffers and float vertex attributes are scanned for NaN / infinite / huge
         // values (scripts/patch_upstream.py PNL_VX_SCAN), so the log names the first shader and buffer that go bad
         "PNL_VX_SCAN=10",
-        // Diagnostic (temporary), with PNL_VX_SCAN: a CPU write overwrites model data (no GPU write, copy-back, pool swap or file read over it): static model vertex pages
-        // are made read-only, each first write there kept with its writer's frame chain, and dumped when a stream over them goes bad (scripts/patch_upstream.py PNL_VX_TRAP)
-        "PNL_VX_TRAP=1"}) env.push_back(e);
+        // Workaround, with PNL_VX_SCAN: model data the game is still drawing gets overwritten with other data during loads (texture blocks; the writer is the game's
+        // own loader, no GPU write, copy-back or pool swap over it), and the model bursts into screen-wide sheets. A vertex stream that read clean and then has
+        // NaN / infinite / huge positions is drawn with zeros (nothing shows) until it reads clean again (scripts/patch_upstream.py PNL_VX_HIDE)
+        "PNL_VX_HIDE=1"}) env.push_back(e);
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
