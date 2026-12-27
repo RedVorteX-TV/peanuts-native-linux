@@ -6,16 +6,31 @@ replayed on Vulkan (Mesa Turnip), and its shaders are translated ahead of time. 
 
 Bring your own `prod.keys`, firmware (optional) and game dumps. Nothing from Nintendo is included or downloaded.
 
+## This fork
+
+This is RedVorteX-TV's fork of [christianball123/peanuts-native-linux](https://github.com/christianball123/peanuts-native-linux), used on an **AYN Odin 3 with ArmadaOS**. It has
+everything of the original port, merged in by itself every 6 hours, and adds (each is explained further down):
+
+- *Delete the build* and *Delete the game files*, separately, in each game's settings
+- *Frame rate cap* with the Android app's FPSLocker rows, kept from the in-game menu for the next start
+- *Uncached GPU memory* as a switch per game, off by default except for two games
+- Sound with 5 ms periods, and *Large audio chunks* for a game whose sound still breaks up
+- Game language matched to the languages the game has (European Xenoblade Chronicles 3)
+- DRAGON BALL: Sparking! ZERO can be built (its Oodle shaders)
+- Build on a game's page adds to the build queue while another game builds; the queue goes on while you play; *Screen off* while building
+- Built games stay in the library without their files; an old build can be added to Steam; an *Exit* button
+- ArmadaOS's power profile is left as you set it
+
 ## Using it
 
-1. Copy `PeanutsNative-1.2.5-aarch64.AppImage` to the Thor (e.g. `/var/home/armada/AppImages/`), make it executable
+1. Download `PeanutsNative-aarch64.AppImage` from this repository's [releases](https://github.com/RedVorteX-TV/peanuts-native-linux/releases) and copy it to the handheld (e.g. `/var/home/armada/AppImages/`), make it executable
    (`chmod +x`, or Properties → Permissions in Dolphin) and start it. To start it from Game Mode, add it to Steam as a non-Steam game
    (or add the games themselves: see *Steam shortcuts* below).
 2. The first start copies the build tools into `~/.local/share/peanuts-native/engine` (once per release, about 650 MB).
 3. Setup: pick your `prod.keys` (keys from Eden, Ryujinx, yuzu and EmuDeck folders are found automatically), optionally your firmware
    (folder or `.zip`, for the console's fonts and Miis), and the folder with your `.nsp` / `.xci` / `.nsz` / `.xcz` / `.nup` files.
 4. Pick a game → **Build** (5–40 minutes on the Thor) → **Play**.
-5. In a game: press **Select + Start** together for the in-game menu (Resume, Take a screenshot, Power, Cheats, Bottom screen shown / hidden, Frame rate cap, Frame rate counter, Quit game, with the time, battery and temperature at the top; D-pad or left stick to move, A to choose, B to close; F1 on a keyboard). The game keeps running behind it and gets no button presses while it is open.
+5. In a game: press **Select + Start** together for the in-game menu (Resume, Take a screenshot, Power, Cheats, Bottom screen shown / hidden, Frame rate cap, Smooth motion, Frame rate counter, Quit game, with the time, battery and temperature at the top; D-pad or left stick to move, A to choose, B to close; F1 on a keyboard). The game keeps running behind it and gets no button presses while it is open.
 6. Hold **Select + Start** for 1.5 seconds to quit (Settings → *Quit a game* can make it L + R + Select + Start or L3 + R3; Shift+Esc on a keyboard). F11 toggles full screen.
 
 **Direct loading** is optional. In Settings → Your files, enable **Load NSP / XCI directly** before building.
@@ -148,10 +163,12 @@ game keeps on an amiibo stays with it, per game.
 reviewed FPSLocker rows and the player's cap (`DM_FPSLOCKER`, `DM_FPS_TARGET`, `DM_FPS_LIMIT`: `pnl_tool.py launch`, GameActivity.settingsEnv), and a
 frame-limit game's cap changes live through the host's frame limiter (`nxhost_fps_limit_set`); Game owned applies at the next start. A pick in the menu is
 kept for the next start (`<data>/fps/<title id>`). Without the FPSLocker rows DRAGON BALL: Sparking! ZERO ran its 60 Hz fight steps at its engine's 30 fps:
-slow motion and broken-up sound. Games on the host's frame limit list have this row; for the others Game settings also has *Frame rate limit*, which holds any game.
+slow motion and broken-up sound.
 
-**Game language:** Settings › *Game language* (every game; System language by default, from `LANG`) and Game settings › *Game language* (one game),
-as in the Android app: passed to the host as `DM_LANG`, and made a language the game's NACP has (a European Xenoblade Chronicles 3 has no American English
+**Frame rate limit:** a second row, for games that are not on the host's frame limit list and for Switch 2 games: it holds any game at 30, 40, 45 or 60 with the host's own limiter. A game that
+counts frames instead of time plays in slow motion with it: choose Auto again. In the in-game menu both are the one *Frame rate cap* line.
+
+**Game language:** Game settings › *Game language* (the system's language by default, from `LANG`), as in the Android app: passed to the host as `DM_LANG`, and made a language the game's NACP has (a European Xenoblade Chronicles 3 has no American English
 and crashed at boot when given the host's default, `en-US`). A `DM_LANG=` line in a game's extra environment still wins.
 
 **Sound:** the audio device is asked for 5 ms periods, as Android's low-latency AAudio streams call back, and the period it really gets is reported as the stream's
@@ -163,7 +180,7 @@ play (a build stopped because a game needed the memory is made once the game has
 build page turns the screen black (off, on an OLED panel) while it builds; any button, key, click or touch wakes it.
 
 **Built games without their files:** a build keeps its own copy of the game and its update, so removing the update (or every file) from your folders no
-longer turns the game into "build again" or hides it: it stays ready and plays, and *Build again* waits until the files are back. A game that needs a
+longer turns the game into "build again" or hides it: it stays ready and plays, and *Build again* waits until the files are back. Not for a build that plays straight from the files (*Load NSP / XCI directly*, Switch 2 games). A game that needs a
 rebuild can still have its old build added to Steam (*Add the old build to Steam*). **Exit** (the library's top bar) closes the launcher.
 
 **Deleting a game:** Game settings › *Delete* has two rows, each with its own question: *Delete the build* (what Peanuts Native made; your game files stay) and *Delete the
@@ -187,12 +204,15 @@ screen's refresh rate, needs a steady game and some GPU power to spare, and fast
 
 **Upscaler:** per game, SGSR 1 (the default, as in the Android app), FSR 1 (with its sharpness), bilinear, nearest or the game's own.
 
-**Updates:** when Peanuts Native (igawa6/peanuts-native), the Eden Duo companions or this port change, GitHub Actions builds a new
-AppImage on a native arm64 machine (`ci/build.sh`, `.github/workflows/release.yml`, checked every 6 hours) and publishes it as a release. The app
-checks for it when it starts (Settings → *Updates*) and asks before it updates: it downloads the new AppImage, checks its SHA-256 and puts it in place of
-the running one (the previous one stays as `<name>.old`), so Steam shortcuts keep working. If an upstream change does not fit the port's edits,
-the build fails and nothing is published. A new Peanuts Native version (its `peanuts/VERSION`) gives the build engine a new identity, so games are
-offered **Build again** then; other updates keep them ready. From a terminal: `PeanutsNative….AppImage --check-update`.
+**Updates:** GitHub Actions merges the original port into this fork every 6 hours (`.github/workflows/sync-upstream.yml`). When that, the fork or the Eden Duo companions
+change, it builds a new AppImage on a native arm64 machine (`ci/build.sh`, `.github/workflows/release.yml`) and publishes it as a release. If the merge conflicts with the fork's own
+changes, or the build fails, nothing is published and the last good release stays. The app checks for updates when it starts (Settings → *Updates*) and asks before it updates: it
+downloads the new AppImage from this fork's releases, checks its SHA-256 and puts it in place of the running one (the previous one stays as `<name>.old`), so Steam shortcuts keep working.
+From a terminal: `PeanutsNative….AppImage --check-update`.
+
+**Peanuts Native's version:** the port is made from one fixed commit of igawa6/peanuts-native, 0.2.2.1, named in `ci/upstream.txt`. 0.2.3 moved every source file to a new folder, so the original
+port takes its fixes and Smooth motion as patches (`patches/peanuts_dev_fixes.diff`, `patches/peanuts_023.diff`) until its edits have moved too. A new version there gives the build engine
+a new identity, so games are offered **Build again** then; other updates keep them ready.
 
 Where things are: builds `~/.local/share/peanuts-native/builds/<title ID>`, saves `…/saves/<title ID>`, logs `…/logs`,
 settings `~/.config/peanuts-native/settings.ini`.
@@ -242,7 +262,7 @@ Android boots them during Build to save those; here *Make missing shaders while 
 On an x86-64 Ubuntu 24.04 machine with `clang lld gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake ninja-build squashfs-tools`:
 
 1. SDL 3.2 for aarch64 (dynamic X11/Wayland/PipeWire/PulseAudio/ALSA), FFmpeg 7.1 (`--enable-decoder=h264,aac,aac_latm`, static) and zlib into one prefix.
-2. `scripts/patch_upstream.py <peanuts-native tree>`.
+2. `scripts/patch_upstream.py <peanuts-native tree>`, on the commit `ci/upstream.txt` names (`ci/build.sh` shows the ZeroFG sources and build kits it needs beside it).
 3. `cmake -S runtime -B rt -DPN_SRC=<tree> -DPNL_PREFIX=<prefix> -DCMAKE_TOOLCHAIN_FILE=<aarch64 clang toolchain>` and build: `peanuts-run`.
 4. `cmake -S launcher -B la -DIMGUI_DIR=… -DSTB_DIR=… -DSDL_PREFIX=<prefix>` (same toolchain): `peanuts-native`.
 5. `dm/peanuts/import` for aarch64 (`nximport_cli`); `dm/third_party/ooz/build.sh` with the aarch64 compiler (`unoodle`);
