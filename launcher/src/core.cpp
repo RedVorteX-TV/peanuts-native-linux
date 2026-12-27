@@ -407,6 +407,15 @@ std::vector<std::string> tool_env() {
             "DM_GAMES_DIR=" + provisional_dir(),   // experimental profiles (Try it anyway), searched after the engine's dm/games   // pack.tsv's packer row (no git in the engine copy)
             "PNL_JAVA=" + dirname_of(P.bin) + "/lib/jre/bin/java", "PNL_MODPORT_JAR=" + P.share + "/modport.jar"};   // mod ports (pnl_tool.py import-mod)   // pack.tsv's packer row (no git in the engine copy)
 }
+// Game settings > Frame rate limit, for any game on either engine: the host's frame limit, in the profile's place. The later line wins
+static void fps_cap_env(const Game &g, std::vector<std::string> &env) { int r = atoi(C.game(g.tid, "fps_cap", "0").c_str()); if (r >= 20 && r <= 60) env.push_back("DM_FPS_LIMIT=" + std::to_string(r)); }
+bool fps_limit_of(const Game &g) {   // (its game.tsv's "fps_limit <rate>", as pnl_tool.py launch reads it; asked on every frame of the page, so kept)
+    static std::string tid, pack; static bool yes = false; static std::mutex mu; std::lock_guard<std::mutex> l(mu);
+    if (tid == g.tid && pack == g.pack_dir) return yes;
+    std::string t = read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"); if (t.empty()) t = read_file(g.pack_dir + "/game.tsv");
+    t = "\n" + t; size_t p = t.find("\nfps_limit\t"); tid = g.tid; pack = g.pack_dir;
+    return yes = p != std::string::npos && atoi(t.c_str() + p + 11) > 0;
+}
 // Game settings > 60 fps patch, turned on: the patch of FPSLocker's collection for this build, fetched. "ok"; "own": the game's profile has a 60 fps unlock already;
 // "none": no patch for this version; "error" (why)
 std::string fps_patch_get(const Game &g, std::string &why) {
@@ -1336,6 +1345,7 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     env.push_back("PNL_TITLE=" + g.name); env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
     env.push_back("PNL_THEME=" + ui_theme()); unlink(notice_path().c_str()); env.push_back("PNL_NOTICE=" + notice_path());
+    fps_cap_env(g, env);
     shelf_play_env(g, env);   // power, screenshots, the button map, cheats
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
@@ -1419,6 +1429,9 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
     }
     if (rc) { error = "The game could not be prepared (" + std::to_string(rc) + "): " + trim(out); return -1; }
+    // off: said to the host too, which takes the profile's own rows where no line says otherwise (The Witcher 3 stayed at 60)
+    if (!pfps) { env.push_back("DM_PRESENT_INTERVAL=game"); env.push_back("DM_FPS_LIMIT=0"); }
+    fps_cap_env(g, env);
     std::string save = player_data() + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp";
     mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp);
     env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "DM_FONT_DIR=" + P.data + "/fonts",

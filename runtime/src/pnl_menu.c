@@ -32,6 +32,7 @@ int nxhost_overlay_set(int slot, const void *px, int w, int h, int stride);
 int nxhost_fps(float *out, int n);
 void nxhost_fps_cap_set(int fps);
 int nxhost_fps_cap_status(char *buf, int n);
+void nxhost_fps_limit_set(int fps);
 extern atomic_int pnl_bottom_blank;     // pnl_companion.c: 1 = the bottom screen shows black
 int pnl_companion_active(void);
 #include "pnl_amiibo.h"
@@ -145,7 +146,7 @@ static int power_get(void) {
 }
 
 static struct {
-    int ok, open, sel, w, h, show_fps, cap, rates;
+    int ok, open, sel, w, h, show_fps, cap, rates, lim;
     stbtt_fontinfo bold, reg; unsigned char *bold_data, *reg_data;
     uint32_t *px; char title[128];
     uint64_t fps_t; int fps_shown; uint32_t *fpx; int fw, fh;
@@ -296,23 +297,31 @@ static void text(uint32_t *px, int W, int H, stbtt_fontinfo *f, float size, floa
     }
 }
 
-static void cap_refresh(void) {
-    char b[128] = ""; M.cap = nxhost_fps_cap_status(b, sizeof b);
-    int cap = 0, rates = 0; if (sscanf(b, "%d %d", &cap, &rates) >= 2) M.rates = rates; else M.rates = 0;
-}
 static const int k_rates[6] = {15, 20, 30, 40, 45, 60};
+// The game's cap and the rates it takes (bits of k_rates). A game the engine knows no limiter of its own in (it said "Not for this game") is held by the host's frame limit
+// instead, *lim: 1 its profile or the player set one at the start (DM_FPS_LIMIT; The Witcher 3), 2 none so far, so "Game's own" is a choice too. A game that counts frames
+// instead of the time runs slower under it, so Battery saver leaves 2 alone. The limit asked for is what the menu shows (the host may hold a lower whole step of the screen)
+static int g_lim_set = -1;
+static int cap_read(int *rates, int *lim) {
+    static int up; char b[128] = ""; int cap = nxhost_fps_cap_status(b, sizeof b), c = 0, r = 0, f = 0, l = 0, k = sscanf(b, "%d %d %d %d", &c, &r, &f, &l);
+    const char *e = getenv("DM_FPS_LIMIT"); *rates = k >= 2 ? r : 0; *lim = 0; if (f > 0 || l > 0) up = 1;   // (the game's own code is loaded: before that nothing is known)
+    if (k >= 4 && !r && up) { *lim = e && atoi(e) > 0 ? 1 : 2; *rates = 0x3e; cap = g_lim_set >= 0 ? g_lim_set : l; }
+    return cap;
+}
+static void cap_refresh(void) { M.cap = cap_read(&M.rates, &M.lim); }
+static void cap_put(int fps) { if (M.lim) { g_lim_set = fps > 0 || M.lim == 2 ? fps : 60; nxhost_fps_limit_set(g_lim_set); } else nxhost_fps_cap_set(fps); }
 static void cap_step(int dir) {
     // the choices: 0 (the game's own) and the rates this game's limiters take
-    int ch[7], n = 0; ch[n++] = 0;
+    int ch[7], n = 0; if (M.lim != 1) ch[n++] = 0;
     for (int i = 0; i < 6; i++) if (M.rates >> i & 1) ch[n++] = k_rates[i];
     if (n < 2) return;
     int at = 0; for (int i = 0; i < n; i++) if (ch[i] == M.cap) at = i;
-    at = (at + dir + n) % n; M.cap = ch[at]; M.saver = 0; nxhost_fps_cap_set(M.cap);   // (the player's own choice: Battery saver leaves it)
+    at = (at + dir + n) % n; M.cap = ch[at]; M.saver = 0; cap_put(M.cap);   // (the player's own choice: Battery saver leaves it)
 }
 static void power_step(int dir) {
     int p = power_get(), was = p; do p = (p + dir + 3) % 3; while (p == 0 && !power_clocks());
     atomic_store(&g_power, p);
-    if (was == 2 && M.saver == 2) { nxhost_fps_cap_set(M.cap_before); cap_refresh(); }
+    if (was == 2 && M.saver == 2) { cap_put(M.cap_before); cap_refresh(); }
     M.saver = p == 2; M.saver_t = 0;
     const char *f = getenv("PNL_POWER_FILE");
     if (f && *f) { char t[1100]; snprintf(t, sizeof t, "%s.new", f); FILE *h = fopen(t, "we"); if (h) { fprintf(h, "%s\n", POWER_IDS[p]); if (fclose(h) == 0) rename(t, f); } }
@@ -321,9 +330,9 @@ static void power_step(int dir) {
 static void saver_tick(uint64_t now_ms) {   // the game's frame rate limiter may come up a while after the start: looked for once a second
     if (M.saver != 1 || now_ms - M.saver_t < 1000) return;
     M.saver_t = now_ms; cap_refresh();
-    if (!(M.rates >> 2 & 1)) return;
+    if (!(M.rates >> 2 & 1) || M.lim == 2) return;
     M.cap_before = M.cap; M.saver = 2;
-    if (!M.cap || M.cap > 30) { nxhost_fps_cap_set(30); cap_refresh(); if (M.open) pnl_menu_redraw(); }
+    if (!M.cap || M.cap > 30) { cap_put(30); cap_refresh(); if (M.open) pnl_menu_redraw(); }
 }
 static void toast_draw(const char *t);
 static void toast_show(const char *t, int ms) { struct timespec n; clock_gettime(CLOCK_MONOTONIC, &n); M.toast = 3; M.toast_until = (uint64_t)n.tv_sec * 1000 + (uint64_t)n.tv_nsec / 1000000 + (uint64_t)ms; toast_draw(t); }
@@ -740,7 +749,7 @@ static void quick_tick(uint64_t now_ms) {
     if (q & 1u << PNL_QUICK_POWER) power_step(1);
     if (q & 1u << PNL_QUICK_CAP) { cap_refresh(); cap_step(1); }
     if (c >= 0) cheat_flip(c);
-    if (q || now_ms - last > 1000) { last = now_ms; char b[128] = ""; int cap = 0, rates = 0; nxhost_fps_cap_status(b, sizeof b); atomic_store(&g_cap_now, sscanf(b, "%d %d", &cap, &rates) >= 2 && rates ? cap : -1); }
+    if (q || now_ms - last > 1000) { last = now_ms; int rates, lim, cap = cap_read(&rates, &lim); atomic_store(&g_cap_now, rates ? cap : -1); }
     if ((q || c >= 0) && M.open) pnl_menu_redraw();
 }
 void pnl_menu_tick(uint64_t now_ms) {

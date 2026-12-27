@@ -2067,6 +2067,8 @@ static void screen_game_settings() {
         }
     }
     if (toggle_row("Profile frame rate", "On: the game's profile sets its frame rate as on Android (60 fps unlocks, frame limits). Off: the game's own rate", gv("profile_fps", "1") == "1", w)) C.set(key("profile_fps"), gv("profile_fps", "1") == "1" ? "0" : "1");
+    { std::string v = gv("fps_cap", "0");
+      if (choice_row("Frame rate limit", fps_limit_of(g) ? "For a game the handheld cannot hold at 60: a steady 30 or 40 feels better than a rate that jumps, and runs cooler. Also in the in-game menu" : "For a game the handheld cannot hold at 60: a steady 30 or 40 feels better than a rate that jumps. If this game then plays in slow motion, choose Auto again. Also in the in-game menu", {{"0", "Auto"}, {"30", "30"}, {"40", "40"}, {"45", "45"}, {"60", "60"}}, v, w)) C.set(key("fps_cap"), v); }
     if (toggle_row("RAM saver", aw_mode(g) ? "Uses much less memory; textures are a little softer. For a game that is closed because the memory ran out" : "Keeps big texture pools in a file instead of memory (for the largest games)", gv("ram_saver", "0") == "1", w)) C.set(key("ram_saver"), gv("ram_saver", "0") == "1" ? "0" : "1");
     { std::string cap = latest_capture(g.tid);   // a debug capture saved from the in-game menu (PNL_CAPTURE_MENU=1): replayed here, pictures of each drawing step beside it
       if (!cap.empty()) { Game gg = g; link_row("Replay the debug capture", basename_of(cap) + " · writes a picture of each drawing step", w, [gg, cap] {

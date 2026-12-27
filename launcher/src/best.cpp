@@ -48,7 +48,7 @@ BestInfo best_info(const std::string &tid) {
     return b;
 }
 // ---------- the player's settings of a game, all in one line ----------
-static const char *KEPT[] = {"pso_async", "live_shaders", "profile_fps", "acquire_strict", "safe_gfx", "android_way", "ram_saver", "companion_fast", "console_mode", "tuned", "fps_patch", "upscaler", "upscaler_sharp", "graphics_scale", "crt", "max_clocks", "power_saver", "smooth"};
+static const char *KEPT[] = {"pso_async", "live_shaders", "profile_fps", "acquire_strict", "safe_gfx", "android_way", "ram_saver", "companion_fast", "console_mode", "tuned", "fps_patch", "fps_cap", "upscaler", "upscaler_sharp", "graphics_scale", "crt", "max_clocks", "power_saver", "smooth"};
 static std::string snapshot(const std::string &tid) { std::string s = "1"; for (const char *k : KEPT) if (auto i = C.kv.find(tid + "." + k); i != C.kv.end() && i->second.find(';') == std::string::npos) s += std::string(";") + k + "=" + i->second; return s; }
 static void restore(const std::string &tid, const std::string &s) {   // what was not set then is not set again
     for (const char *k : KEPT) C.kv.erase(tid + "." + k);

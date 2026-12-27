@@ -218,6 +218,7 @@ std::string latest_capture(const std::string &tid);   // the newest debug captur
 void logs_shrink_async();   // game logs of over 64 MB made short enough to send
 bool play_poll(pid_t pid, int &rc);   // true once it has ended
 std::string play_memory_note();       // the last game was ended because the memory ran out: the programs that held the most; "" otherwise
+bool fps_limit_of(const Game &g);   // the profile holds the game with a frame limit, so its speed does not depend on the rate (Game settings > Frame rate limit)
 std::string fps_patch_get(const Game &g, std::string &why);   // the game's 60 fps patch, fetched: "ok", "own", "none" or "error" (blocks: a thread of its own)
 std::string play_memory_warning(const Game &g);   // before a start: little memory is free and programs that can be closed hold much of it ("": all well)
 void clocks(bool on);
