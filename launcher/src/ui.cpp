@@ -915,7 +915,7 @@ static std::string version_label(const Game &g, uint32_t v) {   // the catalog's
     return v ? "update v" + std::to_string(v) : "base game";
 }
 static std::string g_move_tid;              // the game whose build is being moved
-static void check_open(const Game &g, bool force); static void find_open(); static void place_open(const std::string &tid); static void low_stop();
+static void check_open(const Game &g, bool force); static void find_open(); static void place_open(const std::string &tid); static void low_stop(); static void delete_rows(const Game &g, float w);
 static bool moving(const std::string &tid) { if (g_move_tid != tid || !(g_job && g_job->running)) return false; message("Not now", "This game's build is being moved. Wait until that is done."); return true; }
 static bool find_game(const std::string &tid, Game &out) { for (auto &g : LIB.snapshot()) if (g.tid == tid) { out = g; return true; } return false; }
 static void start_build(const Game &g, bool force) {
@@ -2283,6 +2283,7 @@ static void screen_game_settings() {
         for (auto it = C.kv.begin(); it != C.kv.end();) { if (it->first.rfind(g.tid + ".", 0) == 0) it = C.kv.erase(it); else ++it; }
         C.save(); loaded_for.clear();
     }
+    delete_rows(g, w);
     ImGui::Dummy(ImVec2(0, px(40)));
     ImGui::EndChild();
     if (back_pressed() && !ImGui::GetIO().WantTextInput) back();
@@ -2612,7 +2613,6 @@ static void storage_run(std::function<std::string()> first = nullptr) {   // fir
 static void screen_storage() {
     topbar("Storage");
     if (g_sto_state == 0) storage_run();
-    if (g_sto_refresh.exchange(false)) LIB.refresh_builds();
     float w = page_begin("storage"); if (const char *sy = getenv("PNL_DEMO_SCROLL")) ImGui::SetScrollY(px((float)atof(sy)));
     StorageInfo i; std::string say; { std::lock_guard<std::mutex> l(g_sto_mu); i = g_sto; say = g_sto_say; } uint64_t used = 0; for (auto &b : i.builds) used += b.second;
     const bool busy = g_sto_state != 2; ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2646,6 +2646,12 @@ static void screen_storage() {
     if (!any && !busy) focus_here();
     if (i.ncaptures) link_row("Debug captures", human_size(i.captures) + " of saved frames, made with the debug capture switch", w, [busy] { if (!busy) confirm("Delete the debug captures?", "The saved frames and the pictures made from them are deleted.", "Delete", [] { storage_run([] { return std::string(storage_drop_captures() ? "The debug captures are deleted." : "Some debug captures could not be deleted."); }); }); });
     ImGui::Dummy(ImVec2(0, px(40))); ImGui::EndChild(); if (back_pressed()) back(); hints({{"A", "Move or delete"}, {"B", "Back"}});
+}
+
+static bool g_sto_rescan = false;
+static void storage_poll() {   // something was deleted: the library at once, then its folders again; said in a message where the Storage page is not there to say it
+    if (g_sto_refresh.exchange(false)) { LIB.refresh_builds(); g_sto_rescan = true; if (cur() != Screen::Storage) { std::lock_guard<std::mutex> l(g_sto_mu); message("Storage", g_sto_say); } }
+    if (g_sto_rescan && !LIB.scanning) { g_sto_rescan = false; LIB.rescan(); }
 }
 
 // ---------- a game's screenshots ----------
@@ -3207,7 +3213,7 @@ int main(int argc, char **argv) {
             restore_id = g_stack.size() < depth ? return_to[cur()] : 0;
             depth = g_stack.size();
         }
-        take_finished_build(); queue_tick(); report_poll(); cheats_poll(); companions_poll(); kits_poll(); mods_poll();
+        take_finished_build(); storage_poll(); queue_tick(); report_poll(); cheats_poll(); companions_poll(); kits_poll(); mods_poll();
         switch (cur()) {
         case Screen::Prepare: screen_prepare(); break;
         case Screen::Setup: screen_setup(); break;

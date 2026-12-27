@@ -348,11 +348,29 @@ static void test_files(const std::string &base) {   // gamefiles.cpp: DLC of a b
     g.name = "Pokémon Violet"; g.state = GameState::Ready; check(shelves().size() == 3 && shelf_add(" Rainy\tdays ") && !shelf_add("rainy days") && !shelf_add(" "), "a new shelf"); shelf_put("Rainy days", tid, true); game_hide(tid, true); shelves_reload(); check(shelves().size() == 4 && shelves()[3].games.count(tid) && game_hidden(tid), "kept");
     check(!library_shows(g, "", "") && library_shows(g, "hidden", "") && library_shows(g, "", "pokemon"), "hidden, but found"); game_hide(tid, false); check(library_shows(g, "shelf:Rainy days", "") && !library_shows(g, "shelf:Finished", "") && library_shows(g, "ready", "vio poke") && !library_shows(g, "", "mario") && library_shows(g, "dlc", "") && !library_shows(g, "favorites", ""), "what shows"); shelf_remove("Rainy days"); check(shelves().size() == 3, "gone"); C.kv.clear(); build_places_reload();
 }
+static void test_delete(const std::string &base) {   // Game settings > Delete (gamefiles.cpp own_files): only the game's own files, only in the player's folders
+    const std::string dir = base + "/dgames", up = base + "/dupd", root = dir + "/builds", tid = "0100BBBB0000A000", bd = root + "/" + tid; P.data = base + "/ddata";
+    for (auto &d : {dir + "/dump/base/exefs", dir + "/plain", up, bd + "/direct [" + tid + "]", P.data}) mkdirs(d);
+    C.kv.clear(); C.kv["games_dir"] = dir; C.kv["updates_dir"] = up; C.kv["builds_dir"] = root; build_places_reload();
+    auto file = [&](const std::string &p) { write_file(p, std::string(5000, 'x')); return p; };
+    Game g, h; g.tid = tid; g.name = "One"; g.build_dir = bd; h.tid = "0100CCCC0000A000"; h.build_dir = root + "/" + h.tid;
+    auto gf = [&](const std::string &p) { GameFile f; f.path = p; return f; };
+    const std::string b = file(dir + "/one.nsp"), u = file(up + "/one-upd.nsp"), d = file(dir + "/one-dlc.nsp"), two = file(dir + "/two games.xci"), out = file(base + "/outside.nsp"), in = file(bd + "/one.nup");
+    g.base = b; g.updates = {gf(u), gf(b), gf(out)}; g.dlc_files = {gf(d), gf(two)}; g.dlcs = {d, two}; h.base = two; std::vector<Game> all = {g, h};
+    auto o = own_files(g, all); check(o.paths == std::vector<std::string>({b, u, d}) && o.shared == std::vector<std::string>({two}) && o.size > 0 && !o.played, "a game's own files: once each, none of another game's, none outside");
+    g.pack_dir = bd; g.nup = in; check(!own_files(g, all).played, "a build with its own copy"); unlink(in.c_str()); check(symlink(b.c_str(), in.c_str()) == 0 && own_files(g, all).played, "a build that is a link to the file");
+    unlink(in.c_str()); file(in); write_file(bd + "/direct [" + tid + "]/nsp-direct.tsv", "x"); check(own_files(g, all).played, "a direct build"); unlink((bd + "/direct [" + tid + "]/nsp-direct.tsv").c_str());
+    Game n = g; n.base = in; n.updates.clear(); n.dlc_files.clear(); n.dlcs.clear(); check(own_files(n, all).paths.empty(), "a build's own copy is not the player's file");
+    std::string why; check(own_files_drop({in, out, dir + "/plain", dir, dir + "/x/../one.nsp"}, why) == 0 && is_file(in) && is_file(out) && is_dir(dir + "/plain") && is_file(b), "never a build, another folder or a plain folder");
+    why.clear(); check(own_files_drop(o.paths, why) == 3 && why.empty() && !is_file(b) && !is_file(u) && !is_file(d) && is_file(two) && is_file(in), "deleted, the build and the other game stay");
+    check(own_files_drop({dir + "/dump"}, why) == 1 && !is_dir(dir + "/dump"), "a dump folder"); why.clear(); check(own_files_drop({b}, why) == 0 && !why.empty(), "gone already: said");
+    file(b); check(storage_drop_build(root, tid, why) && !is_dir(bd) && is_file(b), "the build alone: the file stays");
+}
 int main() {
     char tmp[] = "/tmp/pnl-library-XXXXXX";
     check(mkdtemp(tmp) != nullptr, "mkdtemp");
     setenv("HOME", tmp, 1);
-    try { test_installed(tmp); test_players(tmp); test_pictures(tmp); test_game_updates(tmp); test_shelf(tmp); test_best(tmp); test_cheats(tmp); test_mods(tmp); test_companions(tmp); test_journal(tmp); test_kits(tmp); test_files(tmp); }
+    try { test_installed(tmp); test_players(tmp); test_pictures(tmp); test_game_updates(tmp); test_shelf(tmp); test_best(tmp); test_cheats(tmp); test_mods(tmp); test_companions(tmp); test_journal(tmp); test_kits(tmp); test_files(tmp); test_delete(tmp); }
     catch (const std::exception &e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); fs::remove_all(tmp); return 1; }
     fs::remove_all(tmp);
     std::puts("library: ok");

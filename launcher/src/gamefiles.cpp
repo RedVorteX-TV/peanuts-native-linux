@@ -275,4 +275,42 @@ bool library_shows(const Game &g, const std::string &what, const std::string &fi
     const std::string n = key(g.name); for (auto &w : split(find, ' ')) if (std::string k = key(w); !k.empty() && n.find(k) == std::string::npos) return false;
     return true;
 }
+
+// ---------- Game settings > Delete: the player's own files of a game ----------
+static std::string real_of(const std::string &p) { char *r = realpath(p.c_str(), nullptr); std::string s = r ? r : p; free(r); return s; }
+static bool under(const std::string &p, const std::string &dir) { return !dir.empty() && p.size() > dir.size() + 1 && p.rfind(dir + "/", 0) == 0; }
+static bool own_place(const std::string &p) {   // in the games folder or the updates & DLC folder, and not a part of a build kept there
+    if (p.find("/../") != std::string::npos) return false;
+    for (auto &r : build_roots()) if (under(p, r) && title_id(p.substr(r.size() + 1, p.find('/', r.size() + 1) - r.size() - 1))) return false;
+    return under(p, C.get("games_dir")) || under(p, C.get("updates_dir"));
+}
+static std::vector<std::string> files_of(const Game &g) {
+    std::vector<std::string> v; auto add = [&](const std::string &p) { if (!p.empty() && std::find(v.begin(), v.end(), p) == v.end()) v.push_back(p); };
+    add(g.base); for (auto &u : g.updates) add(u.path); for (auto &d : g.dlc_files) add(d.path); for (auto &d : g.dlcs) add(d); return v;
+}
+OwnFiles own_files(const Game &g, const std::vector<Game> &all) {
+    OwnFiles o; std::set<std::string> others, real; for (auto &x : all) if (x.tid != g.tid) for (auto &p : files_of(x)) others.insert(p);
+    for (auto &p : files_of(g)) {
+        struct stat st; if (!own_place(p) || lstat(p.c_str(), &st)) continue;
+        if (others.count(p)) { o.shared.push_back(p); continue; }
+        o.paths.push_back(p); o.size += disk_use(p); real.insert(real_of(p));
+    }
+    if (g.build_dir.empty() || o.paths.empty()) return o;
+    const bool s2 = g.cat && g.cat->s2;   // a Switch 2 game is played from its own file or folder
+    const std::string aw = s2 ? "" : read_file(g.build_dir + "/asterwake/.aw-src"), awsrc = aw.substr(0, aw.find('\n'));
+    o.played = (s2 && !g.pack_dir.empty()) || is_file(g.build_dir + "/direct [" + g.tid + "]/nsp-direct.tsv") || (!g.nup.empty() && real.count(real_of(g.nup))) || (!awsrc.empty() && real.count(real_of(awsrc)));
+    return o;
+}
+int own_files_drop(const std::vector<std::string> &paths, std::string &why) {
+    int n = 0;
+    for (auto &p : paths) {
+        struct stat st; std::string o; errno = 0; bool ok = false;
+        if (!own_place(p) || lstat(p.c_str(), &st)) { why += "\n" + basename_of(p) + (errno ? std::string(": ") + strerror(errno) : ": not in your games folder"); continue; }
+        if (S_ISDIR(st.st_mode)) {   // only a dump folder as the library knows them, never another folder
+            if (is_dir(p + "/base/exefs") || is_dir(p + "/base/program")) ok = run_capture({"rm", "-rf", "--one-file-system", "--", p}, {}, o) == 0 && !is_dir(p); else o = "not a game's dump folder";
+        } else { ok = unlink(p.c_str()) == 0; if (!ok) o = strerror(errno); }
+        if (ok) n++; else why += "\n" + basename_of(p) + ": " + (o.empty() ? "could not be deleted" : o);
+    }
+    return n;
+}
 }

@@ -123,6 +123,33 @@ static void screen_check() {
     ImGui::Dummy(ImVec2(0, px(30))); ImGui::EndChild(); if (back_pressed()) { g_chk->stop = true; back(); } hints({{"A", "Select"}, {"B", "Back"}});
 }
 
+// ---------- Game settings > Delete: the build and the player's own files, each by itself ----------
+static void build_delete_ask(const Game &g, bool again, uint64_t size) {
+    const std::string root = dirname_of(g.build_dir), left = steam_has(g) ? "\n\nIts Steam shortcut stays until you remove it in Steam." : "";
+    confirm("Delete this build?", g.name + (size ? " · " + human_size(size) : "") + "\n\nYour saves, settings, mods and your own game files stay." + (again ? " To play it again, build it again from its page." : "\n\nIts game file is not in your games folder now: you can only build it again once you put it back.") + left, "Delete the build", [tid = g.tid, root, name = g.name, size] {
+        const std::string s = size ? ": " + human_size(size) + " free again." : "."; storage_run([root, tid, name, s] { std::string why; return storage_drop_build(root, tid, why) ? "Deleted the build of " + name + s : "The build of " + name + " was not deleted. " + why; }); if (cur() == Screen::Place) back(); });
+}
+static void delete_rows(const Game &g, float w) {
+    static std::string at; static Uint64 when = 0; static OwnFiles own; static int gen = -1;
+    if (at != g.tid || gen != LIB.generation || SDL_GetTicks() - when > 5000) { at = g.tid; gen = LIB.generation; when = SDL_GetTicks(); own = own_files(g, LIB.snapshot()); }
+    if (g_sto_state == 0) storage_run();
+    uint64_t size = 0; { std::lock_guard<std::mutex> l(g_sto_mu); for (auto &b : g_sto.builds) if (b.first == g.tid) size = b.second; }
+    const bool busy = (g_job && g_job->running) || !queue_state(g.tid).empty(), counting = g_sto_state != 2, built = is_dir(g.build_dir), nup_only = g.is_nup && own.paths.empty();
+    auto can = [busy, counting] { if (busy) message("Not now", "Something is being built or moved. Try again when that is done."); else if (counting) message("One moment", "Storage is still being counted."); return !busy && !counting; };
+    section("Delete");
+    link_row("Delete the build", !built ? "This game has no build" : (size ? human_size(size) + " · " : std::string()) + "The game as Peanuts Native made it. Your own game files stay", w, [&] {
+        if (!built) message("Nothing to delete", "This game has no build."); else if (can()) build_delete_ask(g, !g.base.empty() && !nup_only && access(g.base.c_str(), R_OK) == 0, size); });
+    const size_t n = own.paths.size(); const std::string files = std::to_string(n) + (n == 1 ? " file" : " files");
+    link_row("Delete the game files", n ? files + " · " + human_size(own.size) + " · The .nsp, .xci or .nup with its updates and DLC. The build stays" : own.shared.empty() ? "None in your games folder" : "Its file holds other games too", w, [&] {
+        std::string sh; for (auto &p : own.shared) sh += "\n" + basename_of(p);
+        if (!n) { message("Nothing to delete", own.shared.empty() ? "This game has no files in your games folder or your updates & DLC folder." : "This file holds other games too, so it is not deleted from here:\n" + sh); return; }
+        if (!can()) return;
+        std::string list; for (size_t i = 0; i < n && i < 12; i++) list += "\n" + own.paths[i]; if (n > 12) list += "\n… and " + std::to_string(n - 12) + " more";
+        const std::string then = own.played ? "The build plays straight from these files: WITHOUT THEM THE GAME DOES NOT START ANY MORE." : !g.pack_dir.empty() ? "The game still plays: its build has a copy of its own. You can only build it again once you put the files back." : "This game is not built: it leaves your library.";
+        confirm("Delete the game files?", g.name + " · " + files + " · " + human_size(own.size) + "\n\n" + then + "\n\nYour saves stay. The files are deleted for good, there is no recycle bin:\n" + list + (sh.empty() ? "" : "\n\nThese hold other games too and stay:" + sh), "Delete the files", [paths = own.paths, name = g.name, s = human_size(own.size)] {
+            storage_run([paths, name, s] { std::string why; const int k = own_files_drop(paths, why); return k == (int)paths.size() ? "Deleted the game files of " + name + ": " + s + " free again." : "Deleted " + std::to_string(k) + " of " + std::to_string(paths.size()) + " files of " + name + ". Not deleted:" + why; }); at.clear(); }); });
+}
+
 // ---------- where a build is kept ----------
 static std::string g_place_tid;
 static void place_open(const std::string &tid) { g_place_tid = tid; if (g_sto_state == 0) storage_run(); go(Screen::Place); g_focus_first = true; }
@@ -143,8 +170,7 @@ static void screen_place() {
     }
     dim_text("A card is slower than the handheld's own storage: games load a little longer from it.", C_DIM);
     section("Or"); const bool again = listed && !g.base.empty() && access(g.base.c_str(), R_OK) == 0;
-    if (big_button("Delete this build", px(420), false, !counting && !busy)) confirm("Delete this build?", g.name + (size ? " · " + human_size(size) : "") + "\n\nYour saves, settings, mods and your own game files stay." + (again ? " To play it again, build it again from its page." : "\n\nIts game file is not in your games folder now: you can only build it again once you put it back."), "Delete the build", [tid, root, name = g.name, size] {
-        const std::string s = human_size(size); storage_run([root, tid, name, s] { std::string why; return storage_drop_build(root, tid, why) ? "Deleted the build of " + name + ": " + s + " free again." : "The build of " + name + " was not deleted. " + why; }); if (cur() == Screen::Place) back(); });
+    if (big_button("Delete this build", px(420), false, !counting && !busy)) build_delete_ask(g, again, size);
     ImGui::Dummy(ImVec2(0, px(30))); ImGui::EndChild(); if (back_pressed()) back(); hints({{"A", "Select"}, {"B", "Back"}});
 }
 

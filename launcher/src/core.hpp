@@ -171,6 +171,10 @@ void build_check(const Game &g, BuildCheck &c);
 struct BuildPlace { std::string name, path; uint64_t free = 0, total = 0; };
 void builds_root_use(const std::string &path); void builds_root_check(); std::string build_root_of(const std::string &tid); std::vector<std::string> build_roots(); std::vector<BuildPlace> build_places(); void build_places_reload();
 std::shared_ptr<Job> build_move(const Game &g, const std::string &root);
+// Game settings > Delete: the player's own files of a game (.nsp, .xci, .nup, updates, DLC, a dump folder), apart from its build
+struct OwnFiles { std::vector<std::string> paths, shared; uint64_t size = 0; bool played = false; };   // shared: files that hold another game too, never deleted; played: the build reads the game out of them, it does not start without them
+OwnFiles own_files(const Game &g, const std::vector<Game> &all);
+int own_files_drop(const std::vector<std::string> &paths, std::string &why);   // how many are gone; why: what could not be deleted
 struct Shelf { std::string name; std::set<std::string> games; };
 const std::vector<Shelf> &shelves(); void shelves_reload(); void shelf_put(const std::string &name, const std::string &tid, bool on); bool shelf_add(std::string name); void shelf_remove(const std::string &name);
 bool game_hidden(const std::string &tid); void game_hide(const std::string &tid, bool on);

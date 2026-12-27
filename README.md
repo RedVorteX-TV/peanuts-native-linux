@@ -166,6 +166,10 @@ build page turns the screen black (off, on an OLED panel) while it builds; any b
 longer turns the game into "build again" or hides it: it stays ready and plays, and *Build again* waits until the files are back. A game that needs a
 rebuild can still have its old build added to Steam (*Add the old build to Steam*). **Exit** (the library's top bar) closes the launcher.
 
+**Deleting a game:** Game settings › *Delete* has two rows, each with its own question: *Delete the build* (what Peanuts Native made; your game files stay) and *Delete the
+game files* (the .nsp / .xci / .nup with its updates and DLC, from the games folder and the updates & DLC folder; the build stays). The question lists the files, and says so
+when the build plays straight from them (Load NSP / XCI directly, Switch 2 games). A file that holds another game too is never deleted. Saves always stay.
+
 **Controller in the launcher:** every row, game card and file is reachable with the D-pad (ImGui 1.91+ leaves `InvisibleButton` out of controller
 navigation unless it has `ImGuiButtonFlags_EnableNav`: only the plain buttons could be reached before, and the library's D-pad did nothing).
 
