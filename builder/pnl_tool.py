@@ -1290,17 +1290,22 @@ def new_profile(nup_path, tid, out_root, name=''):
         # nvn_dumps), and the add-ons' RomFS: the tables are made again when either is not what the last split read
         shd = Path(out_root) / f'{tid}.shdump'
         saved = sum(1 for f in shd.iterdir() if f.name.endswith('.code')) if shd.is_dir() else 0
-        aoc = [str(v) for _, v in sorted(dlc.items())]
+        aoc = [f'{pack_dump.dlc_index(t, app)}={v}' for t, v in sorted(dlc.items())]   # as pack_android.py's own split names them
         stamp = f'add-ons {len(aoc)}\nsaved shaders {saved}\n'
         sf = out / 'split.stamp'
         has = mapf.is_file() and any(l.split('\t')[0].endswith('.bin') for l in mapf.read_text(encoding='utf-8', errors='replace').splitlines() if not l.startswith('#'))
         if has and sf.is_file() and sf.read_text(encoding='utf-8', errors='replace') == stamp:
             print(f'shaders: the profile has its shader tables already ({len(aoc)} add-ons, {saved} shaders saved in play)', flush=True); return
         if has: print(f'shaders: the tables are made again: {len(aoc)} add-ons and {saved} shaders saved in play now (the last split: ' + (sf.read_text(encoding="utf-8", errors="replace").strip().replace(chr(10), ", ") if sf.is_file() else 'the game alone') + ')', flush=True)
-        # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. J=2: the full scan of a game's big
-        # archives with more workers ran the Thor out of memory beside Steam (Sparus42/peanuts-native, Umineko)
+        # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. As many workers as the free
+        # memory carries (pnl_split.py workers): the full scan of a game's big archives with too many ran the Thor out of memory beside Steam (Sparus42/peanuts-native,
+        # Umineko), and with 2 the search was an hour of Xenoverse 2's 94 minutes on Android. One that stops goes on once with 2, from
+        # the files already searched (DM_SPLIT_RESUME)
+        import pnl_split
+        jobs = os.environ.get('J') or str(pnl_split.workers(8 if os.environ.get('DM_SPLIT_WORKER') else 4))
+        shutil.rmtree(pnl_split.folder(out), ignore_errors=True)
         env = dict(os.environ, DM_GAME=tid, DM_GAMES_DIR=os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(Path(out_root))]),
-                   DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=os.environ.get('J', '2'), DM_SPLIT_DIRECT='1')
+                   DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=jobs, DM_SPLIT_DIRECT='1', DM_SPLIT_RESUME=str(work / 'scan'))
         env.pop('DM_SPLIT_TARGETED', None)
         if saved: env['DM_NVN_SHDUMP_DIR'] = str(shd)
         else: env.pop('DM_NVN_SHDUMP_DIR', None)
@@ -1310,8 +1315,12 @@ def new_profile(nup_path, tid, out_root, name=''):
         if 'DM_OODLE_OOZ' not in env and ooz.is_file(): env['DM_OODLE_OOZ'] = str(ooz)
         env['PNL_OOZ_NEW_PROFILE'] = str(mark)
         print('shaders: the full split of every RomFS file (a few minutes to an hour for a big game)', flush=True)
-        r = subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
+        split = lambda: subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
                             *[str(work / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *(['\x1f'.join(aoc)] if aoc else [])], env=env)
+        r = split()
+        if r.returncode and int(jobs) > 2 and 'J' not in os.environ:
+            print(f'shaders: the search with {jobs} workers stopped (exit code {r.returncode}): going on with 2', flush=True)
+            env['J'] = '2'; shutil.rmtree(work / 'pkg', ignore_errors=True); r = split()
         if r.returncode: fail(f'the shader split stopped (exit code {r.returncode})')
         if mark.is_file(): print('shaders: some of the game\'s files are Oodle-compressed: decoded with the bundled Oodle decoder', flush=True)
         rows = sum(1 for l in (work / 'shader_map.tsv').read_text(encoding='utf-8', errors='replace').splitlines() if l.split('\t')[0].endswith('.bin'))
@@ -1320,6 +1329,7 @@ def new_profile(nup_path, tid, out_root, name=''):
         print(f'shaders: {rows} shaders in the profile\'s shader_map.tsv', flush=True)
         if not rows: fail('the shader split found no shader in the game\'s files: it keeps them in a form Peanuts Native does not read yet, so it cannot draw')
         (out / 'split.stamp').write_text(stamp, encoding='utf-8')
+        pnl_split.keep(work, rom, exefs / 'main', aoc, out)   # for the build's own split (pack_android.py split_shaders)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1327,6 +1337,7 @@ def new_profile(nup_path, tid, out_root, name=''):
 def after_pack(pack_dir, tid, out_root):
     tid = tid.upper(); p = Path(out_root) / tid / 'game.tsv'
     if not p.is_file(): return   # not an experimental profile
+    shutil.rmtree(Path(out_root) / f'{tid}.split', ignore_errors=True)   # (a search the build had no use for)
     try: a32 = any(l.split('\t')[:2] == ['arch', 'a32'] for l in (Path(pack_dir) / 'pack.tsv').read_text(encoding='utf-8').splitlines())
     except OSError: a32 = False
     if a32: return   # a 32-bit game: translated apart (no fixups tables to read), its profile's mem_used holds

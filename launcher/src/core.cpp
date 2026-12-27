@@ -165,7 +165,7 @@ std::shared_ptr<Job> start_job(const std::string &title, const std::string &log_
 #define MEMINFO "/proc/meminfo"   // (a test gives its own)
 #endif
 static bool mem_free(long &avail, long &swap) {   // MiB
-    static char b[8192]; int fd = open(MEMINFO, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    char b[8192]; int fd = open(MEMINFO, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
     ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return false; b[n] = 0;
     const char *a = strstr(b, "MemAvailable:"), *s = strstr(b, "SwapFree:"); if (!a) return false;
     avail = strtol(a + 13, nullptr, 10) >> 10; swap = s ? strtol(s + 9, nullptr, 10) >> 10 : 0; return true;
@@ -1050,7 +1050,7 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             // The shader step in worker processes (vk_android_build.py DMSH_VK_WORKER / DMSH_VK_WORKERS, as pack_android.py does on Windows): with threads of one
             // interpreter the Python half of each shader holds the GIL and the translation runs on about one core (FINAL FANTASY RESONANCE's 73,496 shaders took
             // hours). The library is the same; workers that do not start leave it to the threads, as before. "DMSH_VK_WORKERS=1" in the environment: threads only
-            { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; if (n > 6) n = 6;
+            { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 2) n = 2; long ma = 0, ms = 0; if (n > 6 && !(kAndroid && mem_free(ma, ms) && ma >= 9000)) n = 6; if (n > 8) n = 8;   // (Android with memory to spare: every core)
               const char *w = getenv("DMSH_VK_WORKERS");
               env.push_back("DMSH_VK_WORKER=" + P.python); env.push_back("DMSH_VK_WORKERS=" + std::string(w && *w ? w : std::to_string(n).c_str())); }
             int rc = job_run(j, argv, env, on_line);

@@ -47,6 +47,7 @@ cp "$B/prebuilt/unoodle" "$E/peanuts/.build/ooz/unoodle"
 cp "$B/prebuilt/"_nx*.so "$E/peanuts/.build/pymod/"
 cp "$HERE/builder/pnl_tool.py" "$E/pnl_tool.py"
 cp "$HERE/builder/pnl_fps.py" "$E/pnl_fps.py"   # Game settings > 60 fps patch
+cp "$HERE/builder/pnl_split.py" "$E/pnl_split.py"   # Try it anyway: one shader search a build
 cp "$HERE/builder/pnl_kits.py" "$E/pnl_kits.py"   # Settings > Build kits
 cp "$HERE/builder/pnl_mods.py" "$E/pnl_mods.py"   # a game's page > Get mods
 cp "$B/7z/7zzs" "$A/usr/bin/7zz"; chmod 755 "$A/usr/bin/7zz"; mkdir -p "$A/usr/share/doc/7zip"; cp "$B/7z/License.txt" "$A/usr/share/doc/7zip/"   # opens mods packed as .7z and .rar (pnl_tool.py unpack)

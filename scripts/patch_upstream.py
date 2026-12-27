@@ -1979,6 +1979,13 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
 """),
 ]
 
+# One shader search a build for Try it anyway (builder/pnl_split.py)
+EDITS += [
+    ('scripts/pack_android.py',
+     "    r = subprocess.run([py, str(SPLIT), str(rd), str(ed / 'main'), str(tmp / 'pkg'),\n                        *[str(tmp / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *([AOC_SEP.join(f'{i}={p}' for i, p in aoc)] if aoc else [])], env=env)\n    if r.returncode: raise Error(f'shader_split.py exit code {r.returncode}')\n",
+     "    sys.path.append(str(REPO)); import pnl_split   # PNL: Try it anyway searched these files minutes ago for the profile's tables: its package, not a second search\n    if not pnl_split.take(tmp, rd, ed / 'main', [f'{i}={p}' for i, p in aoc], g.dir, nros):\n        r = subprocess.run([py, str(SPLIT), str(rd), str(ed / 'main'), str(tmp / 'pkg'),\n                            *[str(tmp / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *([AOC_SEP.join(f'{i}={p}' for i, p in aoc)] if aoc else [])], env=env)\n        if r.returncode: raise Error(f'shader_split.py exit code {r.returncode}')\n"),
+]
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
