@@ -168,7 +168,7 @@ FileCheck file_check(const std::string &path, std::string &why);
 struct BuildCheck { std::mutex mu; std::atomic<bool> stop{false}; bool ready = false, again = false; int done = 0, total = 0; uint64_t need = 0, free = 0; struct Bad { std::string path, name, why; bool sure; }; std::vector<Bad> bad; };   // again: the game's files are in place already
 void build_check(const Game &g, BuildCheck &c);
 struct BuildPlace { std::string name, path; uint64_t free = 0, total = 0; };
-std::string build_root_of(const std::string &tid); std::vector<std::string> build_roots(); std::vector<BuildPlace> build_places(); void build_places_reload();
+void builds_root_use(const std::string &path); void builds_root_check(); std::string build_root_of(const std::string &tid); std::vector<std::string> build_roots(); std::vector<BuildPlace> build_places(); void build_places_reload();
 std::shared_ptr<Job> build_move(const Game &g, const std::string &root);
 struct Shelf { std::string name; std::set<std::string> games; };
 const std::vector<Shelf> &shelves(); void shelves_reload(); void shelf_put(const std::string &name, const std::string &tid, bool on); bool shelf_add(std::string name); void shelf_remove(const std::string &name);

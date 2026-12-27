@@ -158,7 +158,21 @@ std::vector<BuildPlace> build_places() {   // where a build could go: the folder
         struct stat a, b; bool have = false; if (stat(m.c_str(), &a)) continue; for (auto &x : v) { std::string at = x.path; while (at.size() > 1 && !is_dir(at)) at = dirname_of(at); if (stat(at.c_str(), &b) == 0 && a.st_dev == b.st_dev && x.path.rfind(m, 0) == 0) have = true; } if (!have && access(m.c_str(), W_OK) == 0) add("SD card or drive", m + "/Peanuts Native/builds"); }
     return v;
 }
-struct CopyJob { Job &j; std::string from, to; uint64_t total = 0, done = 0; std::string why; int last = -1; };
+// The folder new builds go to ("" or the app's own: the app's own). The builds in the folder used until now stay in the list, and play, from where they are
+static void places_keep(const std::string &root, const std::string &usual) {   // the finished builds in root, which is not the usual folder (any more)
+    if (root == usual) return; std::vector<std::string> v; if (DIR *d = opendir(root.c_str())) { while (dirent *e = readdir(d)) if (title_id(e->d_name)) v.push_back(e->d_name); closedir(d); }
+    std::lock_guard<std::mutex> l(g_place_mu); place_load(); bool any = false;
+    for (auto &t : v) { const std::string b = root + "/" + t; if (g_place.count(t) || is_dir(usual + "/" + t) || !(is_file(b + "/" + t + "-work/android-pack/pack.tsv") || is_file(b + "/asterwake/" + t + "-work/android-pack/pack.tsv"))) continue; g_place[t] = root; any = true; }
+    for (auto i = g_place.begin(); i != g_place.end();) if (i->second == usual) { i = g_place.erase(i); any = true; } else ++i;
+    if (any) { std::string s; for (auto &p : g_place) s += p.first + "\t" + p.second + "\n"; write_file(place_file(), s); }
+}
+void builds_root_use(const std::string &path) { const std::string old = builds_root(), own = P.data + "/builds"; C.set("builds_dir", path == own ? "" : path); places_keep(old, builds_root()); places_keep(own, builds_root()); }
+void builds_root_check() { places_keep(P.data + "/builds", builds_root()); }   // (at the start: the folder was changed by a release that lost sight of the builds before it)
+// A build holds thousands of small files (one for each shader). Each written through to the card and read back by itself took hours on an SD card, so the small ones are
+// written first and read back after one sync for all; each counts in the progress as the work it is, not by its few bytes
+static const uint64_t SMALL = 1 << 20, EACH = 256 << 10;
+struct CopyJob { Job &j; std::string from, to; uint64_t total = 0, done = 0; std::string why; int last = -1; struct Small { std::string path; uint64_t hash, size; }; std::vector<Small> small; };
+static uint64_t count_files(const std::string &p) { uint64_t n = 0; if (DIR *d = opendir(p.c_str())) { while (dirent *e = readdir(d)) { std::string f = e->d_name; struct stat st; if (f == "." || f == ".." || lstat((p + "/" + f).c_str(), &st)) continue; n += S_ISDIR(st.st_mode) ? count_files(p + "/" + f) : 1; } closedir(d); } return n; }
 static uint64_t hash_more(uint64_t h, const unsigned char *p, size_t n) { size_t i = 0; for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; } for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull; return h; }
 static bool copy_tree(CopyJob &c, const std::string &a, const std::string &b, int depth) {
     struct stat st; if (lstat(a.c_str(), &st)) { c.why = a + ": " + strerror(errno); return false; }
@@ -175,15 +189,31 @@ static bool copy_tree(CopyJob &c, const std::string &a, const std::string &b, in
     auto step = [&](uint64_t n) { c.done += n; c.j.progress = c.total ? (float)std::min(1.0, (double)c.done / (2.0 * (double)c.total)) : 0; return !c.j.cancelled; };
     for (ssize_t n; ok && (n = read(in, buf.data(), buf.size())) != 0;) { if (n < 0) { if (errno == EINTR) continue; c.why = a + ": " + strerror(errno); ok = false; break; } h = hash_more(h, buf.data(), (size_t)n);
         for (ssize_t w = 0; ok && w < n;) { ssize_t k = write(out, buf.data() + w, (size_t)(n - w)); if (k < 0 && errno == EINTR) continue; if (k <= 0) { c.why = b + ": " + strerror(errno); ok = false; } else w += k; } if (!step((uint64_t)n)) { c.why = "stopped"; ok = false; } }
-    if (ok && fsync(out)) { c.why = b + ": " + strerror(errno); ok = false; }
-    if (ok) {   // read back from the card itself: a copy that went wrong must not cost the build
+    const bool later = (uint64_t)st.st_size < SMALL; if (ok) step(EACH);
+    if (ok && later) c.small.push_back({b, h, (uint64_t)st.st_size});
+    if (ok && !later && fsync(out)) { c.why = b + ": " + strerror(errno); ok = false; }
+    if (ok && !later) { step(EACH);   // read back from the card itself: a copy that went wrong must not cost the build
         posix_fadvise(out, 0, 0, POSIX_FADV_DONTNEED); lseek(out, 0, SEEK_SET);
         for (ssize_t n; ok;) { size_t want = buf.size(), have = 0; while (have < want && (n = read(out, buf.data() + have, want - have)) != 0) { if (n < 0) { if (errno == EINTR) continue; c.why = b + ": " + strerror(errno); ok = false; break; } have += (size_t)n; } if (!have || !ok) break; h2 = hash_more(h2, buf.data(), have); if (!step(have)) { c.why = "stopped"; ok = false; } }
     }
     if (in >= 0) close(in);
     if (out >= 0) { timespec t[2] = {st.st_atim, st.st_mtim}; futimens(out, t); if (close(out) && ok) { c.why = b + ": " + strerror(errno); ok = false; } }
-    struct stat o; if (ok && (h != h2 || stat(b.c_str(), &o) || o.st_size != st.st_size)) { c.why = basename_of(b) + " does not read back as it was written: the card may be failing"; ok = false; }
+    struct stat o; if (ok && ((!later && h != h2) || stat(b.c_str(), &o) || o.st_size != st.st_size)) { c.why = basename_of(b) + " does not read back as it was written: the card may be failing"; ok = false; }
     return ok;
+}
+static bool copy_check(CopyJob &c) {   // the small files, read back from the card once all are on it
+    if (c.small.empty()) return true;
+    sync(); sync();   // (twice: a card behind Android's storage service gets the data by the first)
+    std::vector<unsigned char> b(SMALL);
+    for (auto &f : c.small) {
+        if (c.j.cancelled) { c.why = "stopped"; return false; }
+        int fd = open(f.path.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) { c.why = f.path + ": " + strerror(errno); return false; }
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); size_t have = 0; ssize_t n = 0; while (have < b.size() && ((n = read(fd, b.data() + have, b.size() - have)) > 0 || (n < 0 && errno == EINTR))) if (n > 0) have += (size_t)n;
+        int e = errno; close(fd); if (n < 0) { c.why = f.path + ": " + strerror(e); return false; }
+        if (have != f.size || (have && hash_more(1, b.data(), have) != f.hash)) { c.why = basename_of(f.path) + " does not read back as it was written: the card may be failing"; return false; }
+        c.done += f.size + EACH; c.j.progress = c.total ? (float)std::min(1.0, (double)c.done / (2.0 * (double)c.total)) : 0;
+    }
+    return true;
 }
 static void relink(const std::string &dir, const std::string &from, const std::string &to, int depth) {   // links that name the old folder
     DIR *d = opendir(dir.c_str()); if (!d || depth > 64) { if (d) closedir(d); return; }
@@ -205,8 +235,8 @@ std::shared_ptr<Job> build_move(const Game &g, const std::string &root) {
         bool copied = false;
         if (a.st_dev != b.st_dev || rename(src.c_str(), dst.c_str())) {
             if (free_at(root) < need + (256u << 20)) return fail(human_size(need) + " is needed there, " + human_size(free_at(root)) + " is free.");
-            run_capture({"rm", "-rf", "--one-file-system", "--", tmp}, {}, o); j.set_phase("Copying, and reading it back to be sure"); CopyJob c{j}; c.from = src; c.to = dst; c.total = need;
-            if (!copy_tree(c, src, tmp, 0) || rename(tmp.c_str(), dst.c_str())) { if (c.why.empty()) c.why = strerror(errno); run_capture({"rm", "-rf", "--one-file-system", "--", tmp}, {}, o); if (j.cancelled) { j.add_line("Stopped. The build is where it was."); return 1; } return fail("Not moved, the build is where it was: " + c.why); }
+            run_capture({"rm", "-rf", "--one-file-system", "--", tmp}, {}, o); j.set_phase("Copying, and reading it back to be sure"); CopyJob c{j}; c.from = src; c.to = dst; c.total = need + count_files(src) * EACH;
+            if (!copy_tree(c, src, tmp, 0) || !copy_check(c) || rename(tmp.c_str(), dst.c_str())) { if (c.why.empty()) c.why = strerror(errno); run_capture({"rm", "-rf", "--one-file-system", "--", tmp}, {}, o); if (j.cancelled) { j.add_line("Stopped. The build is where it was."); return 1; } return fail("Not moved, the build is where it was: " + c.why); }
             copied = true;
         } else relink(dst, src, dst, 0);
         for (const char *f : {"/asterwake/.aw-src", "/.aw-src"}) if (std::string p = dst + f, t = read_file(p); t.rfind(src + "/", 0) == 0) write_file(p, dst + t.substr(src.size()));   // (the one file that names the folder)

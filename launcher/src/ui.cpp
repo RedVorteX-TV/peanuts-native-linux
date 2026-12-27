@@ -1379,7 +1379,13 @@ static void screen_settings() {
     if (!C.get("updates_dir").empty()) link_row("Stop using the updates & DLC folder", C.get("updates_dir"), w, [] { C.set("updates_dir", ""); LIB.rescan(); });
     link_row("Firmware (fonts)", is_file(P.data + "/firmware/fonts/standard.ttf") ? C.get("firmware") : std::string(), w, [] {
         browse("Choose your firmware folder or .zip", C.get("firmware").empty() ? home() : C.get("firmware"), false, {".zip", "/"}, [](const std::string &p) { C.set("firmware", p); g_job = extract_fonts_job(p); g_job_tid.clear(); go(Screen::Build); g_focus_first = true; }); });
-    link_row("Build folder", builds_root(), w, [] { browse("Choose where builds are kept", builds_root(), true, {}, [](const std::string &p) { C.set("builds_dir", p); LIB.rescan(); }); });
+    link_row("Build folder", (C.get("builds_dir").empty() ? std::string("The app's own storage") : builds_root()) + " · To move a build, open its game's page and choose Move or delete the build", w, [] { browse("Choose where builds are kept", builds_root(), true, {}, [](const std::string &p) {
+        if (g_job && g_job->running) { message("Not now", "Wait until the build or move that is running is done, then change the folder."); return; }
+        if (p != P.data + "/builds" && access(p.c_str(), W_OK)) { message("Not this folder", "Peanuts Native cannot write to " + p + ". Choose another one."); return; }
+        builds_root_use(p); LIB.rescan(); }); });
+    if (!C.get("builds_dir").empty()) link_row("Go back to the app's own storage", "New builds go to this handheld's own storage again. The ones you have stay where they are and still play", w, [] {
+        if (g_job && g_job->running) { message("Not now", "Wait until the build or move that is running is done, then change the folder."); return; }
+        builds_root_use(""); LIB.rescan(); g_focus_first = true; });
     if (toggle_row("Load NSP / XCI directly", "Keep original files and keys in place. Compressed games use a full .nup.", C.on("nsp_direct", false), w))
         C.set("nsp_direct", C.on("nsp_direct", false) ? "0" : "1");
     if (toggle_row("Delete old game files after a build", "Once a new build is ready, the .nup an older one left goes. Your own dumps and saves stay.", C.on("drop_old_nups", true), w))
@@ -2944,7 +2950,7 @@ static int launch_direct(std::string tid) {
 
 // ---------- main ----------
 int main(int argc, char **argv) {
-    P.init(); C.load(); CAT.load(P.share + "/catalog.tsv"); CAT.load_s2(); CAT.load_extra(provisional_dir()); kits_catalog();
+    P.init(); C.load(); builds_root_check(); CAT.load(P.share + "/catalog.tsv"); CAT.load_s2(); CAT.load_extra(provisional_dir()); kits_catalog();
     std::string launch;   // --launch <title id> [--profile <name>]: with several players and none named, "Who's playing?" comes first
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--profile") && (i + 1 >= argc || !player_force(argv[i + 1]))) {
         std::string names; for (auto &p : players()) names += (names.empty() ? "" : ", ") + p.label();
