@@ -120,7 +120,8 @@ EDITS = [
      '    if (!sd->control) return 0;\n'
      '#ifdef PEANUTS_LINUX   // PNL: pointers of a program object the game reused (scripts/patch_upstream.py)\n'
      '    { uintptr_t ca = (uintptr_t)sd->control;\n'
-     '      if (!pnl_mapped(ca) || !pnl_mapped(ca + 0x880 - 1)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) LOG("[RED] nvn: a program\'s control section at %#lx is not mapped (a program object reused before its draw was replayed?): no key, the draw is skipped", (unsigned long)ca); return 0; } }\n'
+     '      // (a section reaches as far as its own length says, 0x850 bytes in The Witcher 3: what follows it may be no memory at all)\n'
+     '      if (!pnl_mapped(ca) || !pnl_mapped(ca + (nvn2_ctl(sd->control) ? 0xd8 : 0x708) - 1) || !pnl_mapped(ca + pnl_ctl_size(sd->control) - 1)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) LOG("[RED] nvn: a program\'s control section at %#lx is not mapped (a program object reused before its draw was replayed?): no key, the draw is skipped", (unsigned long)ca); return 0; } }\n'
      '#endif\n'
      '    nvn_ctl_lens(sd->control, &nctl, &ncode);\n'
      '    int code = sd->data && ncode && ncode < (1u << 24);\n'
@@ -1430,6 +1431,22 @@ EDITS += [
     ('dm/host/hle_friends.c',
      'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence unavailable (cut)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_FAIL; }',
      'HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence kept, sent nowhere (PNL)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_OK; }'),
+]
+
+
+# The copy of a control section kept for DM_NVN_SHDUMP (on in every game: Make missing shaders while playing) took 0x880 bytes whatever the section's own length. The Witcher 3's
+# are 0x850 bytes, one ended at the end of its heap block and the copy read past it: "CRASH sig=11 addr=0x4c27100000 ... libc.so (memcpy)", h_nvnProgramSetShaders
+EDITS += [
+    ('dm/gfx/nvn/hle_nvn.c',
+     'memcpy(c, sd[i].control, nvn2_ctl(sd[i].control) ? 0xd8 : 0x880);',
+     'memcpy(c, sd[i].control, pnl_ctl_size(sd[i].control)); /* PNL: its own length */'),
+    ('dm/gfx/nvn/hle_nvn.c',
+     'static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {',
+     'static uint32_t pnl_ctl_size(const void *control) {   // PNL: the bytes of a control section that may be read\n'
+     '    if (nvn2_ctl(control)) return 0xd8;\n'
+     '    uint32_t n, code; nvn_ctl_lens(control, &n, &code); return n;\n'
+     '}\n'
+     'static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {'),
 ]
 
 
