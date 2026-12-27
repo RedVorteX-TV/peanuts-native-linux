@@ -2,6 +2,7 @@
 040074A01BF12000	Donkey Kong Bananza
 04007EF01F8AE000	Fire Emblem: Fortune's Weave
 0400C3F00006E000	Mario Kart World
+0400380020056000	Splatoon Raiders
 0400A3A01EE4C000	Pokemon Pokopia
 0400486024DEC000	The Legend of Zelda: Ocarina of Time
 0400E88025B1A000	Star Fox

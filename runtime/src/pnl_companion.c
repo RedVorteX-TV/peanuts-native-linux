@@ -41,8 +41,10 @@ int nxhost_peanuts_haptic(float *amplitude, int *ms, int *respect_system, int *k
 
 void pnl_pad_pulse(float amplitude, int ms);   /* pnl_run.c */
 int pnl_stats_init(void);                      /* pnl_stats.c */
+int pn_ft_read(float *out_ms, int n);          /* dm/peanuts/peanuts_frametime.c: the game's newest frame times */
 void pnl_stats_draw(uint32_t *px, int w, int h);
-void pnl_stats_touch(void);
+void pnl_stats_touch(int down, float x, float y);
+int pnl_stats_due(void);
 
 #define NOTE(...) do { fprintf(stderr, "[peanuts-run] companion: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
@@ -129,17 +131,24 @@ static pid_t spawn_helper(int *via_armada) {
 static void *companion_thread(void *arg) {
     (void)arg;
     /* 1. Wait for the host to decide whether this title has a companion package. */
-    int st = 0;
-    long long t0 = now_ms();
+    /* A 32-bit game (dm/host/a32) has no 64-bit main module, so the runtime never starts and never answers: Luigi's Mansion 2 HD's bottom screen stayed empty.
+     * Its frames tell that it runs: with companions off (none installed) the answer is known at the first ones, and one that is installed cannot load without the
+     * runtime: 90 s of play with no answer (a pack's main.orig.bin being made holds the runtime up to 60) */
+    int st = 0; float ft[2];
+    const char *pc = getenv("PN_COMPANION"); int none = pc && !strcmp(pc, "off");
+    long long t0 = now_ms(), t_frames = 0;
     while (!atomic_load(&g_stop)) {
         st = nxhost_peanuts_rt_state();
         if (st != 0) break;
-        if (now_ms() - t0 > 10 * 60 * 1000) { NOTE("no answer from the companion runtime"); return NULL; }
+        if (!t_frames && pn_ft_read(ft, 2) == 2) t_frames = now_ms();
+        if (t_frames && now_ms() - t_frames > (none ? 1000 : 90 * 1000)) { NOTE("the companion runtime did not start for this game (a 32-bit game has none)"); st = none ? 2 : 3; break; }
+        if (now_ms() - t0 > 10 * 60 * 1000) { NOTE("no answer from the companion runtime"); st = none ? 2 : 3; break; }
         sleep_ms(100);
     }
+    if (atomic_load(&g_stop)) return NULL;
     int stats = 0;   /* no companion: the stats page (pnl_stats.c), when the launcher asks for it */
     if (st == 2 || st == 3) {
-        if (st == 3) NOTE("the companion package was refused (see the 'peanuts' lines above for why)");
+        if (st == 3) NOTE("the companion package did not load (see the 'peanuts' lines above for why)");
         if (!env_on("PNL_BOTTOM_STATS", 0)) { if (st == 2) NOTE("none installed for this game; the bottom screen stays as it is"); return NULL; }
         if (!pnl_stats_init()) return NULL;
         NOTE("%s: the bottom screen shows the stats page", st == 2 ? "none for this game" : "none to show");
@@ -183,16 +192,21 @@ static void *companion_thread(void *arg) {
         } else if (g_helper > 0 && child < 0 && kill(g_helper, 0) != 0 && errno == ESRCH) { g_helper = -3; NOTE("bottom screen window closed"); }
         if (g_helper == -3) {   /* gone: hide the page, try again a little later */
             g_helper = -1;
-            if (presented) { if (!stats) nxhost_peanuts_present(0); presented = 0; }
+            presented = 0;   // the companion follows the game all the same (below)
             ready_seen = PNB_LOAD32(&h->helper_ready);
             next_spawn = now + 1000LL * tries;
         }
+
+        /* The companion follows the game from its first screen on, with the window up or not: the host takes these calls for the page being looked at, and does not run a
+         * companion whose page nobody looks at. Kirby's Return to Dream Land Deluxe (log 1765f88e): the window crashed as it started and came 22 s into the game; the
+         * companion had not seen the file being chosen, and stayed on the title for the whole game. The same went for a page hidden from the in-game menu */
+        if (!stats) { int aw = 0, ah = 0; nxhost_peanuts_frame_size(&aw, &ah); }
 
         uint32_t ready = PNB_LOAD32(&h->helper_ready);
         if (ready != ready_seen && g_helper > 0) {
             ready_seen = ready;
             tries = 1;   /* it came up: later closes start counting again */
-            if (!presented) { if (!stats) nxhost_peanuts_present(1); presented = 1; }
+            presented = 1;
             if (!stats) nxhost_peanuts_frame_again(); else next_stats = 0;
             NOTE("showing on %s (%ux%u)", h->where, PNB_LOAD32(&h->panel_w), PNB_LOAD32(&h->panel_h));
         }
@@ -211,9 +225,9 @@ static void *companion_thread(void *arg) {
         }
         if (!blank && blank_sent) { blank_sent = 0; if (!stats) nxhost_peanuts_frame_again(); else next_stats = 0; }
 
-        /* The stats page: drawn here 4 times a second, at the panel's size */
-        if (stats && presented && !blank && panel_w && panel_h && now >= next_stats) {
-            next_stats = now + 250;
+        /* The stats page: drawn here 2 times a second, at the panel's size */
+        if (stats && presented && !blank && panel_w && panel_h && (now >= next_stats || pnl_stats_due())) {
+            next_stats = now + 500;
             uint32_t sw = panel_w < PNB_MAX_W ? panel_w : PNB_MAX_W, sh = panel_h < PNB_MAX_H ? panel_h : PNB_MAX_H;
             pnl_stats_draw((uint32_t *)pnb_pixels(g_map, seq + 1), (int)sw, (int)sh);
             PNB_STORE32(&h->frame_w, sw); PNB_STORE32(&h->frame_h, sh);
@@ -245,7 +259,7 @@ static void *companion_thread(void *arg) {
             pnb_touch t = h->touch[touch_tail % PNB_TOUCH_RING];
             touch_tail++;
             static unsigned nf, nd;   // for the log: touches handed to the page, and dropped (window not shown yet, or the page hidden from the menu)
-            if (stats) { if (t.down) pnl_stats_touch(); }
+            if (stats) { if (presented && !blank) pnl_stats_touch(t.down != 0, t.x, t.y); }
             else if (presented && !blank) { nxhost_peanuts_touch(t.id, t.x, t.y, t.down); if (nf < 3 || nf % 200 == 0) NOTE("touch %u to the page: %s at %.0f,%.0f (panel %ux%u)", nf, t.down ? "down" : "up", t.x, t.y, panel_w, panel_h); nf++; }
             else { if (nd < 3) NOTE("touch dropped: %s", presented ? "the bottom screen is hidden from the in-game menu" : "the page is not shown yet"); nd++; }
         }
@@ -256,7 +270,7 @@ static void *companion_thread(void *arg) {
 
         sleep_ms(16);
     }
-    if (presented && !stats) nxhost_peanuts_present(0);
+    if (!stats) nxhost_peanuts_present(0);
     return NULL;
 }
 

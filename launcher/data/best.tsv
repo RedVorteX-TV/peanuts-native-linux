@@ -1,0 +1,15 @@
+# Best settings per game (launcher/src/best.cpp; Game settings > Best settings). Only what somebody played or measured, and the words say what was seen.
+# From the "recommend" rows and notes of the game profiles (dm/games/<title ID>), and from logs of games played on an AYN Thor with this port.
+# fix: right for everyone, used by itself unless the player set it otherwise. use: used once the player chooses Use these.
+# title ID	fix or use	settings, ;	start lines, ;	what was seen
+010078D000F88000	use	pso_async=1;safe_gfx=0;android_way=0;acquire_strict=1		Played for over an hour at a time on an AYN Thor with these, without broken models. Its last long run had the 60 fps patch on as well, so that one is up to you.
+0100149019460000	fix	pso_async=0		Tested on an AYN Thor: with Background shader builds on, the opening scene was lit bright green on the first run. Off, it was drawn right.
+01003DC0144B6000	fix	pso_async=0		With Background shader builds on, the game's colours could turn black until it was restarted. Off, they were right.
+01007C600EB42000	fix	pso_async=0		Tested on an AYN Thor: with Background shader builds on, a scene was lit green on the first run. Off, it is drawn right.
+0100C8E01DD16000	fix	pso_async=0		Tested on an AYN Thor: with Background shader builds on, a whole level was lit bright green and white on the first run. Off, it was right, with a few short stops the first time instead.
+0100CC80140F8000	fix	pso_async=0		With Background shader builds on, the opening map was drawn white on the first run. Off, it is drawn right.
+0100C9C00E25C000	fix	pso_async=0		Found on an AYN Thor: the game draws parts of a course once, while it loads. With Background shader builds on, those parts stayed missing for the round.
+0100CBF022E18000	fix		DM_VK_EAGER_TEX=1	Without its extra switch the players and the crowd in the arena stay dark. It is on by itself.
+0100B1A00D8CE000	fix		DM_NVN_REPORT_VALUE_TS=1	The game's own dynamic resolution works with its extra switch, which is on by itself.
+0100B1A00D8CE000	use		DM_VK_OCCLUSION=0;IR3_SHADER_DEBUG=nopreamble	Measured on the Thor's graphics chip: 16 to 22 fps at the first hall of Level 1 with the speed switches on. The heaviest scenes stay well under 60, so a frame rate cap of 30 (Start + Select) makes them steadier.
+0100DCA0064A6000	fix			Its picture size is held steady by itself, because the changing one filled the Thor's memory. The first start stays on the loading screen for a few minutes while it makes its shaders: let it finish.

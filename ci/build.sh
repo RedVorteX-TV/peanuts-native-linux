@@ -3,7 +3,7 @@
 # (GitHub's ubuntu-24.04-arm runner; .github/workflows/release.yml runs it). Nothing is cross-compiled here.
 #
 #   ci/build.sh <version> <out folder>
-#     env: UPSTREAM_REF   the igawa6/peanuts-native commit or branch to build (default: its default branch)
+#     env: UPSTREAM_REF   the igawa6/peanuts-native commit or branch to build (default: the one ci/upstream.txt names)
 #          COMPANIONS_REF the igawa6/eden-duo-companions commit (default: its default branch)
 #          W              the work folder (default: ./work)
 # Writes <out>/PeanutsNative-aarch64.AppImage, its .sha256, <out>/upstream.txt (the commits built) and <out>/notes.md.
@@ -32,10 +32,26 @@ CLANG_TC=$HERE/ci/native-clang.cmake
 say "Peanuts Native (upstream)"
 rm -rf "$W/pn"
 git clone -q --filter=blob:none https://github.com/igawa6/peanuts-native.git "$W/pn"
-( cd "$W/pn" && git checkout -q "${UPSTREAM_REF:-HEAD}" )
+( cd "$W/pn" && git checkout -q "${UPSTREAM_REF:-$(grep -v '^#' "$HERE/ci/upstream.txt" | head -1)}" )
 UP=$(cd "$W/pn" && git rev-parse HEAD); UP_DATE=$(cd "$W/pn" && git log -1 --format=%cs); PNV=$(cat "$W/pn/peanuts/VERSION")
 echo "Peanuts Native $PNV, $UP ($UP_DATE)"
-python3 "$HERE/scripts/patch_upstream.py" "$W/pn"
+# The frame generator of Peanuts Native 0.2.3 (ZeroFG 1.3.0, Apache-2.0), at the places of the tree the port is made from (ci/upstream.txt)
+UP23=4d7476d6c11520dec4135185641bf3e88343b894
+( cd "$W/pn" && rm -rf .zfg && mkdir .zfg && git archive "$UP23" third_party/zerofg engine/gfx/vk_android/zerofg | tar x -C .zfg \
+  && rm -rf dm/third_party/zerofg dm/gfx/vk_android/zerofg && mv .zfg/third_party/zerofg dm/third_party/zerofg && mv .zfg/engine/gfx/vk_android/zerofg dm/gfx/vk_android/zerofg && rm -rf .zfg )
+# The games only the build kits have (github.com/igawa6/peanuts-kits, GPL-3.0; KIT_GAMES in scripts/patch_upstream.py): their folders of it, at a fixed commit
+KITS_REF=cd9db3bf8eb098494fcc5cbb4a8a79078fb29c79; rm -rf "$W/kits"
+git clone -q --filter=blob:none --no-checkout https://github.com/igawa6/peanuts-kits.git "$W/kits"
+( cd "$W/kits" && git checkout -q "$KITS_REF" -- $(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import patch_upstream as p; print(*("kits/" + t for t in p.KIT_GAMES))' "$HERE/scripts") )
+# and the version of every kit at that commit: what the profiles in the AppImage are as new as (Settings > Build kits, launcher/src/kits.cpp)
+( cd "$W/kits" && git checkout -q "$KITS_REF" -- 'kits/*/kit.toml' && python3 -c '
+import glob, tomllib
+for f in sorted(glob.glob("kits/*/kit.toml")): k = tomllib.load(open(f, "rb")); print(k["title_id"].upper(), k["version"], sep="\t")' > "$W/kit-versions.tsv" ); echo "build kits: $(wc -l < "$W/kit-versions.tsv") versions known"
+# what every DLC is called (the launcher's DLC pages): titledb's US list, or the other copy of it
+for w in blawar borntohonk; do
+  curl -sSfL --retry 4 --retry-all-errors --max-time 600 -o "$W/titles.json" "https://raw.githubusercontent.com/$w/titledb/master/US.en.json" && python3 "$HERE/scripts/dlc_names.py" "$W/titles.json" "$W/dlc-names.tsv" && break
+done; rm -f "$W/titles.json"; [ -s "$W/dlc-names.tsv" ] || { echo "no DLC names"; exit 1; }
+PNL_KITS="$W/kits/kits" python3 "$HERE/scripts/patch_upstream.py" "$W/pn"
 
 say "the shader translator again, from the port's edits of its source (scripts/patch_upstream.py ryu_fmz)"
 # The translator's dlls in dm/gfx/tools/dmsh_xlate_bin are built from the vendored Ryujinx source, which the port edits (Maxwell .FMZ): built here with the .NET 10 SDK,
@@ -97,7 +113,7 @@ say "Python 3.14 with the packer's packages"
 fetch https://github.com/astral-sh/python-build-standalone/releases/download/20261123/cpython-3.14.10+20261123-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz py.tar.gz
 rm -rf "$W/py" && mkdir -p "$W/py" && tar xzf "$DL/py.tar.gz" -C "$W/py"
 PY=$W/py/python
-"$PY/bin/python3" -m pip install -q --disable-pip-version-check --no-warn-script-location capstone==5.0.7 lz4==4.4.5 zbic==1.0.1.post1
+"$PY/bin/python3" -m pip install -q --disable-pip-version-check --no-warn-script-location capstone==5.0.7 lz4==4.4.5 zbic==1.0.1.post1 pyyaml==6.0.3
 
 say "the Oodle worker and the packer's C modules"
 rm -rf "$W/pn/peanuts/.build"
@@ -110,6 +126,7 @@ for f in (b.build_unoodle, b.build_nxaes, b.build_nxyaz0):
     if not r: sys.exit(f'{f.__name__}: {why}')
     print(f.__name__, r)
 EOF
+"$PY/bin/python3" "$HERE/tests/split.py" "$W/pn" "$HERE/builder" | tail -1   # Try it anyway: one shader search a build, with the same result as two
 mkdir -p "$W/prebuilt"
 cp "$W/pn/peanuts/.build/ooz/unoodle" "$W/pn/peanuts/.build/pymod/"_nx*.so "$W/prebuilt/"
 
@@ -121,6 +138,10 @@ conda_pkg() {   # <file> <sha256> -> $W/conda/<name>
 }
 conda_pkg dotnet-runtime-10.0.15-h4dd03ba_1.conda "$(sed -n 's/^dotnet-runtime \(.*\)$/\1/p' "$HERE/ci/pins.txt")"
 conda_pkg spirv-tools-2026.4-hde6636f_2.conda "$(sed -n 's/^spirv-tools \(.*\)$/\1/p' "$HERE/ci/pins.txt")"
+
+say "7-Zip (mods packed as .7z and .rar)"
+fetch https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-arm64.tar.xz 7z.tar.xz edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627
+rm -rf "$W/7z" && mkdir -p "$W/7z" && tar xJf "$DL/7z.tar.xz" -C "$W/7z"; "$W/7z/7zzs" | sed -n 2p
 
 say "fonts and the AppImage runtime"
 fetch https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip inter.zip
@@ -134,7 +155,10 @@ say "the Eden Duo companions (reader modules for linux-aarch64)"
 rm -rf "$W/edc" && git clone -q --filter=blob:none https://github.com/igawa6/eden-duo-companions.git "$W/edc"
 ( cd "$W/edc" && git checkout -q "${COMPANIONS_REF:-HEAD}" )
 python3 "$HERE/ci/edc/patch_ffr_minimap.py" "$W/edc"   # FINAL FANTASY RESONANCE: minimap presses that do not take stop after two
+python3 "$HERE/ci/edc/patch_kirby.py" "$W/edc"          # Kirby's Return to Dream Land Deluxe: the page's pictures drawn faster
+python3 "$HERE/ci/edc/patch_echoes.py" "$W/edc"         # Echoes of Wisdom: the tabs work whenever they are shown
 EDC=$(cd "$W/edc" && git rev-parse HEAD)
+sed -i 's/;-Werror\b//g; s/-Werror;//g; s/ -Werror\b//g' "$W/edc/native/modules/CMakeLists.txt"   # another compiler's warnings are no reason to leave a companion out (FANTASY LIFE i)
 [ -d "$W/eden" ] || git clone -q --depth 1 https://github.com/igawa6/eden-duo.git "$W/eden"
 C=$W/eden/.cache/cpm; mkdir -p "$C/fmt" "$C/nlohmann_json" "$C/zstd" "$C/lz4"
 [ -d "$C/fmt/12.1.0" ] || git clone -q --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git "$C/fmt/12.1.0"
@@ -146,6 +170,11 @@ CC=gcc CXX=g++ cmake -S "$W/edc/native/modules" -B "$W/dsm" -G Ninja -DCMAKE_BUI
   -DEDEN_SOURCE_ROOT="$W/eden" -DCMAKE_C_FLAGS="-ffile-prefix-map=$W/=/src/" -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$W/=/src/" >/dev/null
 T=$(ninja -C "$W/dsm" -t targets all | grep -o "^dsmod-[a-z0-9-]*:" | sort -u | tr -d ':' | grep -v -- "-tool$\|-lib$" | tr '\n' ' ')
 ninja -C "$W/dsm" -k 0 $T || echo "(some companion modules did not build; their packages are left out)"
+bash "$HERE/ci/edc/build_extra.sh" "$W/edc" "$W/eden" "$W/dsm"   # the companions with build scripts of their own (FINAL FANTASY I to V, Sea of Stars, Star Ocean, Belmont's Curse)
+# this port's own companion for DRAGON BALL XENOVERSE 2 (left alone if the companions repository gets one of its own)
+if ! grep -rlqi '"title_id": *"\(0x\)\?010078D000F88000"' "$W/edc/packages" --include=manifest.json; then
+  mkdir -p "$W/edc/packages/Xenoverse2"; cp -r "$HERE/companions/Xenoverse2/dualscreen" "$W/edc/packages/Xenoverse2/"; mkdir -p "$W/edc/packages/Xenoverse2/dualscreen/fonts"; cp "$HERE"/assets/starfox-fonts/* "$W/edc/packages/Xenoverse2/dualscreen/fonts/"
+fi
 rm -rf "$W/companions"
 USER=x LOGNAME=x STRIP=strip python3 -I "$HERE/scripts/build_companions.py" "$W/edc" "$W/dsm" "$W/companions" | tee "$W/companions.txt"
 
@@ -161,7 +190,7 @@ B=$W RUNTIME=$DL/runtime-aarch64 SYSROOT=$PFX INTER=$W/inter STRIP=strip PYTHON_
   UPSTREAM_COMMIT=$UP sh "$HERE/scripts/build_appimage.sh" "$VER" "$OUT/PeanutsNative-aarch64.AppImage"
 # the bundle check: every program starts and the TLS slot is where the packs expect it
 # (each prints its usage and exits non-zero: the output is kept and looked at, as pipefail would count the exit status)
-o=$("$W/AppDir/usr/bin/peanuts-run" 2>&1 || true); grep -q "usage: peanuts-run" <<<"$o" || { echo "peanuts-run does not start:"; echo "$o"; exit 1; }
+o=$("$W/AppDir/usr/bin/peanuts-run" 2>&1 || true); grep -q "usage: peanuts-run" <<<"$o" && grep -q "takeovers: [1-9][0-9]*, ok" <<<"$o" || { echo "peanuts-run does not start:"; echo "$o"; exit 1; }
 o=$("$W/AppDir/usr/bin/peanuts-bottom" 2>&1 || true); grep -q "usage:" <<<"$o" || { echo "peanuts-bottom does not start:"; echo "$o"; exit 1; }
 # Asterwake's packer, as the launcher runs it (core.cpp cherry_ok / build_job): a writable copy, the translator wrapper beside its dlls, the bundled Python,
 # .NET and spirv-val. The shader build with an empty package must get past its tool checks (chain version, spirv-val, the translator's lock) to the package

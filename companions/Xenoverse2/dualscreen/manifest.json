@@ -1,0 +1,1526 @@
+{
+ "format": 1,
+ "title_id": "010078D000F88000",
+ "name": "DRAGON BALL XENOVERSE 2",
+ "version": "1.2.1",
+ "min_runtime": 22,
+ "requires_module": true,
+ "_about": "Peanuts Native for Linux: names, quests, portraits and texts are read from the player's own game files, fighters from the player's own save. Made by make_manifest.py.",
+ "module": {
+  "abi": 1,
+  "build_ids": [
+   "867B51C287259559",
+   "54C53BF518BEF0ED",
+   "0F4992D359C3B6DD",
+   "3549519A39128DBB",
+   "0D0E5AAB66AD6795",
+   "FFD194436F8D3D2D",
+   "F89026442C938F06",
+   "5D6D051AEA5D556D",
+   "B7D0269DEAFF0BAD",
+   "FF91EEDA841180D5",
+   "7C8F736193F9A137",
+   "93D7DE7F4CABC22C",
+   "D3B3F636A2BF3628",
+   "0AACEE913887BAA0"
+  ]
+ },
+ "canvas_w": 1240,
+ "canvas_h": 1080,
+ "background": "#FF0A0F22",
+ "nav": false,
+ "haptics": {
+  "enabled": true,
+  "respect_system": true,
+  "tap": "click",
+  "refused": "off"
+ },
+ "derived": [
+  {
+   "name": "xv.qlist",
+   "expr": "xv.ready > 0 && xv.qopen < 1"
+  },
+  {
+   "name": "xv.clist",
+   "expr": "xv.ready > 0 && xv.copen < 1"
+  }
+ ],
+ "page_binds": [
+  {
+   "point": "xv.fight",
+   "equals": 1,
+   "when_equal": {
+    "page": "battle",
+    "transition": "fade",
+    "duration_ms": 200
+   }
+  }
+ ],
+ "actions": {
+  "tab.fighter": {
+   "kind": "page",
+   "page": "fighter",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "tab.battle": {
+   "kind": "page",
+   "page": "battle",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "tab.quests": {
+   "kind": "page",
+   "page": "quests",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "tab.roster": {
+   "kind": "page",
+   "page": "roster",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "tab.masters": {
+   "kind": "page",
+   "page": "masters",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "tab.items": {
+   "kind": "page",
+   "page": "items",
+   "transition": "fade",
+   "duration_ms": 120
+  },
+  "hero": {
+   "kind": "module",
+   "action": "hero",
+   "argument": "$payload"
+  },
+  "set": {
+   "kind": "module",
+   "action": "set",
+   "argument": "$payload"
+  },
+  "filter": {
+   "kind": "module",
+   "action": "filter",
+   "argument": "$payload"
+  },
+  "quest": {
+   "kind": "module",
+   "action": "quest",
+   "argument": "$payload"
+  },
+  "chara": {
+   "kind": "module",
+   "action": "chara",
+   "argument": "$payload"
+  },
+  "bag": {
+   "kind": "module",
+   "action": "bag",
+   "argument": "$payload"
+  },
+  "back": {
+   "kind": "module",
+   "action": "back",
+   "argument": "$payload"
+  }
+ },
+ "pages": [
+  {
+   "id": "fighter",
+   "title": "Fighter",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:hero/%d",
+     "bind": "xv.rev"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      20,
+      114,
+      590,
+      252
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "hero",
+     "payload": "1",
+     "need_bind": "xv.many"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      648,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "0",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      717,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "1",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      786,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "2",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      855,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "3",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      924,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "4",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      993,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "5",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1062,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "6",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1131,
+      128,
+      68,
+      66
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "set",
+     "payload": "7",
+     "need_bind": "xv.save"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/0"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      216,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.battle"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      416,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.quests"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      616,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.roster"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      816,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.masters"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1016,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.items"
+    }
+   ]
+  },
+  {
+   "id": "battle",
+   "title": "Battle",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:battle/%d",
+     "bind": "xv.rev"
+    },
+    {
+     "type": "bar",
+     "rect": [
+      212,
+      246,
+      976,
+      60
+     ],
+     "bind": "xv.hp",
+     "max": 10000,
+     "fill_dir": "right",
+     "image": "module:xv:bar/0",
+     "color": 0,
+     "bg": 0,
+     "frame": 0,
+     "need_bind": "xv.fight"
+    },
+    {
+     "type": "bar",
+     "rect": [
+      212,
+      342,
+      976,
+      48
+     ],
+     "bind": "xv.ki",
+     "max": 10000,
+     "fill_dir": "right",
+     "image": "module:xv:bar/1",
+     "color": 0,
+     "bg": 0,
+     "frame": 0,
+     "need_bind": "xv.fight"
+    },
+    {
+     "type": "bar",
+     "rect": [
+      212,
+      424,
+      976,
+      48
+     ],
+     "bind": "xv.st",
+     "max": 10000,
+     "fill_dir": "right",
+     "image": "module:xv:bar/2",
+     "color": 0,
+     "bg": 0,
+     "frame": 0,
+     "need_bind": "xv.fight"
+    },
+    {
+     "type": "image",
+     "rect": [
+      1136,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d0",
+     "need_bind": "xv.s0"
+    },
+    {
+     "type": "image",
+     "rect": [
+      1100,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d1",
+     "need_bind": "xv.s1"
+    },
+    {
+     "type": "image",
+     "rect": [
+      1064,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d2",
+     "need_bind": "xv.s2"
+    },
+    {
+     "type": "image",
+     "rect": [
+      1028,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d3",
+     "need_bind": "xv.s3"
+    },
+    {
+     "type": "image",
+     "rect": [
+      992,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d4",
+     "need_bind": "xv.s4"
+    },
+    {
+     "type": "image",
+     "rect": [
+      956,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d5",
+     "need_bind": "xv.s5"
+    },
+    {
+     "type": "image",
+     "rect": [
+      920,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d6",
+     "need_bind": "xv.s6"
+    },
+    {
+     "type": "image",
+     "rect": [
+      884,
+      248,
+      40,
+      56
+     ],
+     "src_format": "module:xv:d/%d",
+     "bind": "xv.d7",
+     "need_bind": "xv.s7"
+    },
+    {
+     "type": "image",
+     "rect": [
+      656,
+      604,
+      538,
+      76
+     ],
+     "src": "module:xv:o/{i}",
+     "repeat": 6,
+     "repeat_bind": "xv.others",
+     "repeat_dy": 80
+    },
+    {
+     "type": "bar",
+     "rect": [
+      668,
+      642,
+      514,
+      22
+     ],
+     "bind": "xv.o{i}",
+     "max": 10000,
+     "fill_dir": "right",
+     "image": "module:xv:bar/3",
+     "color": 0,
+     "bg": 0,
+     "frame": 0,
+     "repeat": 6,
+     "repeat_bind": "xv.others",
+     "repeat_dy": 80
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/1"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      16,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.fighter"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      416,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.quests"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      616,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.roster"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      816,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.masters"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1016,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.items"
+    }
+   ]
+  },
+  {
+   "id": "quests",
+   "title": "Quests",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      82
+     ],
+     "src_format": "module:xv:qh/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.qlist"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      28,
+      106,
+      200,
+      72
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "filter",
+     "payload": "0",
+     "need_bind": "xv.qlist"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      232,
+      106,
+      200,
+      72
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "filter",
+     "payload": "1",
+     "need_bind": "xv.qlist"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      436,
+      106,
+      200,
+      72
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "filter",
+     "payload": "2",
+     "need_bind": "xv.qlist"
+    },
+    {
+     "type": "image",
+     "rect": [
+      28,
+      186,
+      1184,
+      114
+     ],
+     "src_format": "module:xv:q/{i}/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.qlist",
+     "repeat": 400,
+     "repeat_bind": "xv.quests",
+     "repeat_dy": 114,
+     "scroll": "xv.qs",
+     "on_tap": "quest",
+     "payload": "{i}"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:qc/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.qopen"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1020,
+      120,
+      200,
+      84
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "back",
+     "payload": "0",
+     "need_bind": "xv.qopen"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:wait/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.wait"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/2"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      16,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.fighter"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      216,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.battle"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      616,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.roster"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      816,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.masters"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1016,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.items"
+    }
+   ],
+   "scrolls": [
+    {
+     "id": "xv.qs",
+     "rect": [
+      28,
+      186,
+      1200,
+      886
+     ],
+     "count_bind": "xv.quests",
+     "row_h": 114,
+     "bar": "#FFFF8A1E",
+     "bar_track": "#33FFFFFF",
+     "bar_w": 6,
+     "show_bind": "xv.qlist",
+     "reset_bind": "xv.filter"
+    }
+   ]
+  },
+  {
+   "id": "roster",
+   "title": "Roster",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      26,
+      112,
+      292,
+      162
+     ],
+     "src_format": "module:xv:r/{i}/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.clist",
+     "repeat": 512,
+     "repeat_bind": "xv.cast",
+     "repeat_cols": 4,
+     "repeat_dx": 296,
+     "repeat_row_dy": 166,
+     "scroll": "xv.rs",
+     "on_tap": "chara",
+     "payload": "{i}"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:rc/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.copen"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1020,
+      120,
+      200,
+      84
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "back",
+     "payload": "0",
+     "need_bind": "xv.copen"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:wait/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.wait"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/3"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      16,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.fighter"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      216,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.battle"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      416,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.quests"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      816,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.masters"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1016,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.items"
+    }
+   ],
+   "scrolls": [
+    {
+     "id": "xv.rs",
+     "rect": [
+      26,
+      112,
+      1200,
+      962
+     ],
+     "count_bind": "xv.cast",
+     "row_h": 166,
+     "bar": "#FFFF8A1E",
+     "bar_track": "#33FFFFFF",
+     "bar_w": 6,
+     "show_bind": "xv.clist",
+     "reset_bind": "xv.ready",
+     "cols": 4
+    }
+   ]
+  },
+  {
+   "id": "masters",
+   "title": "Masters",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      26,
+      112,
+      292,
+      162
+     ],
+     "src_format": "module:xv:m/{i}/%d",
+     "bind": "xv.rev",
+     "repeat": 33,
+     "repeat_bind": "xv.masters",
+     "repeat_cols": 4,
+     "repeat_dx": 296,
+     "repeat_row_dy": 166,
+     "scroll": "xv.ms"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:wait/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.wait"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/4"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      16,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.fighter"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      216,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.battle"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      416,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.quests"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      616,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.roster"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      1016,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.items"
+    }
+   ],
+   "scrolls": [
+    {
+     "id": "xv.ms",
+     "rect": [
+      26,
+      112,
+      1200,
+      962
+     ],
+     "count_bind": "xv.masters",
+     "row_h": 166,
+     "bar": "#FFFF8A1E",
+     "bar_track": "#33FFFFFF",
+     "bar_w": 6,
+     "show_bind": "xv.ready",
+     "reset_bind": "xv.ready",
+     "cols": 4
+    }
+   ]
+  },
+  {
+   "id": "items",
+   "title": "Items",
+   "widgets": [
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      1080
+     ],
+     "src": "module:xv:bg"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      212
+     ],
+     "src_format": "module:xv:bh/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      30,
+      108,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "0",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      268,
+      108,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "1",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      506,
+      108,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "2",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      744,
+      108,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "3",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      982,
+      108,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "4",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      30,
+      174,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "5",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      268,
+      174,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "6",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      506,
+      174,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "7",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      744,
+      174,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "8",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      982,
+      174,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "9",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      30,
+      240,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "10",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      268,
+      240,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "11",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      506,
+      240,
+      230,
+      64
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "bag",
+     "payload": "12",
+     "need_bind": "xv.ready"
+    },
+    {
+     "type": "image",
+     "rect": [
+      28,
+      316,
+      1184,
+      96
+     ],
+     "src_format": "module:xv:b/{i}/%d",
+     "bind": "xv.rev",
+     "repeat": 1024,
+     "repeat_bind": "xv.bag",
+     "repeat_dy": 94,
+     "scroll": "xv.bs"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      100,
+      1240,
+      980
+     ],
+     "src_format": "module:xv:wait/%d",
+     "bind": "xv.rev",
+     "need_bind": "xv.wait"
+    },
+    {
+     "type": "image",
+     "rect": [
+      0,
+      0,
+      1240,
+      96
+     ],
+     "src": "module:xv:tabs/5"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      16,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.fighter"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      216,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.battle"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      416,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.quests"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      616,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.roster"
+    },
+    {
+     "type": "rect",
+     "rect": [
+      816,
+      0,
+      200,
+      92
+     ],
+     "bg": 0,
+     "color": 0,
+     "frame": 0,
+     "on_tap": "tab.masters"
+    }
+   ],
+   "scrolls": [
+    {
+     "id": "xv.bs",
+     "rect": [
+      28,
+      316,
+      1200,
+      756
+     ],
+     "count_bind": "xv.bag",
+     "row_h": 94,
+     "bar": "#FFFF8A1E",
+     "bar_track": "#33FFFFFF",
+     "bar_w": 6,
+     "show_bind": "xv.ready",
+     "reset_bind": "xv.bagtab"
+    }
+   ]
+  }
+ ]
+}

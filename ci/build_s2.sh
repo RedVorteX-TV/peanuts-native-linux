@@ -136,6 +136,8 @@ python3 "$HERE/ci/aw/patch_companion.py" "$C"
 python3 "$HERE/ci/aw/patch_menu.py" "$C" "$HERE"
 # The stats page on the bottom screen for games with no companion, as on Peanuts (ci/aw/patch_stats.py: runtime/src/pnl_stats.c and ci/aw/pnl_aw_stats.c in linux/host)
 python3 "$HERE/ci/aw/patch_stats.py" "$C" "$HERE"
+# Star Fox's companion on the bottom screen (ci/aw/pnl_starfox.c)
+python3 "$HERE/ci/aw/patch_starfox.py" "$C" "$HERE"
 # Its shader step's workers as processes (ci/aw/patch_vkbuild.py): its own are sub-interpreters, which cannot start the translator program Linux has, so the step
 # ran on about one core (the launcher sets DMSH_VK_PROC_WORKERS=1). Left out, with a line, when the file is not the one the patch knows
 # A Switch 2 profile without shader tables (ci/s2_cherry.txt) takes the dump's, as Cherry Native's Prepare does (ci/aw/patch_adopt_tables.py)
@@ -148,10 +150,43 @@ python3 "$HERE/ci/aw/patch_media.py" "$C" "$HERE"
 python3 "$HERE/ci/aw/patch_samplers.py" "$C"
 # Buffer -> texture copies mirrored into the texture's storage, as Peanuts does, where DM_VK_B2T_MIRROR=1 (ci/aw/patch_b2t.py: DRAGON BALL XENOVERSE 2's HUD and scenery)
 python3 "$HERE/ci/aw/patch_b2t.py" "$C" "$HERE/ci/aw"
+# Fixes and speed-ups from Alpine, the same engine tuned on a Thor (ci/aw/patch_alpine.py)
+python3 "$HERE/ci/aw/patch_alpine.py" "$C"
+# Fixes 3decker-NX (396b34f1, GPL-3.0) and Banana Native (MIT) made to the same engine: images and views retired one submission later (they could go while the GPU still
+# read them), refused submissions and presents, viewport ranges, room for a sparse bind batch, more learned view formats
+git -C "$C" apply -p1 "$HERE/ci/aw/upstream_fixes.diff"
 python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's shader step keeps its threads: the worker-process patch did not apply)"
+# Shader translator fixes from S2Arm (github.com/jhaizhou-ops/S2Arm; as patches/s2arm_shader_fixes.diff in Peanuts, and UBMSK, WARPSYNC, F2I to 64 bits of Switch 2 code)
+# (after the worker processes, whose step compares the library version with the hosts' header)
+git -C "$C" apply -p1 "$HERE/ci/aw/s2arm_xlate.diff"
 echo "Switch 2 engine: $URL $SHA"
 CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" "$HERE/runtime/src/pnl_stats.c" "$HERE/runtime/src/pnl_mediacodec.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"
+# The translator again from that source, as ci/build.sh does for Peanuts': its dlls, their fingerprints in dmsh_chain.lock and the chain headers the programs are built with.
+# Kept with the programs: a cached program and the packer's translator must name the same chain (a library of an older one plays meanwhile: same ABI)
+T=$C/dm/gfx/tools; DN=$W/dotnet-sdk/dotnet
+if [ ! -f "$CACHE/xlate/done" ]; then
+  rm -rf "$CACHE/xlate" "$W/xlate_s2"; mkdir -p "$CACHE/xlate/bin"
+  DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 "$DN" build "$T/dmsh_xlate/dmsh_xlate.csproj" -c Release -nologo -v quiet -o "$W/xlate_s2"
+  cp "$W/xlate_s2"/*.dll "$W/xlate_s2/dmsh_xlate.deps.json" "$W/xlate_s2/dmsh_xlate.runtimeconfig.json" "$CACHE/xlate/bin/"
+  rm -rf "$W/xlate_s2"; touch "$CACHE/xlate/done"
+fi
+rm -rf "$T/dmsh_xlate/obj" "$T/dmsh_xlate/bin"
+cp -f "$CACHE/xlate/bin"/* "$T/dmsh_xlate_bin/"
+python3 - "$T" <<'PY'
+import sys, os, hashlib
+t = sys.argv[1]; lock = os.path.join(t, 'dmsh_chain.lock'); out = []; n = 0
+for l in open(lock):
+    k = l.split('\t', 1)[0]
+    if k in ('dmsh_xlate.dll', 'Ryujinx.Graphics.Shader.dll', 'Ryujinx.Common.dll'):
+        l = f"{k}\t{hashlib.sha256(open(os.path.join(t, 'dmsh_xlate_bin', k), 'rb').read()).hexdigest()[:16]}\n"; n += 1
+    out.append(l)
+assert n == 3, "Asterwake's dmsh_chain.lock changed"
+open(lock, 'w').writelines(out)
+PY
+( cd "$T" && python3 dmsh_chain.py --header && python3 vk_android_build.py --header )
+sha=$("$DN" "$T/dmsh_xlate_bin/dmsh_xlate.dll" --source-sha)
+grep -q "^xlate_source	$sha$" "$T/dmsh_chain.lock" || { echo "the Switch 2 translator does not match its lock ($sha)"; exit 1; }
 export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=3G
 L=; command -v ccache >/dev/null && L="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 ok=0; bad=

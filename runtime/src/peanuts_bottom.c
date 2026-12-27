@@ -264,6 +264,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_APP_NAME, "Peanuts Native Companion");
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
+    alarm(8);   // a connection to the bottom screen that hangs (14 s, then a crash: log edddc0d4): ended, and peanuts-run starts the window again
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { LOG("SDL_Init: %s", SDL_GetError()); return 1; }
     if (!armada && !strcmp(SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "", "x11")) load_x11();
     { int nt = 0; SDL_TouchID *td = SDL_GetTouchDevices(&nt);   // for the log: whether this connection sees a touchscreen at all
@@ -296,6 +297,7 @@ int main(int argc, char **argv) {
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
     SDL_RenderClear(ren);
     SDL_RenderPresent(ren);
+    alarm(0);
     if (armada) claim_bottom(win, 1);
 
     int pw = 0, ph = 0;

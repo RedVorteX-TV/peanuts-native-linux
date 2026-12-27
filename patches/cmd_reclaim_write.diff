@@ -1,0 +1,53 @@
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1704,8 +1704,12 @@
+ static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) cs_op(op, size); }
+ // New segment: if the recording in progress has records, write a JUMP at the end of the old segment to link it. A recording with none yet starts in the new segment
+ // (its first record is its handle), and the bytes at the old write position are not its own: after an END that took the last bytes there is no room there at all
++// PNL (scripts/patch_upstream.py): PNL_CMD_RECLAIM=write (the launcher sets it for Super Mario Maker 2)
++static void hostseg_overwrite(uintptr_t lo, uintptr_t hi, const uint8_t *keep);
++static int cmd_reclaim_write(void) { static int v = -1; if (v < 0) { const char *e = getenv("PNL_CMD_RECLAIM"); v = e && !strcmp(e, "write"); } return v; }
+ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
+     uint8_t *start = align8(mem), *end = mem + n;
++    if (o->recording == 1 && o->cur) hostseg_overwrite((uintptr_t)o->cur, (uintptr_t)o->cur + 16, mem);   // PNL: the JUMP is a write too; the segment it leads to stays
+     if (o->recording == 1 && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8);
+         o->used += 16; }   // the JUMP also occupies guest memory of this recording: count it in used, so the game packing the next recording right behind by used does not overwrite it
+     o->cur = start; o->end = end;
+@@ -1751,7 +1755,8 @@
+     pthread_mutex_lock(&g_hostseg_mu);
+     int in_seg = 0;   // by the segment's end too: a small segment can end where another one starts
+     for (int i = 0; i < g_nhostseg && cur; i++) if (cur >= (uintptr_t)g_hostseg[i].mem && o->end == g_hostseg[i].mem + g_hostseg[i].n) { lo = g_hostseg[i].org_lo; hi = g_hostseg[i].org_hi; in_seg = 1; break; }
+-    if (!in_seg && o && o->recording && o->cur) {
++    // PNL: by write, a recording with no record yet gets no origin: no JUMP is written for it, and the bytes at cur may be the next list's
++    if (!in_seg && o && o->recording && o->cur && !(cmd_reclaim_write() && o->recording != 1)) {
+         lo = o->recording == 1 && o->begin && (uintptr_t)o->begin <= cur ? (uintptr_t)o->begin : cur;
+         // AddCommandMemory can switch to a disjoint guest block mid-list. begin still names the first block, but used
+         // was reset at the last guest grant. A grant in the gap must not release the segment holding this list's tail.
+@@ -1820,8 +1825,18 @@
+     return p != NULL;
+ }
+ // PEANUTS end
++// PNL: a record written over [lo, hi) retires the segments that hung off those bytes, except keep (the one a JUMP there leads to). Super Mario Maker 2 packs small prerecorded
++// lists side by side and grants at least 512 bytes for each, so a grant reaches over neighbours that are still called, and by grant their segments were lent again under them
++// (3decker-NX a7559f1f, GPL-3.0, after zkkzkk/nx-pocket, MIT)
++static void hostseg_overwrite(uintptr_t lo, uintptr_t hi, const uint8_t *keep) {
++    if (!cmd_reclaim_write()) return;
++    pthread_mutex_lock(&g_hostseg_mu);
++    for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].busy && g_hostseg[i].mem != keep && g_hostseg[i].org_hi > lo && g_hostseg[i].org_lo < hi) g_hostseg[i].busy = 0;
++    pthread_mutex_unlock(&g_hostseg_mu);
++}
+ // The game gives out [lo, hi): segments whose recording's guest bytes overlap it are dead, reclaim them
+ static void hostseg_release(uintptr_t lo, uintptr_t hi) {
++    if (cmd_reclaim_write()) return;   // PNL: at the writes instead (hostseg_overwrite)
+     pthread_mutex_lock(&g_hostseg_mu);
+     static int keep = -1; if (keep < 0) { const char *e = getenv("PNL_LENT_KEEP"); keep = e && *e == '1'; }   // PNL
+     for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].busy && g_hostseg[i].org_hi > lo && g_hostseg[i].org_lo < hi) {
+@@ -1991,7 +2006,7 @@
+         declined = cmd_cb_call(o, size + keep);
+     }
+     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
+-    uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);
++    uint8_t *p = o->cur; hostseg_overwrite((uintptr_t)p, (uintptr_t)p + size, NULL); o->cur += size; o->used += size; put_hdr(p, 0, size);   // PNL: hostseg_overwrite
+     if (o->recording == 2) { o->begin = p; o->recording = 1; }   // The recording's first record is its handle
+     return p;
+ }

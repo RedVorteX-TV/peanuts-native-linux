@@ -1,0 +1,181 @@
+# Switch 1 profiles from 3decker-NX (3decker/3decker-NX, dm/games, GPL-3.0; each README.md names who made it) for games neither Peanuts Native nor ci/s1_cherry.txt
+# has one of. scripts/build_appimage.sh packs each into the engine copy as pnl-3decker-s1/<id>.tar.xz; pnl_tool.py new-profile starts an experimental profile
+# (Try it anyway) from it in place of the survey's guess, with its shader tables when the game is the very build they were made from.
+# Left out: games that draw through OpenGL or a Vulkan of their own (Fate, Slay the Spire, DOOM 3, Mega Man Legacy Collection, Factorio, UnMetal, Minecraft, Re:ZERO)
+# and Nintendo 64 Online (needs a code generator service this engine has none of).
+# The first line not a comment: the repository and its commit
+https://github.com/3decker/3decker-NX.git 396b34f12a88aec441dc68f3e304be260c15dd92
+0100005027A18000	Graveyard Keeper 2
+010000E00E612000	Pixel Puzzle Makeout League
+010001000EB0C000	Circuit Superstars
+0100082010A4E000	Voxelgram
+01000EE010B40000	Piczle Cross Adventure
+01000F1021FB0000	DRAGON QUEST MONSTERS: The Withered World
+010012100E8DC000	PICROSS LORD OF THE NAZARICK
+0100122023706000	PICROSS S SNK CLASSICS & NEOGEO edition
+01001300232F4000	OCTOPATH TRAVELER 0 (Asian version)
+0100147020984000	Piczle Cross: Rune Factory
+010015101DEF8000	PICROSS S NAMCO LEGENDARY edition
+010015401F89E000	Planet of Lana II
+010015F01C8EC000	Five Nights at Freddy's: Into the Pit
+010018100CD46000	Resident Evil 5
+0100182014022000	Grand Theft Auto: Vice City – The Definitive Edition
+010019801C616000	My Nonogram Waifu: Forbidden Love
+01001A30155B6000	Piczle Puzzle & Watch Collection
+01001C700873E000	GOD EATER 3
+01001C8016B4E000	FIFA 23 Legacy Edition
+01001DC025BC4000	Toy Story 3 Complete Edition
+010027400CDC6000	Divinity: Original Sin 2 - Definitive Edition
+0100276019E96000	The War of Genesis: Remnants of Gray
+010029600CD44000	Piczle Colors
+01002B901FA74000	PICROSS S Doraemon & F Characters edition
+01002C0008E52000	Tales of Vesperia: Definitive Edition
+01002F7013224000	Rune Factory 5
+0100304027592000	Urban Jungle
+0100309016E7A000	Demon Slayer -Kimetsu no Yaiba- The Hinokami Chronicles
+010032F01F7CC000	Five Nights at Freddy's: Help Wanted 2
+010038900DFE0000	What Remains of Edith Finch
+010038C00EC34000	UNDER NIGHT IN-BIRTH Exe:Late[cl-r]
+010038E016264000	MEGAMAN BATTLE NETWORK LEGACY COLLECTION Vol.1
+01003AE01AA76000	Fate/Samurai Remnant
+01003AF0200B0000	Rune Factory: Guardians of Azuma
+01003D2020ABA000	Picross™ : Juufuutei Raden™'s Guide for Pixel Museum
+01003F201C5BA000	Piczle Cross: Story of Seasons
+01003FD01F22E000	Tales of Berseria Remastered (Asian version)
+010042000A986000	DRAGON QUEST BUILDERS 2
+010042D00D900000	LEGO® Star Wars™: The Skywalker Saga
+010043600B6A6000	South Park™: The Stick Of Truth™
+010043B00E1CE000	PictoQuest
+010044500C182000	Sid Meier's Civilization VI
+010044500CF8E000	Hellblade: Senua's Sacrifice
+010045301B86C000	Romancing SaGa 2: Revenge of the Seven
+010046701B488000	SHINOBI: Art of Vengeance
+010048701995E000	Luigi's Mansion 2 HD
+01004A600EC0A000	Immortals Fenyx Rising
+01004B100BDA2000	KEMONO FRIENDS PICROSS
+01004B800AF5A000	Bloodstained: Curse of the Moon
+01004C602018A000	PICROSS Records of The Shield Hero
+01004D5023B32000	Atelier Ryza 2: Lost Legends & the Secret Fairy DX
+0100505021440000	DRAGON QUEST VII Reimagined (Asian version)
+010050F00BC1A000	Resident Evil
+0100521017B2A000	HARVESTELLA
+0100530012364000	Nonogram Minimal
+0100544020572000	Atelier Yumia: The Alchemist of Memories & the Envisioned Land
+010054A020574000	Atelier Yumia: The Alchemist of Memories & the Envisioned Land (Japanese version)
+010057A01E4D4000	TSUKIHIME A piece of blue glass moon
+010057D0021E8000	Shovel Knight: Treasure Trove
+010059D020C26000	MARVEL Cosmic Invasion
+01005EF003FF2000	Kingdom Two Crowns
+01005F0017566000	Shin chan: Me and the Professor on Summer Vacation -The Endless Seven-Day Journey-
+01005F900416E000	Pic-a-Pix Deluxe
+01005FF002E2A000	Rayman Legends: Definitive Edition
+010060700AC50000	Marvel Ultimate Alliance 3: The Black Order
+010061501E5C4000	Picross -LogiartGrimoire-
+0100623017A58000	Alan Wake Remastered
+010064800F66A000	Borderlands: Game of the Year Edition
+010065500C980000	Pic-a-Pix Pieces
+01006560184E6000	Mortal Kombat 1
+010065D018172000	Moving Out 2
+010066101A55A000	Little Nightmares III
+01006960121A8001	Piczle Lines DX
+01006960121A8002	Piczle Lines DX 500 More Puzzles!
+01006C5027060000	Magical Girl Witch Trials
+01006DC010326000	BRAVELY DEFAULT Ⅱ
+01006FD0080B2000	Overcooked! 2
+0100701015846000	Unpacking
+010071F0143EA000	Fire Emblem Warriors: Three Hopes
+0100726014352000	Diablo II: Resurrected
+01007330027EE000	ULTRA STREET FIGHTER II: The Final Challengers
+0100734016266000	MEGAMAN BATTLE NETWORK LEGACY COLLECTION Vol.2
+010075D00E8BA000	Alien: Isolation
+0100777022394000	Cozy Land
+0100779004172000	Golf Story
+01007A800D520000	Refunct
+01007AB012872000	NOBUNAGA'S AMBITION: Awakening (Asian version)
+01007F200B0C0000	Ys VIII: Lacrimosa of DANA
+0100800015926000	Suika Game
+010080001783A000	SD GUNDAM BATTLE ALLIANCE
+0100801011C3E000	Persona 5 Strikers
+010082D014B98000	Wife Quest
+0100830004FB6000	L.A. Noire
+0100853015E86000	No Man's Sky
+01008B1019442000	Piczle Lines 2: Into The Puzzleverse
+01008B701BEE8000	Stacklands
+01008B900DC0A000	FINAL FANTASY VIII Remastered
+01008CB0156BC000	The Legend of Heroes: Trails into Reverie
+01008D4007A1E000	Outlast: Bundle of Terror
+01008D900B984000	FEZ
+01008E0019388000	Ultra Kaiju Monster Rancher
+01008F2005154000	South Park: The Fractured but Whole
+01009060193C4000	Five Nights at Freddy's: Security Breach
+010097000BC10000	Resident Evil 0 HD Remaster
+010097100EDD6000	Little Nightmares II
+01009AA000FAA000	Sonic Mania
+01009AD023F90000	PICROSS S CAPCOM CLASSICS edition
+01009B90006DC000	Super Mario Maker 2
+01009B900401E000	Overcooked! Special Edition
+01009E701356A000	Destroy All Humans!
+01009FB016286000	Sonic Origins
+0100A0800E9C4000	The Witcher 3: Wild Hunt — Complete Edition
+0100A0C00E0DE000	Lonely Mountains: Downhill
+0100A1A00C5D8000	Picture Painting Puzzle 1000!
+0100A2B013C4E000	Puppy Cross
+0100A88012504000	art of rally
+0100AB401F136000	Guilty Gear Strive
+0100ADE018E72000	Logic Pic
+0100AE0003424000	Shantae: Half-Genie Hero
+0100B12017F0A000	LEGO Bricktales
+0100B1400E8FE000	Sakuna: Of Rice and Ruin
+0100B4101459A000	Hatsune Miku Logic Paint S
+0100B51020B68000	Terminator 2D: NO FATE
+0100B6800B5C8000	Graveyard Keeper
+0100B6F01DAF6000	Cardfight!! Vanguard Dear Days 2
+0100B9201406A000	Neon White
+0100BAC01E57E000	Ys X: Nordics
+0100BD401D18A000	UNDER NIGHT IN-BIRTH II Sys:Celes
+0100BD9004AB6000	Kingdom: New Lands
+0100BF500207C000	Bloodstained: Ritual of the Night
+0100C1500B82E000	The World Ends with You -Final Remix-
+0100C2801F22C000	Tales of Berseria Remastered
+0100C29017106000	LIVE A LIVE
+0100C3601518C000	Sid Meier's Civilization VII
+0100C4C00E73E000	Moving Out
+0100C8B0153CE000	Pictooi
+0100C9100FAE2000	Depixtion
+0100CAA026246000	Warhammer Survivors
+0100CB000A142000	Phoenix Wright: Ace Attorney Trilogy
+0100CB9018F5A000	Another Code: Recollection
+0100CCF012E9A000	ENDER LILIES: Quietus of the Knights
+0100CD4012DCA000	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack Bundle (Asian version)
+0100CF5010FEC000	Bayonetta Origins: Cereza and the Lost Demon
+0100CF801776C000	Live A Live
+0100D250083B4000	Salt and Sanctuary
+0100D39012C1A000	Disney Dreamlight Valley
+0100D440269E8000	Farming Simulator 26: Nintendo Switch Edition
+0100D4900E82C000	Metro 2033 Redux
+0100D4A023450000	Football Manager 26 Touch
+0100D5501857E000	Sam & Max: The Devil's Playhouse
+0100D5701E874000	Kubits Gallery
+0100D7B01AE58000	Picross S+
+0100D810170D0000	Nine Sols
+0100DC201AB0C000	NONO ADVENTURE
+0100DC301186A000	Life is Strange Remastered
+0100DD301A686000	LOLLIPOP CHAINSAW RePOP
+0100DE70085E8000	Outlast 2
+0100E000191B4000	Rune Factory 3 Special
+0100E1D01EB2E000	Squeakross: Home Squeak Home
+0100E2D00FE90000	TRIALS of MANA (Korean version)
+0100E5D00CC0C000	Unravel Two
+0100E63013E60000	ASTRONEER
+0100E7A019246000	Library Of Ruina
+0100EA80032EA000	New Super Mario Bros. U Deluxe
+0100EBF00E702000	STAR OCEAN First Departure R
+0100ECB0129BE000	SUPER ROBOT WARS 30 (Korean version)
+0100EE800C93E000	BLAZBLUE CENTRALFICTION Special Edition
+0100F08018840000	PICROSS X : PICBITS VS UZBOROSS
+0100F0C011A68000	Tales from the Borderlands
+0100F2200C984000	Mortal Kombat 11
+0100F4C009322000	Pikmin 3 Deluxe
+0100FD401AB0E000	SHIN MEGAMI TENSEI V: Vengeance (Asian release)
+0100FD501F95A000	Viractal
+0100FF500E738000	Nonograms Prophecy

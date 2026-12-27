@@ -1,0 +1,631 @@
+--- a/dm/tools/patch_nso.py	2026-12-19 00:44:46.939415913 +0000
++++ b/dm/tools/patch_nso.py	2026-12-23 16:54:44.282074739 +0000
+@@ -89,11 +89,20 @@
+ # A text segment longer than the reach itself (EA SPORTS FC 27: 185.6 MB of text in main) leaves no gap before the base from which a B reaches its end, so the patch area is split in
+ # two (TWO): the front area before the base takes the sites below SPLIT, the back area right after the image (after bss, the key page and the frame step page, at BACK_OFF) takes
+ # the others. A site's stubs, and their branches back to it, stay in the area it belongs to; SPLIT keeps 1 MB of margin for a stub's exits past its site (a window's targets, a
+-# switch's cases). The front area starts at 16 MB; when its sites need more, the rewriter runs again with exactly that size (DM_PATCH_FRONT), and B() checks every branch
++# switch's cases). The front area starts at 16 MB; when its sites need more, the rewriter runs again with exactly that size (DM_PATCH_FRONT), and B() checks every branch.
++# SPLIT is also no lower than the lowest site the back area reaches with the same margin (BACK_MIN): when ro, data and bss after the text are large (Hello Kitty Party Land: 151.8 MB
++# of text, 98 MB more before BACK_OFF), a 16 MB front area would hand the back area sites more than 128 MB below it, so the front area's first pass takes the gap up to BACK_MIN instead
+ TWO = BIG_TEXT and MOD.text_end > 0x8000000 - 0x10000
+-if TWO: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or 0x1000000
++# PEANUTS(upstream): when BACK_MIN is beyond the front area's reach too (GAP: Resident Evil 4 v131072; Minecraft 1.26.62, 261.8 MB of text, report #265), branches that cannot reach
++# their area go through a hop in function alignment padding (reach_via, BX). The gap's sites are split between the two areas according to how many hop locations each area can reach:
++# putting them all at the back exhausts its padding on Minecraft 1.26.62. A module without GAP is rewritten byte for byte as before
++BACK_MIN, GAP = 0, False   # TWO: BACK_OFF (set below) less the reach, plus the margin
++if TWO:
++    BACK_MIN = ((((len(MOD.image) + bss + 0x3FFF) & ~0x3FFF) + 0x8000 + 0xFFFF) & ~0xFFFF) - 0x8000000 + 0x100000
++    GAP = BACK_MIN >= 0x8000000 - 0x200000
++    FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or (0x1000000 if GAP else min(0x1000000, (0x8000000 - 0x100000 - BACK_MIN) & ~0xFFFF))
+ elif BIG_TEXT: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or (0x8000000 - 0x10000 - MOD.text_end) & ~0xFFFF
+-SPLIT = 0x8000000 - FRONT - 0x100000 if TWO else None
++SPLIT = (0x8000000 - FRONT - 0x100000 if GAP else max(0x8000000 - FRONT - 0x100000, BACK_MIN)) if TWO else None
+ IMG = MOD.image
+ ORIG_TEXT = bytes(IMG[:MOD.text_end])   # the text as the file has it, before any cut or site: <name>.changed.tsv compares against it
+ if not FAR: IMG.extend(bytes(bss))
+@@ -104,6 +113,7 @@
+     KEY_PAGE_OFF = (len(IMG) + bss + 0x3FFF) & ~0x3FFF
+     IMAGE_SIZE, PATCH_OFF = KEY_PAGE_OFF + 0x4000, -FRONT
+     BACK_OFF = (KEY_PAGE_OFF + 0x8000 + 0xFFFF) & ~0xFFFF if TWO else 0   # after the key page and the frame step page FRAME_STEP may take
++    assert not TWO or BACK_OFF - 0x8000000 + 0x100000 == BACK_MIN, 'BACK_MIN and BACK_OFF disagree'
+ else:
+     KEY_PAGE_OFF = (len(IMG) + 0x3FFF) & ~0x3FFF
+     IMG.extend(bytes(0x4000))
+@@ -126,6 +136,11 @@
+ #   sdk_patches.py's MATCH_CUTS are SDK-wide: every game's module of that name whose build has no CUTS, whatever the profile (a build that must keep Nintendo's code registers an
+ #     empty CUTS list). They are fixes of Nintendo's code that hold for any game on a platform with a small address space; a build without a reviewed implementation of one keeps
+ #     the original code, logged but not red (games without virtual address memory never reach it)
++#   MATCH_STUBS = {module name: [{name, size, fingerprints, stub[, others]}, ...]} (patches.py only: code, as Banana Native and Cherry Native carry it): a fix of the game's own code that
++#     needs the patch area, placed by the function it patches instead of a build ID (nso_match.py locate_stub: one complete unwind function of that size and fingerprint, found
++#     before any cut changes the image, or no stub and a red line). Only the profile selected by DM_GAME participates, as for MATCH_CUTS. stub(ctx) gets the clockless stub ctx
++#     ("Frame step in whole vsyncs" below: here / emit / site / put, no state page) with ctx.base, the function's start, and ctx.others[label], the start of each of the rule's
++#     others = {label: {size, fingerprints}} or None (a red line) when it does not match exactly once. Rules are one patch's implementations (one name)
+ #   CAPABILITIES = {build ID: (name,...)}: verified main-build features exposed by fixups metadata to the launcher
+ #   VARIANT_CUTS = {variant: {build ID: [cuts as in CUTS]}}: an optional variant of the game (a native 4:3 mod: variant '43'), added to the build's CUTS only when
+ #     DM_PATCH_VARIANT names it. pack_android.py rewrites each module of a game.tsv `variant` row a second time with it into <pack>/<variant>/; the host loads
+@@ -145,7 +160,7 @@
+ for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
+ PATCH_FILES = list(patch_paths.values())
+ def load_patches():
+-    tables, where = {'CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'MATCH_CUTS': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}, 'VARIANT_CUTS': {}, 'RULES': {}, 'RULE_COUNTS': {}}, {}
++    tables, where = {'CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'MATCH_CUTS': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}, 'VARIANT_CUTS': {}, 'RULES': {}, 'RULE_COUNTS': {}}, {}
+     for n, path in enumerate(PATCH_FILES):
+         if os.path.basename(path) == 'patches.tsv':   # data rows (nso_match.py read_patch_table: validated against the profile's game.tsv beside it)
+             from nso_match import read_patch_table
+@@ -157,14 +172,15 @@
+             if kind == 'MATCH_CUTS' and os.path.basename(path) == 'sdk_patches.py':   # SDK-wide
+                 tables['SDK_MATCH_CUTS'] = getattr(m, kind, {})
+                 continue
+-            if kind == 'MATCH_CUTS':
++            if kind == 'MATCH_STUBS' and os.path.basename(path) == 'sdk_patches.py': continue   # a game's own code: profiles only
++            if kind in ('MATCH_CUTS', 'MATCH_STUBS'):
+                 profile = os.path.basename(os.path.dirname(path))
+                 roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
+                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
+                 if getattr(m, kind, {}):   # repository rules win for derived profiles; otherwise use the first external root
+                     assert profile not in table, f'{kind} of profile {profile} in both {where[kind, profile]} and {path}'
+-                    table[profile], where[kind, profile] = m.MATCH_CUTS, path
++                    table[profile], where[kind, profile] = getattr(m, kind), path
+                 continue
+             if kind in ('RULES', 'RULE_COUNTS'):   # {rule name: reason} / {rule name: count} of the profile's `rule` rows (rewriter rules it names, not keyed by build: unity_tsb); named in two files, still one rule
+                 table.update(getattr(m, kind, {}))
+@@ -220,6 +236,12 @@
+             for bid, disp, n in known: f.write(f'registered\t{bid}\t{disp}\t{n}\n')
+             for kind, got in (('patch', outcomes), ('sdk', sdk_outcomes)):
+                 for name, offs, why in got: f.write(f'{kind}\t{name}\t{",".join(f"{o:#x}" for o in offs) if offs else "-"}\t{why}\n')
++# the selected profile's MATCH_STUBS of this module, placed by the function they patch, found before any cut changes the image (their code goes in below, with the clockless stubs)
++STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
++STUB_MATCH = None
++if STUB_RULES:
++    from nso_match import locate_stub
++    STUB_MATCH = locate_stub(IMG, TEXT_END, STUB_RULES)
+ for off, ob, nb, why in cuts:
+     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
+     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
+@@ -495,7 +517,7 @@
+     emit(STP(S, T, 31, save)); emit_tp(T); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+     emit(subst(ins, S))
+     emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
+-    emit(LDP(S, T, 31, save - dlt)); emit(B(here(), ins.address + 4))
++    emit(LDP(S, T, 31, save - dlt)); emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_sp(ins):
+@@ -506,7 +528,7 @@
+     emit(STP(S, T, 31, -16)); emit_tp(T); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+     emit(ADDI(T, 31, 0))             # mov T, sp (in add immediate, 31 is sp)
+     emit(subst(ins, S))
+-    emit(LDP(S, T, T, -16)); emit(B(here(), ins.address + 4))
++    emit(LDP(S, T, T, -16)); emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_sp_align(ins, n):
+@@ -516,7 +538,7 @@
+     there it changes nothing; of the 22 games' modules on hand only Paper Mario's main has the form"""
+     start = here()
+     emit(ADDI(n, n, 15)); emit(0x927CEC00 | n << 5 | n)   # add xN, xN, #15; and xN, xN, #~15
+-    emit(struct.unpack('<I', ins.bytes)[0]); emit(B(here(), ins.address + 4))
++    emit(struct.unpack('<I', ins.bytes)[0]); emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_cond(ins):
+@@ -531,9 +553,9 @@
+     nw = ((w & 0xFF000000) | ((off & 0x7FFFF) << 5) | S) if m in ('cbz', 'cbnz') else ((w & 0xFFF80000) | ((off & 0x3FFF) << 5) | S)
+     pc = here(); emit(nw)
+     dd = dis(nw, pc); assert dd.mnemonic == m and dd.operands[-1].imm == taken
+-    emit(LDP(S, T, 31, -16)); emit(B(here(), ins.address + 4))
++    emit(LDP(S, T, 31, -16)); emit(BX(here(), ins.address + 4))
+     assert here() == taken
+-    emit(LDP(S, T, 31, -16)); emit(B(here(), tgt))
++    emit(LDP(S, T, 31, -16)); emit(BX(here(), tgt))
+     return start
+ 
+ def site_pcrel(ins):
+@@ -544,7 +566,7 @@
+     pc = here(); emit(ADRP(S, pc, tgt))
+     if ins.mnemonic == 'adr': emit(ADDI(S, S, tgt & 0xFFF))
+     emit(STRX(S, T))
+-    emit(LDP(S, T, 31, -16)); emit(B(here(), ins.address + 4))
++    emit(LDP(S, T, 31, -16)); emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_br(ins, base, count):
+@@ -563,10 +585,10 @@
+     emit(BR(16))
+     while here() < padbase: emit(NOP)
+     tails = padbase + 4 * count
+-    for i in range(count): emit(B(here(), tails + 8 * i))
++    for i in range(count): emit(BX(here(), tails + 8 * i))
+     for i in range(count):
+         emit(0xF85F0000 | (31 << 5) | 16)      # ldur x16,[sp,#-16]
+-        emit(B(here(), base + 4 * i))
++        emit(BX(here(), base + 4 * i))
+     return start
+ 
+ def site_br_tab(ins, targets):
+@@ -581,7 +603,7 @@
+         emit(ADRP(17, here(), t)); emit(ADDI(17, 17, t & 0xFFF)); emit(CMPR(16, 17)); emit(BEQ(here(), pads + 12 * k))
+     emit(BRK(0x18))
+     for t in uniq:
+-        emit(LDUR(16, 31, -16)); emit(LDUR(17, 31, -24)); emit(B(here(), t))
++        emit(LDUR(16, 31, -16)); emit(LDUR(17, 31, -24)); emit(BX(here(), t))
+     return start
+ 
+ def site_blr(ins):
+@@ -607,7 +629,7 @@
+     emit_tp(addr); emit_slot_addr(addr, key, source); emit(LDRX(value, addr))
+     emit_tp(addr); emit_slot_addr(addr, key, dest); emit(STRX(value, addr))
+     emit(LDUR(key, 31, -24)); emit(LDP(value, addr, 31, -16))
+-    emit(B(here(), ins.address + 4))
++    emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_sysreg_read(ins, kind):
+@@ -617,7 +639,7 @@
+     tmp = 16 if N != 16 else 17
+     start = here()
+     emit(STUR(tmp, 31, -16)); emit_tp(N); emit_slot_addr(N, tmp, kind); emit(LDRX(N, N)); emit(LDUR(tmp, 31, -16))   # tmp is saved by borrowing the red zone
+-    emit(B(here(), ins.address + 4))
++    emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_tpidr_write(ins):
+@@ -629,7 +651,7 @@
+     tmp = next(x for x in (16, 17) if x not in (N, T))
+     emit(STUR(tmp, 31, -24)); emit_tp(T); emit_slot_addr(T, tmp, 'KTLS'); emit(STRX(N, T)); emit(LDUR(tmp, 31, -24))
+     emit(0xF85F0000 | (31 << 5) | T)           # ldur xT,[sp,#-16]
+-    emit(B(here(), ins.address + 4))
++    emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def emit_gate_call():
+@@ -651,7 +673,7 @@
+     """svc / mrs cntpct_el0 → host gate. The gate address is taken from thread slot KGATE."""
+     start = here()
+     emit_registered_gate(kind, arg, ins.address)
+-    emit(B(here(), ins.address + 4))
++    emit(BX(here(), ins.address + 4))
+     return start
+ 
+ def site_obs(off, oid, word):
+@@ -668,7 +690,7 @@
+     ret = here()
+     emit(LDP_POST(29, 30, 31, 16))
+     emit(word)
+-    emit(B(here(), off + 4))
++    emit(BX(here(), off + 4))
+     gates.append((ret, 'obs', oid, off))
+     return start
+ 
+@@ -733,7 +755,7 @@
+         words.append(w)
+     for w in words: emit(w)
+     for t in [hi] + ex_targets:   # fall-through first
+-        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), t)); emit(NOP)
++        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(BX(here(), t)); emit(NOP)
+     return start, lo, hi
+ 
+ def retry_block(insl, k, wseg):
+@@ -783,9 +805,9 @@
+             else:
+                 assert m not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret') and not (m == 'ldr' and '[' not in x.op_str), hex(x.address)
+             emit(w)
+-        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), ft)); emit(NOP)
++        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(BX(here(), ft)); emit(NOP)
+     for t in ex_targets:
+-        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), t)); emit(NOP)
++        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(BX(here(), t)); emit(NOP)
+     return start
+ 
+ # ---- Function boundaries (eh_frame_hdr) ----
+@@ -950,6 +972,43 @@
+     return nso_code.count_undecodable(IMG, s, e, md)
+ DATA_BLOCKS = nso_code.data_blocks(IMG, TEXT_END, md, lambda pieces: in_parallel(undecodable_piece, pieces, 'load'))   # PEANUTS(upstream-candidate): in worker processes
+ CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
++
++# ---- Hops: branches beyond a b's reach (GAP above) ---- PEANUTS(upstream): seedds/nxnative's reach_via
++# A branch between the code and a patch area that a b does not reach goes through a hop: a b written into a word of the text that no path runs, within reach of both ends, like a
++# linker's range extension thunk. Those words are alignment padding: the nop or zero words right before an unwind entry's start, after an instruction that ends every path through it
++# (b, br, ret, brk), and fewer bytes of them than the start's alignment, so they are only the padding that aligns it. One hop serves every branch to its target that it reaches.
++# Only a module with GAP needs one; any other module's branches all reach, so its output is unchanged
++import bisect
++REACH = (1 << 27) - 4
++_holes, _hops = None, {}
++def hop_holes():
++    """The padding words that may hold a hop, in address order (the text as the file has it)"""
++    out, data = [], [(s, e) for s, e in DATA_BLOCKS]
++    for s in starts:
++        if s < 8 or s & 15: continue
++        align, k = s & -s, s
++        while k - 4 >= 0 and struct.unpack_from('<I', ORIG_TEXT, k - 4)[0] in (0, 0xD503201F): k -= 4
++        if k == s or s - k >= align or k < 4: continue
++        p = struct.unpack_from('<I', ORIG_TEXT, k - 4)[0]
++        if not (p & 0xFC000000 == 0x14000000 or p & 0xFFFFFC1F in (0xD61F0000, 0xD65F0000) or p & 0xFFE0001F == 0xD4200000): continue
++        if any(a < s and k < b for a, b in data): continue
++        out.extend(range(k, s, 4))
++    return out
++def reach_via(frm, to):
++    """to when a b at frm reaches it, else a hop that does (and that reaches to)"""
++    global _holes
++    if -REACH - 4 <= to - frm <= REACH: return to
++    for h in _hops.get(to, ()):
++        if abs(h - frm) <= REACH: return h
++    if _holes is None: _holes = hop_holes()
++    lo, hi = max(frm, to) - REACH, min(frm, to) + REACH
++    i = bisect.bisect_left(_holes, lo)
++    assert i < len(_holes) and _holes[i] <= hi, f'no padding word for a hop from {frm:#x} to {to:#x} (between {lo:#x} and {hi:#x})'
++    h = _holes.pop(i)
++    assert IMG[h:h + 4] == ORIG_TEXT[h:h + 4], f'hop {h:#x} was written by something else'
++    struct.pack_into('<I', IMG, h, B(h, to)); _hops.setdefault(to, []).append(h); stat('hop')
++    return h
++def BX(frm, to): return B(frm, reach_via(frm, to))
+ LDXR_B = tuple(bytes(int(x & m == v) for x in range(256)) for m, v in ((0xFC, 0x7C), (0xFF, 0x5F), (0xBF, 0x88)))   # PEANUTS(upstream-candidate): bytes 1-3 of an ldxr
+ def acquire_lock_sites(img, ranges):
+     """Offsets of exclusive test-and-set lock acquires without acquire ordering: ldxr rt,[rn]; cbnz rt,<the ldxr>; stxr ws,rk,[rn]; cbnz ws,<the ldxr> (w or x, rk not zero), not followed by
+@@ -1797,6 +1856,69 @@
+     targets = [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
+     addresses = {p.address for p in insl}
+     return targets if all(t in addresses and not head < t <= end for t in targets) else None
++def jump_guarded_tail(insl, j):
++    """A dispatch tail whose index is bounded by a guard on one straight run to the br, at most 32 instructions (seedds/nxnative 7b5d631, PR #2108):
++      guard; ...; [and xI,xS,#M; ...;] ldrsw xE,[xB,xI,lsl #2]; ...; add x18,xE,xB; ...; br x18, with M a low-bit mask.
++    The guard (and the mask) give the number of entries:
++      cmp wI,#N; b.hi exit on the index itself, no mask: N + 1. ULTRA STREET FIGHTER II 1.1.1 main+0x63607c has its cmp 24 instructions before the br, beyond jump_offsets' 16.
++      cmp wS,#N; b.hi exit, then M = 0xffffffff (the checked value zero-extended): N + 1.
++      tst wS,#M; b.eq exit; mvn wS,wS right before the and: M.
++      tbnz wS,#B,exit with M = 2^(B + 1) - 1: bit B is clear on the fall-through, so 2^B, not M + 1. ULTRA STREET FIGHTER II 1.1.1 main+0x590ee8: tbnz w17,#3; and x18,x17,#0xf, 8 entries.
++    One proof for all: no gap in the run from the guard to the br, the guard's branch leaves the run, no control flow or trap after it, S unchanged from the guard to the and, I to the load,
++    E and B to the add, x18 to the br, no direct branch of the function or jump table resolved so far landing past the guard (the driver checks tables resolved later and branches from
++    anywhere in the module, guarded_tails). The base by copied_base. Every target a decoded instruction of the function outside the run. Tried after every other recognizer, so tables
++    they resolve keep their targets. Returns (targets, guard address), or None"""
++    def writes_reg(p, reg):   # a write of wN or xN (capstone: x30 lr, x29 fp); a compare only sets the flags
++        if p.mnemonic in ('cmp', 'cmn', 'tst'): return False
++        names = ({'lr': 'x30', 'fp': 'x29'}.get(n, n) for n in map(p.reg_name, p.regs_access()[1]))
++        return num(reg) in {num(n) for n in names}
++    ctx = insl[max(0, j - 32):j + 1]
++    add = next((p for p in reversed(ctx[:-1]) if p.mnemonic == 'add' and re.fullmatch(r'x18, x\d+, x\d+', p.op_str)), None)
++    if not add: return None
++    _, ent, base = add.op_str.split(', '); ka = ctx.index(add)
++    ld = next((p for p in reversed(ctx[:ka]) if p.mnemonic == 'ldrsw' and re.fullmatch(rf'{ent}, \[{base}, x\d+, lsl #2\]', p.op_str)), None)
++    if not ld: return None
++    kl = ctx.index(ld); idx = ld.op_str.split(', ')[2]
++    if base in (ent, idx): return None
++    def bound(k, ws):   # cmp wS,#N; b.hi at k → (k, k + 1, k + 2, N + 1)
++        m = re.fullmatch(rf'{ws}, #(0x[0-9a-f]+|\d+)', ctx[k].op_str) if ctx[k].mnemonic == 'cmp' else None
++        return (k, k + 1, k + 2, int(m.group(1), 0) + 1) if m and k + 1 < len(ctx) and ctx[k + 1].mnemonic == 'b.hi' else None
++    guard = None   # (its first instruction, its branch, the first instruction S may not change at, the entries)
++    mask = next((p for p in reversed(ctx[:kl]) if p.mnemonic == 'and' and re.fullmatch(rf'{idx}, x\d+, #(0x[0-9a-f]+|\d+)', p.op_str)), None)
++    if mask:
++        km = ctx.index(mask); _, src, imm = mask.op_str.split(', '); m = int(imm[1:], 0); ws = 'w' + src[1:]
++        if not m or m & (m + 1) or m > 0xffffffff: return None
++        if m == 0xffffffff:
++            kc = next((k for k in range(km - 1, -1, -1) if ctx[k].mnemonic == 'cmp' and ctx[k].op_str.startswith(ws + ',')), None)
++            guard = bound(kc, ws) if kc is not None else None
++        elif km >= 3 and [p.mnemonic for p in ctx[km - 3:km]] == ['tst', 'b.eq', 'mvn'] and ctx[km - 3].op_str == f'{ws}, {imm}' and ctx[km - 1].op_str == f'{ws}, {ws}':
++            guard = (km - 3, km - 2, km, m)
++        else:
++            kt = next((k for k in range(km - 1, -1, -1) if ctx[k].mnemonic == 'tbnz'), None)
++            t = re.fullmatch(rf'{ws}, #(0x[0-9a-f]+|\d+), #(0x[0-9a-f]+|\d+)', ctx[kt].op_str) if kt is not None else None
++            if kt is not None and t and m == (2 << int(t.group(1), 0)) - 1: guard = (kt, kt, kt + 1, (m + 1) // 2)
++    else:   # the index checked itself: unchanged from the check to the load
++        km, src = kl, idx
++        kc = next((k for k in range(kl - 1, -1, -1) if writes_reg(ctx[k], idx) or ctx[k].mnemonic == 'cmp' and ctx[k].op_str.startswith(f'w{idx[1:]},')), None)
++        guard = bound(kc, 'w' + idx[1:]) if kc is not None else None
++    if guard is None: return None
++    kg, kb, kfree, n = guard
++    run = ctx[kg:]; head, end = ctx[kg].address, insl[j].address
++    if any(q.address != p.address + 4 for p, q in zip(run, run[1:])): return None
++    if head <= ctx[kb].operands[-1].imm <= end: return None
++    if any(p.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'hvc', 'smc', 'brk', 'hlt', 'eret', 'drps') or p.mnemonic.startswith('b.') for p in ctx[kb + 1:-1]): return None
++    if any(writes_reg(p, src) for p in ctx[kfree:km]) or any(writes_reg(p, idx) for p in ctx[km + 1:kl]) or \
++       any(writes_reg(p, ent) or writes_reg(p, base) for p in ctx[kl + 1:ka]) or any(writes_reg(p, 'x18') for p in ctx[ka + 1:-1]): return None
++    for p in insl:
++        if p.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or p.mnemonic.startswith('b.'):
++            if head < p.operands[-1].imm <= end: return None
++    if any(head < t <= end for targets in tabjumps.values() for t in targets): return None
++    if any(b <= end and b + 4 * width > head + 4 for b, width in jumps.values()): return None
++    tb = copied_base(insl, insl.index(ld), base)
++    if tb is None or tb < 0 or tb + 4 * n > len(IMG): return None
++    targets = [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
++    addresses = {p.address for p in insl}
++    return (targets, head) if all(t in addresses and not head < t <= end for t in targets) else None
+ def jump_adr_offsets(insl, j):
+     """Entries relative to an adr rather than to the table (Tears of the Kingdom main+0x393bb0): cmp w0,#5; b.hi; ...; adr x18,#L; ldrsw x1,[x17,x0,lsl #2];
+     add x18,x18,x1; br x18 → target = L + entry, with the table base x17 from adrp + add. Tried only where jump_offsets finds nothing. Returns all targets, or None if not recognized"""
+@@ -2146,6 +2268,7 @@
+     ws = find_windows(insl)
+     done, tails, rets = set(), [], []
+     scheduled_dispatches = {}  # PEANUTS(upstream-candidate): return dispatch windows to the parent
++    guarded = {}   # br → guard address of each table jump_guarded_tail resolved: nothing may land past the guard (checked after every function, below)
+     for wseg in ws:
+         done |= {x.address for x in wseg}
+     for j, ins in enumerate(insl):
+@@ -2184,6 +2307,7 @@
+                         tgt, scheduled_dispatches[ins.address] = scheduled
+                 if not tgt: tgt = jump_guarded_paths(insl, j)   # PEANUTS(upstream-candidate): the same bounds check on each path into the load, the index copied before them all
+                 if not tgt: tgt = masked_table(insl, j, 0, len(IMG))   # DRAGON BALL FighterZ 1.33 main+0x252b78: the bound on a masked copy, the index masked again from the source
++                if not tgt and (g := jump_guarded_tail(insl, j)): tgt = g[0]; guarded[ins.address] = g[1]   # a bit test or a compare further back bounding the index (ULTRA STREET FIGHTER II 1.1.1)
+                 assert tgt, f'jump table {ins.address:x}'
+                 tabjumps[ins.address] = tgt; continue
+             jumps[ins.address] = (base, width)
+@@ -2205,13 +2329,15 @@
+         if x.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or x.mnemonic.startswith('b.'):
+             assert x.operands[-1].imm not in rmid, f'branch into retry block {x.address:x}'
+     jl, tl = list(dict.items(jumps))[own_j:], list(dict.items(tabjumps))[own_t:]   # this function's tables, in the order found (dict.items: not a read Tracked notes)
+-    return [[x.address for x in w] for w in ws], rets, rmid, tails, jl, tl, getattr(jumps, 'read', False) or getattr(tabjumps, 'read', False), scheduled_dispatches  # PEANUTS(upstream-candidate)
++    return [[x.address for x in w] for w in ws], rets, rmid, tails, jl, tl, getattr(jumps, 'read', False) or getattr(tabjumps, 'read', False), scheduled_dispatches, guarded  # PEANUTS(upstream-candidate)
+ progress('functions')   # PEANUTS(upstream-candidate): analyse_fn in workers, what crosses functions here (above)
+ scheduled_dispatches = {}  # PEANUTS(upstream-candidate): merge worker results before global validation
++guarded_tails = {}   # jump_guarded_tail's tables: br → guard
+ for (fa, fb), r in zip(funcs, in_parallel(analyse_fn, funcs, 'functions')):
+     if r[6]: r = analyse_fn(fa, fb)   # it read the jump tables: again with every earlier function's (jumps, tabjumps are this process's now)
+-    wl, rets, rmid, tails, jl, tl, _, scheduled = r  # PEANUTS(upstream-candidate)
++    wl, rets, rmid, tails, jl, tl, _, scheduled, guarded = r  # PEANUTS(upstream-candidate)
+     scheduled_dispatches.update(scheduled)  # PEANUTS(upstream-candidate)
++    guarded_tails.update(guarded)
+     ws = [[dis(struct.unpack_from('<I', IMG, a)[0], a) for a in w] for w in wl]
+     for wseg in ws:
+         windows.append(wseg); done |= {x.address for x in wseg}
+@@ -2248,8 +2374,35 @@
+             target = at + 4 * ((disp ^ sign) - sign)
+             assert target not in protected, f'branch {at:x} enters scheduled dispatch at {target:x}'
+     print('scheduled offset jump tables: ' + ', '.join(f'{at:x}' for at in scheduled_dispatches))
++# jump_guarded_tail saw the direct branches of its own function and the tables resolved before it; tables resolved later and branches from anywhere else are checked here
++if guarded_tails:
++    past_guard = {a for end, head in guarded_tails.items() for a in range(head + 4, end + 4, 4)}
++    for at, tgt in tabjumps.items(): assert not past_guard.intersection(tgt), f'jump table past a guard {at:x}'
++    for at, (base, width) in jumps.items(): assert not any(base <= a < base + 4 * width for a in past_guard), f'jump table past a guard {at:x}'
++    for start, end in CODE_RANGES:
++        for (word,), at in zip(struct.iter_unpack('<I', memoryview(IMG)[start:end]), range(start, end, 4)):
++            if word & 0x7C000000 == 0x14000000: disp, sign = word & 0x3FFFFFF, 1 << 25  # b / bl
++            elif word >> 24 == 0x54 or word & 0x7E000000 == 0x34000000:  # b.cond / bc.cond / cbz / cbnz
++                disp, sign = (word >> 5) & 0x7FFFF, 1 << 18
++            elif word & 0x7E000000 == 0x36000000: disp, sign = (word >> 5) & 0x3FFF, 1 << 13  # tbz / tbnz
++            else: continue
++            assert at + 4 * ((disp ^ sign) - sign) not in past_guard, f'branch past a guard {at:x}'
++    print('guarded jump tables: ' + ', '.join(f'{at:x}' for at in guarded_tails))
++
++if GAP:   # PEANUTS(upstream): the gap's sites divided between the areas by the padding words each reaches
++    _holes = hop_holes()
++    front_holes = bisect.bisect_right(_holes, PATCH_OFF + REACH)
++    back_holes = len(_holes) - bisect.bisect_left(_holes, BACK_MIN - 0x100000)
++    gap_sites = sorted(a for a in (
++        *(w[0].address for w in windows), *(p[0][0][0].address for p in retries),
++        *(a for a in kinds if a not in done),
++    ) if SPLIT <= a < BACK_MIN)
++    if gap_sites and front_holes:
++        toward_front = len(gap_sites) * front_holes // (front_holes + back_holes)
++        SPLIT = gap_sites[toward_front] if toward_front < len(gap_sites) else BACK_MIN
++        print(f'{NAME}: {len(gap_sites)} sites in the branch gap, split at {SPLIT:#x} ({front_holes} front and {back_holes} back padding words)', flush=True)
+ 
+-def put_branch(at, to): struct.pack_into('<I', IMG, at, B(at, to))
++def put_branch(at, to): struct.pack_into('<I', IMG, at, BX(at, to))
+ for wseg in windows:
+     use_area(wseg[0].address); st, lo, hi = site_window(wseg); stat('window'); put_branch(lo, st)
+ for parts in retries:
+@@ -2407,6 +2560,9 @@
+ elif NAME == 'main' and BUILD_ID in FRAME_STEP:   # stubs without a clock: the same sites and patch area, no state page, nothing for the host's frame step (ctx.state is None)
+     use_area(0); FRAME_STEP[BUILD_ID](types.SimpleNamespace(here=here, emit=emit, site=fs_site, put=lambda off, words, why: fs_put(off, words, why, 'stub'), state=None,
+                                                             render_scale=0, build_id=MOD.build_id.hex()))
++if STUB_MATCH:   # a MATCH_STUBS rule's stub (above): the clockless stub ctx, with the matched function's start and its others
++    use_area(0); STUB_MATCH[0]['stub'](types.SimpleNamespace(here=here, emit=emit, site=fs_site, put=lambda off, words, why: fs_put(off, words, why + ' [function match]', 'stub'),
++                                                             state=None, render_scale=0, build_id=MOD.build_id.hex(), base=STUB_MATCH[1], others=STUB_MATCH[2]))
+ 
+ # ---- Spin waits (every module) ----
+ # A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where any higher-priority thread pinned there preempts it, so the
+@@ -2604,7 +2760,7 @@
+ def spin_rebranch(ins, pc, tgt):
+     """the direct branch ins re-encoded at pc with target tgt"""
+     w = struct.unpack('<I', ins.bytes)[0]; off = tgt - pc
+-    if ins.mnemonic == 'b': return B(pc, tgt)
++    if ins.mnemonic == 'b': return BX(pc, tgt)
+     if ins.mnemonic in ('tbz', 'tbnz'):
+         assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0, f'spin wait tbz out of range {pc:#x}'
+         return (w & ~(0x3FFF << 5)) | (((off >> 2) & 0x3FFF) << 5)
+@@ -2779,13 +2935,13 @@
+             if not (i + 1 < len(R) and R[i + 1] == ft): fixes.append((len(patch), None, ft)); emit(0)   # the next instruction is not the next one copied
+     pause = here()
+     emit(STP_PRE(29, 30, 31, -16)); emit_gate_call(); emit(BLR(30)); ret = here(); emit(LDP_POST(29, 30, 31, 16))
+-    gates.append((ret, 'spin', 0, T)); emit(B(here(), cpy[T]))
++    gates.append((ret, 'spin', 0, T)); emit(BX(here(), cpy[T]))
+     def out(t):   # an exit taken by a conditional branch: through a b next to the copy
+-        if t not in tramp: tramp[t] = here(); emit(B(here(), t))
++        if t not in tramp: tramp[t] = here(); emit(BX(here(), t))
+         return tramp[t]
+     for idx, x, info in fixes:
+         pc = PATCH_BASE + idx
+-        if x is None: w = B(pc, cpy.get(info, info))
++        if x is None: w = BX(pc, cpy.get(info, info))
+         elif isinstance(info, tuple): w = spin_rebranch(x, pc, out(info[1]))
+         elif info is not None: w = spin_rebranch(x, pc, cpy[info])
+         else:
+@@ -2796,7 +2952,7 @@
+     for b in sorted(valid):   # the original back-edges enter the copy
+         x = nodes[b]['ins'][0]
+         if x.mnemonic == 'b': put_branch(b, cpy[T])
+-        else: st = here(); emit(spin_rebranch(x, here(), cpy[T])); emit(B(here(), b + 4)); put_branch(b, st)
++        else: st = here(); emit(spin_rebranch(x, here(), cpy[T])); emit(BX(here(), b + 4)); put_branch(b, st)
+     stat('spin')
+ spin_heads = sorted(spin_cand)
+ 
+--- a/dm/tools/nso_match.py	2026-12-19 00:44:46.937985004 +0000
++++ b/dm/tools/nso_match.py	2026-12-23 16:54:44.281013810 +0000
+@@ -16,6 +16,9 @@
+ from nso_code import fde_ranges
+ 
+ 
++TRAP_WORD, BRK = 0xe7ffdefe, 0xd4200000  # the word some compilers leave after a call that does not return, which Capstone cannot decode; brk #0
++
++
+ class MatchError(ValueError):
+     pass
+ 
+@@ -38,9 +41,11 @@
+ 
+ 
+ class Image:
+-    def __init__(self, image, text_end):
++    def __init__(self, image, text_end, traps=False):
++        """traps: read a function holding the trap word (TRAP_WORD) as Banana Native does, for MATCH_STUBS (locate_stub) alone. Every other rule keeps the reading it was
++        reviewed with (such a function is undecodable, never a match), so the rewrite of a game without MATCH_STUBS is the one the copy in rewriter_equiv makes"""
+         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+-        self.image, self.text_end = image, text_end
++        self.image, self.text_end, self.traps = image, text_end, traps
+         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); self.md.detail = True
+         self.bodies, self.fingerprints = {}, {}
+         try:
+@@ -59,9 +64,12 @@
+         if start in self.bodies: return self.bodies[start]
+         end = self.functions[start]
+         code = self.image[start:end]
+-        ins = list(self.md.disasm(code, start))
++        if len(code) % 4: raise MatchError(f'undecodable function at {start:#x}')
++        words = list(struct.unpack('<' + 'I' * (len(code) // 4), code))
++        # traps: decoded as brk so that the rest of the function can be read; the digest below still covers the word itself (as Banana Native does, so its fingerprints match here)
++        decode = struct.pack('<' + 'I' * len(words), *(BRK if w == TRAP_WORD else w for w in words)) if self.traps else code
++        ins = list(self.md.disasm(decode, start))
+         if len(ins) * 4 != len(code): raise MatchError(f'undecodable function at {start:#x}')
+-        words = list(struct.unpack('<' + 'I' * len(ins), code))
+         normalized, branches = words.copy(), []
+         for i, (w, op) in enumerate(zip(words, ins)):
+             branch = _relative(w)
+@@ -165,16 +173,20 @@
+         self.match_patch(rule)
+         return rule
+ 
+-    def match(self, rule):
+-        validate(rule)
++    def locate(self, size, fingerprints):
++        """The start of the one function of this size with one of these fingerprints; MatchError unless exactly one matches"""
+         matches = []
+         for start, end in self.functions.items():
+-            if end - start != rule['size']: continue
++            if end - start != size: continue
+             try: digest = self.fingerprint(start)
+             except MatchError: continue
+-            if digest in rule['fingerprints']: matches.append(start)
++            if digest in fingerprints: matches.append(start)
+         if len(matches) != 1: raise MatchError(f'{len(matches)} matching functions (need exactly one)')
+-        start, = matches
++        return matches[0]
++
++    def match(self, rule):
++        validate(rule)
++        start = self.locate(rule['size'], rule['fingerprints'])
+         cuts = []
+         for delta, old, new, reason in rule['cuts']:
+             off = start + delta
+@@ -225,6 +237,57 @@
+         if any(_pc_relative(w) for w, in struct.iter_unpack('<I', nb)): raise ValueError('replacement must not contain PC-relative instructions')
+ 
+ 
++def validate_function(rule):
++    """The function part of a rule: a name, its size and its fingerprints"""
++    if not rule['name'] or not isinstance(rule['size'], int) or rule['size'] <= 0 or rule['size'] % 4: raise ValueError('invalid function size/name')
++    if not isinstance(rule['fingerprints'], (list, tuple)) or not rule['fingerprints']: raise ValueError('missing function fingerprints')
++    for digest in rule['fingerprints']:
++        if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest): raise ValueError('invalid function fingerprint')
++
++
++def validate_stub(rule):
++    """A matched stub rule (patch_nso.py MATCH_STUBS, as Banana Native has it): {name, size, fingerprints, stub[, others]}, stub(ctx) writing its sites at ctx.base + offsets
++    inside the function; others = {label: {size, fingerprints}} names more functions the stub patches or depends on, each found the same way (ctx.others[label], None when not
++    exactly one matches). Banana's anchored form ({name, calls, find, stub, reviewed}) is not supported here: no profile of this fork uses it"""
++    if not {'name', 'size', 'fingerprints', 'stub'} <= set(rule) <= {'name', 'size', 'fingerprints', 'stub', 'others'}:
++        raise ValueError('a matched stub rule needs name, size, fingerprints and stub (and may name others)')
++    validate_function(rule)
++    if not callable(rule['stub']): raise ValueError("a matched stub rule's stub must be a function of the context")
++    if not isinstance(rule.get('others', {}), dict): raise ValueError("a matched stub rule's others are {label: {size, fingerprints}}")
++    for label, fn in rule.get('others', {}).items():
++        if not isinstance(fn, dict) or set(fn) != {'size', 'fingerprints'}: raise ValueError(f'another function of a matched stub rule ({label}) needs size and fingerprints')
++        validate_function(dict(fn, name=label))
++
++
++def locate_stub(image, text_end, rules, report=print):
++    """(rule, function start, others) of the one matched stub rule that matches, or None with a red line. Rules are one patch's reviewed implementations (one name): exactly one
++    must match. others maps each of the rule's other functions to its start, or to None with a red line when not exactly one matches: the stub leaves that part out"""
++    if not rules: return None
++    for rule in rules: validate_stub(rule)
++    names = {rule['name'] for rule in rules}
++    if len(names) != 1: raise ValueError(f'a module has one matched stub: rules named {sorted(names)}')
++    name, = names
++    try: module = Image(image, text_end, traps=True)
++    except MatchError as e:
++        report(f'[RED] stub {name!r} skipped: {e}'); return None
++    found, misses = [], []
++    for i, rule in enumerate(rules, 1):
++        try: found.append((i, rule, module.locate(rule['size'], rule['fingerprints'])))
++        except MatchError as e: misses.append(str(e))
++    if len(found) != 1:
++        report(f'[RED] stub {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
++        return None
++    (i, rule, start), = found
++    report(f'stub {name!r}: matched the function at {start:#x}' + (f' (implementation {i} of {len(rules)})' if len(rules) > 1 else ''))
++    others = {}
++    for label, fn in rule.get('others', {}).items():
++        try:
++            others[label] = module.locate(fn['size'], fn['fingerprints']); report(f'stub {name!r}: {label} at {others[label]:#x}')
++        except MatchError as e:
++            others[label] = None; report(f'[RED] stub {name!r}: {label} left out: {e}')
++    return rule, start, others
++
++
+ def resolve(image, text_end, rules, report=print, outcomes=None, red=True):
+     """Return verified cuts without mutating the image; refuse missing/ambiguous rules. outcomes, a list, gets (patch name, cut offsets or None, why) for each patch.
+     red=False logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need)"""
+@@ -667,7 +730,7 @@
+ 
+ 
+ _LOADS = []
+-PATCH_KINDS = ('CUTS', 'OBS', 'FRAME_STEP', 'CAPABILITIES', 'VARIANT_CUTS', 'MATCH_CUTS', 'BINDING')   # what a patch file may define
++PATCH_KINDS = ('CUTS', 'OBS', 'FRAME_STEP', 'CAPABILITIES', 'VARIANT_CUTS', 'MATCH_CUTS', 'MATCH_STUBS', 'BINDING')   # what a patch file may define
+ 
+ 
+ def registered_cuts(build_id):
+--- a/dm/tools/nso_asm.py	2026-12-19 00:44:46.937985004 +0000
++++ b/dm/tools/nso_asm.py	2026-12-23 16:54:44.281013810 +0000
+@@ -3,6 +3,10 @@
+ def B(frm, to):
+     off = to - frm; assert -(1 << 27) <= off < (1 << 27) and off % 4 == 0
+     return 0x14000000 | ((off >> 2) & 0x3FFFFFF)
++def BL(frm, to): return B(frm, to) | 0x80000000
++def CBNZW(t, frm, to):   # cbnz wt, to
++    off = to - frm; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
++    return 0x35000000 | (((off >> 2) & 0x7FFFF) << 5) | t
+ def STP(t, t2, n, off): return 0xA9000000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
+ def LDP(t, t2, n, off): return 0xA9400000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
+ def STP_PRE(t, t2, n, off): return 0xA9800000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
+--- a/dm/tools/nso_syms.py	2026-12-19 00:44:46.937985004 +0000
++++ b/dm/tools/nso_syms.py	2026-12-23 16:54:44.281013810 +0000
+@@ -17,6 +17,7 @@
+         t, v = struct.unpack_from('<qQ', img, dyn + i * 16)
+         if t == 0: break
+         tags.setdefault(t, v)
++    if 6 not in tags: return dynsyms32(img, dyn)
+     symtab, strtab = tags[6], tags[5]
+     n = struct.unpack_from('<I', img, tags[4] + 4)[0] if 4 in tags else (strtab - symtab) // 24
+     out = []
+@@ -26,6 +27,21 @@
+         if s: out.append((s, shndx != 0, info >> 4))
+     return out
+ 
++def dynsyms32(img, dyn):   # dynsyms of a 32-bit (AArch32) module: Elf32's dynamic table (8-byte entries) and symbols (16 bytes, the binding at +12)
++    tags = {}
++    for i in range(4096):
++        t, v = struct.unpack_from('<II', img, dyn + i * 8)
++        if t == 0: break
++        tags.setdefault(t, v)
++    symtab, strtab = tags[6], tags[5]
++    n = struct.unpack_from('<I', img, tags[4] + 4)[0] if 4 in tags else (strtab - symtab) // 16
++    out = []
++    for i in range(1, n):
++        name, value, size, info, other, shndx = struct.unpack_from('<IIIBBH', img, symtab + i * 16)
++        s = bytes(img[strtab + name:img.index(b'\0', strtab + name)]).decode('latin1')
++        if s: out.append((s, shndx != 0, info >> 4))
++    return out
++
+ def defined(img):   # {name: (offset, size)} of the module's defined dynamic symbols; {} without a symbol table it can read (New Super Mario Bros. U Deluxe's sdk: a 32-bit module, whose dynamic table has 8-byte entries)
+     try:
+         mod0 = struct.unpack_from('<I', img, 4)[0]

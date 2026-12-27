@@ -1,0 +1,2515 @@
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index c211929..20b774d 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -2205,11 +2205,27 @@ NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w,
+     *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
+ NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) {
+     *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
+-// The record binds its own copy of the program and its keys (nvn_progsnap.h): the game may finalize the program and reuse its memory before the replay reads the record
++// The record binds a copy of the program and its keys (nvn_progsnap.h): the game may finalize the program and reuse its memory before the replay reads the record.
++// The copy is the host's, one per program serial (ps_bind), and the record is 16 bytes: a copy inside the record took the game's command memory, and DRAGON QUEST XI S's
++// pipeline command buffer, a fixed block whose memory callback asserts, ran out ("PSO CommandMemory OOM Event")
++static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER; static plat_ptrmap_t *g_ps; static prog_snap_chunk *g_ps_chunks; static unsigned g_ps_n;
++static const prog_t *ps_bind(const prog_t *g) {
++    if (!g || g->magic != PROG_MAGIC) return g;
++    uint8_t key[6][8]; uint8_t ok = pk_copy(g, key); const uint8_t (*kp)[8] = ok ? (const uint8_t (*)[8])key : NULL;
++    pthread_mutex_lock(&g_ps_mu);
++    if (!g_ps) g_ps = plat_ptrmap_create();
++    prog_snap_t *s = (prog_snap_t *)plat_ptrmap_get(g_ps, nvn_pk_id(g->serial)); unsigned n = 0;
++    if (!s || !nvn_prog_snap_same(s, g, kp, ok)) {
++        if ((s = nvn_prog_snap_new(&g_ps_chunks))) { nvn_prog_snap(s, g, kp, ok); plat_ptrmap_set(g_ps, nvn_pk_id(g->serial), s); n = ++g_ps_n; }
++    }
++    pthread_mutex_unlock(&g_ps_mu);
++    if (n && (n & (n - 1)) == 0 && n >= 4096) LOG("[nvn] program copies for BindProgram records: %u so far (%.1f MiB)", n, n * sizeof(prog_snap_t) / 1048576.0);
++    return s ? &s->p : g;
++}
+ NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
+-    p_bind_program *r = (p_bind_program *)rec(c, OP_BIND_PROGRAM, SNAP_OFF(p_bind_program) + sizeof(prog_snap_t));
+-    const prog_t *g = (const prog_t *)p; uint8_t key[6][8]; uint8_t ok = g && g->magic == PROG_MAGIC ? pk_copy(g, key) : 0;
+-    r->prog = nvn_prog_snap((prog_snap_t *)((uint8_t *)r + SNAP_OFF(p_bind_program)), g, ok ? (const uint8_t (*)[8])key : NULL, ok); r->stages = stages;
++    p_bind_program *r = REC(c, OP_BIND_PROGRAM, p_bind_program);
++    const prog_t *g = (const prog_t *)p;
++    r->prog = ps_bind(g); r->stages = stages;
+     if (g && r->prog == g) { static int red;
+         if (red++ < 4) LOG("[RED] BindProgram of an object that is no initialized program (magic %08x): recorded as is; the replay skips its draws while it is not one", g->magic); }
+ }
+diff --git a/dm/gfx/nvn/nvn_progsnap.h b/dm/gfx/nvn/nvn_progsnap.h
+index e88d9ec..029f3de 100644
+--- a/dm/gfx/nvn/nvn_progsnap.h
++++ b/dm/gfx/nvn/nvn_progsnap.h
+@@ -4,6 +4,8 @@
+ // heap reused their memory before the replay got there, so the replay read a nonsense stage list (a NULL control section, then one at 0x4000000003) and crashed
+ // hashing it (keys_hash). The record now holds its own copy, as records with textures do (hle_nvn.c tex_snap). Free of locks, so dm/host/tests/t_nvn_progsnap.c can check it
+ #pragma once
++#include <stdlib.h>
++#include <string.h>
+ #include "nvn_obj.h"
+ 
+ #define PROG_MAGIC MAGIC('P', 'R', 'O', 'G')        // nvnProgramInitialize
+@@ -26,6 +28,26 @@ static inline int nvn_prog_snap_key(const prog_t *p, unsigned st, uint8_t out[8]
+     if (!(s->ok >> st & 1)) return 0;
+     memcpy(out, s->key[st], 8); return 1;
+ }
++// The copy a BindProgram record names is the host's, not bytes of the record (nvn_record.c ps_bind): the record keeps the 16 bytes it had before the copy came. A game
++// sizes a command buffer for what NVN writes: DRAGON QUEST XI S (Unreal Engine 4.18) gives the command buffer it builds its pipelines in a fixed block and asserts
++// in its memory callback ("PSO CommandMemory OOM Event"), and with the copy in the record (192 bytes for 24) that block ran out before the title screen.
++// One copy per program serial, found again at the next bind of that serial; a serial is new at every SetShaders, so a copy changes only when the keys come later
++// (a program whose code was not placed at SetShaders) or the object is no longer what was copied: then the bind makes another, and records that name the old
++// one still read it. Copies are never freed: a record may be replayed long after its program's finalize (a command handle the game calls every frame).
++// nvn_prog_snap_same: whether the copy s is what a bind of p with these keys would make
++static inline int nvn_prog_snap_same(const prog_snap_t *s, const prog_t *p, const uint8_t (*key)[8], uint8_t ok) {
++    if (!key) ok = 0;
++    if (s->p.magic != PROG_SNAP_MAGIC || s->p.serial != p->serial || s->p.nstage != p->nstage || s->ok != ok || memcmp(s->p.sd, p->sd, sizeof p->sd)) return 0;
++    for (unsigned st = 0; st < 6; st++) if ((ok >> st & 1) && memcmp(s->key[st], key[st], 8)) return 0;
++    return 1;
++}
++// The copies' storage: chunks that are never moved or freed, so a record's pointer stays good. NULL when memory is out (the caller then binds the object itself)
++#define PROG_SNAP_CHUNK 256
++typedef struct prog_snap_chunk { struct prog_snap_chunk *next; unsigned n; prog_snap_t s[PROG_SNAP_CHUNK]; } prog_snap_chunk;
++static inline prog_snap_t *nvn_prog_snap_new(prog_snap_chunk **head) {
++    if (!*head || (*head)->n == PROG_SNAP_CHUNK) { prog_snap_chunk *c = calloc(1, sizeof *c); if (!c) return NULL; c->next = *head; *head = c; }
++    return &(*head)->s[(*head)->n++];
++}
+ // Whether the replay may read p's stages: an initialized program object or a record's copy. Anything else is memory the game finalized or reused
+ static inline int nvn_prog_is_program(const prog_t *p) { return p && (p->magic == PROG_MAGIC || p->magic == PROG_SNAP_MAGIC); }
+ // A queue's own copy of a record's program (vka_dstate.pown; vka_draw.c vka_state_op OP_BIND_PROGRAM). A record lives in the game's command memory, which the game
+diff --git a/dm/gfx/tools/shader_split.py b/dm/gfx/tools/shader_split.py
+index 1d26606..c86c9c4 100644
+--- a/dm/gfx/tools/shader_split.py
++++ b/dm/gfx/tools/shader_split.py
+@@ -3247,10 +3247,19 @@ def oodle_said():   # what the host wrote so far
+     _OODLE[1].seek(0)
+     return _OODLE[1].read().decode(errors='replace')
+ 
++def empty_block(comp):
++    """For a compressed block the decoder refused: why, when the block is empty in the file, else ''. A stream that starts with 16 zeros is none of these formats' (the
++    game's Oodle: "first byte is zero"), so the file has a hole there: it was copied or written in part. The words after the file's name are damaged()'s, which the
++    app's card looks for (PrepareText.DAMAGED; GitHub #2706: 390 packages of one container were called a format the app cannot unpack)"""
++    z = len(comp) - len(bytes(comp).lstrip(b'\0'))
++    if z < min(16, len(comp)) or not comp: return ''
++    return f'the game file is damaged: a compressed block of {len(comp)} bytes has no data (' + ('all of it' if z == len(comp) else f'its first {z} bytes') + ' zeros)'
++
+ def oodle_red(comp, n) -> NoReturn:
+     import ooz_split
+     said = oodle_said()[-3000:]
+     oodle_close()   # PEANUTS(upstream-candidate): restart a dead worker (e.g. unoodle guard page) so later files in the same job are not poisoned
++    if why := empty_block(comp): red(why)
+     who = f'the ooz worker ({ooz_split.name()}; not the game\'s own decoder)' if _OODLE_OOZ else 'the game\'s own decoder (run by the app\'s host)'   # PEANUTS: the message names the decoder that failed; the host runs on a phone as on a Mac
+     red(f'{who} failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + said)   # PEANUTS: who
+ 
+@@ -3292,9 +3301,11 @@ def trinity_shaders(path, rel, packs, out):
+                     if data is None:
+                         if gone: oodle_red(d[st:st + sz], n)
+                         import hashlib
++                        empty = empty_block(d[st:st + sz])
+                         said = [l for l in oodle_said().splitlines() if 'OODLE ERROR' in l or 'DM_OODLE_SERVE: request' in l][-2:]
+                         why = (f'{label}: the game\'s own decoder (run by the app\'s host) failed on a {sz} → {n} byte stream at {st:#x} of the file (sha256 {hashlib.sha256(d[st:st + sz]).hexdigest()[:16]})'
+                                + ''.join('; ' + l.strip() for l in said))
++                        if empty: why = f'{label}: {empty}, at {st:#x} of the file'
+                         first = first or why; lost += 1
+                         if lost <= 8: print(f'[RED] {why} (its shaders are left out)', flush=True)
+                         continue
+@@ -3753,6 +3764,22 @@ def hcps_shaders(d, base, label):
+ # PEANUTS end
+ 
+ 
++def hcps_slct_spans(d):
++    """SLCT byte ranges owned by HCPS containers in d, so scan_blob's standalone SLCT scan and bigant_shaders leave them alone."""
++    if b'HCPS' not in d: return ()
++    spans = []
++    for m in re.finditer(b'HCPS', d):
++        base = m.start()
++        if base + 72 > len(d) or struct.unpack_from('<I', d, base + 4)[0] not in (1000, 1010): continue
++        table, count = struct.unpack_from('<2I', d, base + 8)
++        so, sn, ko, kn, co, cn = struct.unpack_from('<6I', d, base + 24)
++        if not count or base + table + count * 8 > len(d): continue
++        if any(base + o + n > len(d) for o, n in ((so, sn), (ko, kn), (co, cn))): continue
++        s0 = struct.unpack_from('<I', d, base + table)[0]
++        if s0 + 72 <= sn and d[base + so + s0:base + so + s0 + 4] == b'SLCT': spans.append((base + so, base + so + sn))
++    return spans
++
++
+ def slct_shaders(d, base, label):
+     """A standalone SLCT has its control/code offsets relative to itself.
+     Monolith embeds this form in main, without an HCPS header. Present those
+@@ -4245,7 +4272,10 @@ def scan_blob(d, label, out, depth=0, left=None):
+         if left is None: left = [NEST * max(len(d), sum(len(p) for _, p in parts))] * 2
+         for nm, p in parts: scan_blob(p, f'{label}/{nm}', out, depth + 1, left)
+         return
+-    for m in re.finditer(b'SLCT\x03\x10\0\0', d): out.extend(slct_shaders(d, m.start(), label))
++    if b'SLCT\x03\x10\0\0' in d:
++        hcps_spans = hcps_slct_spans(d)
++        for m in re.finditer(b'SLCT\x03\x10\0\0', d):
++            if not any(a <= m.start() < b for a, b in hcps_spans): out.extend(slct_shaders(d, m.start(), label))
+     stored = len(d)   # what the member takes up in its archive
+     if d[:4] == b'Yaz0':
+         if left is not None:   # charged by its header before it is decoded
+@@ -4298,7 +4328,8 @@ def scan_blob(d, label, out, depth=0, left=None):
+     # Never in main, which has its own readers after this one (raw_shaders, glslc_shaders): in Xenoblade Chronicles: Definitive Edition's main it paired one more control section
+     # beside the six of its SLCT, the split's table then differed from the profile's and every phone build stopped (#1381)
+     # Never an Unreal pak: its shaders are read from the pak itself (uepak.py), and in Biomutant's update pak this reader paired one of 4,355 control sections and the split stopped
+-    if len(out) == had and not label.startswith('main') and not ue_pak_footer(d) and CTL_MAGIC in d and b'BNSH\0\0\0\0' not in d and b'\x91\x68\x86\x19' not in d: out.extend(bigant_shaders(d, label))
++    # Never a blob carrying HCPS containers (#2644): in Xenoblade DE's oj050007.wimdo it paired 1 of 56 HCPS control sections
++    if len(out) == had and not label.startswith('main') and not ue_pak_footer(d) and CTL_MAGIC in d and b'BNSH\0\0\0\0' not in d and b'\x91\x68\x86\x19' not in d and not hcps_slct_spans(d): out.extend(bigant_shaders(d, label))
+ 
+ def group(label):
+     """source group (second half of the package file name)"""
+diff --git a/dm/gfx/vk_android/lsfg/lsfg.h b/dm/gfx/vk_android/lsfg/lsfg.h
+index 5607d62..c8b146c 100644
+--- a/dm/gfx/vk_android/lsfg/lsfg.h
++++ b/dm/gfx/vk_android/lsfg/lsfg.h
+@@ -18,7 +18,6 @@ enum { LSFG_SH_MIPMAPS = 255, LSFG_SH_GENERATE = 256, LSFG_NATIVE_FP16_OFFSET =
+ typedef struct { uint32_t id, nwords; uint32_t *words; } lsfg_module;
+ typedef struct { int n; lsfg_module m[LSFG_NMODULES]; } lsfg_modules;
+ int lsfg_dll_load(const char *path, lsfg_modules *out);   // LSFG_OK: out holds the 25 modules, bindings renumbered (lsfg_modules_free)
+-int lsfg_dll_validate(const char *path);
+ void lsfg_modules_free(lsfg_modules *m);
+ const lsfg_module *lsfg_module_get(const lsfg_modules *m, uint32_t id);
+ const char *lsfg_status_name(int status);
+@@ -27,15 +26,14 @@ const char *lsfg_status_name(int status);
+ typedef struct {
+     double last_frame, stable_until, probe_until, next_probe, deficit_since;   // seconds (CLOCK_MONOTONIC); 0 = unset
+     float smoothed_interval, output_credit, probe_base_rate, unloaded_base_rate;
+-    size_t issued, probe_previous_limit, limit; uint32_t probe_failures, burst_streak;   // PEANUTS(upstream-candidate): sustained rate recovery across burst filter
++    size_t issued, probe_previous_limit, limit; uint32_t probe_failures, burst_streak;   // sustained rate recovery across burst filter
+     double below_since;   // decoupled: since when the base has been under min_base while generating (0 = not)
+     float min_base;   // set by the caller with decoupled: the floor (DM_LSFG_MIN_FPS, default 30; 0 = none)
+     int decoupled;   // set by the caller: the game's speed follows its measured rate (the host's frame limiter), so a slower base does not slow the game down
+ } lsfg_pacer;
+ typedef struct { size_t generations; int warm; } lsfg_plan;
+-// multiplier 2..4 (images per game frame with target_rate 0), target_rate 0 or the output rate to hold (the multiplier then follows it)
+-lsfg_plan lsfg_pacer_plan(lsfg_pacer *p, size_t capacity, int multiplier, int target_rate, double now);
+-// PEANUTS(upstream-candidate): sample_interval > 0 overrides a longer wall-clock interval for smoothed_interval when display/FIFO backpressure throttled arrival
++// multiplier 2..4 (images per game frame with target_rate 0), target_rate 0 or the output rate to hold (the multiplier then follows it).
++// sample_interval > 0 overrides a longer wall-clock interval for smoothed_interval when display/FIFO backpressure throttled arrival
+ lsfg_plan lsfg_pacer_plan_paced(lsfg_pacer *p, size_t capacity, int multiplier, int target_rate, double now, float sample_interval);
+ void lsfg_pacer_reset(lsfg_pacer *p);
+ 
+diff --git a/dm/gfx/vk_android/lsfg/lsfg_chain.c b/dm/gfx/vk_android/lsfg/lsfg_chain.c
+index 2fb4a22..f0b0565 100644
+--- a/dm/gfx/vk_android/lsfg/lsfg_chain.c
++++ b/dm/gfx/vk_android/lsfg/lsfg_chain.c
+@@ -10,7 +10,6 @@
+ // descriptor sets and pass order are Eden's. Differences: every chain image is put in GENERAL layout once when the chain is made, so the barriers between passes are
+ // global memory barriers (Eden's per-image barriers keep the layout GENERAL as well); the pipelines of one pass are made once and shared by the levels that run it; the
+ // outputs are the frame generation's own images (vka_framegen.c) instead of the swapchain frames, and their descriptor sets are written when the chain is made
+-#if defined(__ANDROID__)
+ #include "../vka.h"
+ #include "lsfg.h"
+ #include <stdlib.h>
+@@ -453,4 +452,3 @@ void lsfg_chain_generate(lsfg_chain *c, VkCommandBuffer cb, uint64_t count, size
+     cbar(cb);
+     run(cb, &c->gen_pass, c->gen_sets[slot][gen][count % 2], groups(c->out_ext.width, 4), groups(c->out_ext.height, 4));
+ }
+-#endif
+diff --git a/dm/gfx/vk_android/lsfg/lsfg_dll.c b/dm/gfx/vk_android/lsfg/lsfg_dll.c
+index 66dd01d..d665ab3 100644
+--- a/dm/gfx/vk_android/lsfg/lsfg_dll.c
++++ b/dm/gfx/vk_android/lsfg/lsfg_dll.c
+@@ -175,15 +175,6 @@ int lsfg_dll_load(const char *path, lsfg_modules *out) {
+     return r;
+ }
+ 
+-int lsfg_dll_validate(const char *path) {
+-    uint8_t *b; size_t n; int r = read_file(path, &b, &n);
+-    if (r) return r;
+-    img_t im = {b, n}; static res_t res[4096]; int nres;
+-    r = parse(&im, res, &nres);
+-    free(b);
+-    return r;
+-}
+-
+ void lsfg_modules_free(lsfg_modules *m) { for (int i = 0; i < m->n; i++) free(m->m[i].words); memset(m, 0, sizeof *m); }
+ 
+ const lsfg_module *lsfg_module_get(const lsfg_modules *m, uint32_t id) { for (int i = 0; i < m->n; i++) if (m->m[i].id == id) return &m->m[i]; return NULL; }
+diff --git a/dm/gfx/vk_android/lsfg/lsfg_pacer.c b/dm/gfx/vk_android/lsfg/lsfg_pacer.c
+index 968e35c..5f515a4 100644
+--- a/dm/gfx/vk_android/lsfg/lsfg_pacer.c
++++ b/dm/gfx/vk_android/lsfg/lsfg_pacer.c
+@@ -86,7 +86,7 @@ static void update_limit(lsfg_pacer *p, double now, float base_rate, float targe
+     p->probe_until = now + PROBE_DURATION; p->deficit_since = 0; p->output_credit = 0;
+ }
+ 
+-// PEANUTS(upstream-candidate): accept sample_interval override when display/FIFO backpressure throttles arrival
++// accept sample_interval override when display/FIFO backpressure throttles arrival
+ lsfg_plan lsfg_pacer_plan_paced(lsfg_pacer *p, size_t capacity, int multiplier, int target_rate, double now, float sample_interval) {
+     lsfg_plan none = {0, 0};
+     if (multiplier < 2) multiplier = 2;
+@@ -96,7 +96,7 @@ lsfg_plan lsfg_pacer_plan_paced(lsfg_pacer *p, size_t capacity, int multiplier,
+     if (!ceiling) { lsfg_pacer_reset(p); return none; }
+     size_t previous_generations = p->issued; p->issued = 0;
+     if (!p->last_frame) { p->last_frame = now; return none; }
+-    float raw_interval = (float)(now - p->last_frame);   // PEANUTS(upstream-candidate): wall-clock arrival vs paced sample_interval
++    float raw_interval = (float)(now - p->last_frame);   // wall-clock arrival vs paced sample_interval
+     p->last_frame = now;
+     if (raw_interval <= 0) { stabilize(p, now); return none; }
+     float target = (float)target_rate;
+@@ -104,7 +104,7 @@ lsfg_plan lsfg_pacer_plan_paced(lsfg_pacer *p, size_t capacity, int multiplier,
+     if (p->smoothed_interval > 0) {
+         float burst = BURST_CADENCE_RATIO / p->smoothed_interval;
+         if (target > 0 && target * BURST_TARGET_RATIO > burst) burst = target * BURST_TARGET_RATIO;
+-        // PEANUTS(upstream-candidate): reject short drained-queue bursts (< 5 frames) while allowing sustained rate recoveries, clamped to the burst bound
++        // reject short drained-queue bursts (< 5 frames) while allowing sustained rate recoveries, clamped to the burst bound
+         if (1.0f / raw_interval > burst) {
+             if (++p->burst_streak < 5) { defer_evaluations(p, raw_interval); p->output_credit = 0; return none; }
+             min_interval = 1.0f / burst;
+@@ -140,8 +140,3 @@ lsfg_plan lsfg_pacer_plan_paced(lsfg_pacer *p, size_t capacity, int multiplier,
+     p->issued = generations;
+     return (lsfg_plan){generations, 1};
+ }
+-
+-// PEANUTS(upstream-candidate): preserve existing signature for callers without backpressure sensing
+-lsfg_plan lsfg_pacer_plan(lsfg_pacer *p, size_t capacity, int multiplier, int target_rate, double now) {
+-    return lsfg_pacer_plan_paced(p, capacity, multiplier, target_rate, now, 0.0f);
+-}
+diff --git a/dm/gfx/vk_android/vk_android.h b/dm/gfx/vk_android/vk_android.h
+index a7b26e9..1c690a4 100644
+--- a/dm/gfx/vk_android/vk_android.h
++++ b/dm/gfx/vk_android/vk_android.h
+@@ -33,6 +33,8 @@ __attribute__((visibility("default"))) int nxhost_fps(float *out, int n);
+ // resolution in % of the game's (0 = auto: 100 %), taken from the next frame. The status: 0 off, 1 generating, 2 on and not generating, -1 unavailable; buf gets the reason
+ __attribute__((visibility("default"))) void nxhost_framegen_set(int on, int multiplier, int target_rate, int flow_pct);
+ __attribute__((visibility("default"))) int nxhost_framegen_status(char *buf, int n);
++__attribute__((visibility("default"))) const char *nxhost_framegen_backend(void);
++__attribute__((visibility("default"))) void nxhost_framegen_backend_set(const char *name);
+ __attribute__((visibility("default"))) int nxhost_framegen_enabled(void);   // PEANUTS: requested state, independent of rendering warm-up
+ // Where the letterboxed picture sits in the window's free space, never scaled or cropped: x 0 = left, 1 = right; y 0 = top, 1 = bottom (as the user sees it); 0.5 = centred,
+ // the default. Taken from the next present; values outside 0..1 are clamped
+diff --git a/dm/gfx/vk_android/vka.h b/dm/gfx/vk_android/vka.h
+index d862069..5674c2c 100644
+--- a/dm/gfx/vk_android/vka.h
++++ b/dm/gfx/vk_android/vka.h
+@@ -817,6 +817,6 @@ void vka_fps_fg(int state, int mult);
+ // and the output period for the window's frame rate (0 = frame generation off). Present thread only
+ enum { VKA_FG_MAX = 3 };
+ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence, int format,
+-                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period);   // PEANUTS(upstream-candidate): acq_s, game_wait_s
++                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period, uint64_t *wait_ns);   // PEANUTS(upstream-candidate): acq_s, game_wait_s
+ uint64_t vka_refresh_ns(void);   // vka_present.c: the panel's refresh period in ns from display timing, 0 when not known (present thread)
+ #include "vka_tf.h"   // PEANUTS: NVN transform feedback (vka_tf.c)
+diff --git a/dm/gfx/vk_android/vka_exec.c b/dm/gfx/vk_android/vka_exec.c
+index 4d60fb1..3150098 100644
+--- a/dm/gfx/vk_android/vka_exec.c
++++ b/dm/gfx/vk_android/vka_exec.c
+@@ -758,6 +758,7 @@ enum { NCARRY = 64 };
+ static carry_t g_carry[NCARRY]; static int g_ncarry;
+ static pop *carry_take(uint64_t fence, uint64_t signal, pop *ops, int *n) {
+     if (!signal) {
++        if (!*n) return NULL;   // An empty batch would stay in g_carry when a covering signal finds no effects to collect.
+         // A counter report's segment timestamp (kind 2, v: its query in the slot's range, q0: the slot's use) is read when the effects run, which can be after the slot is
+         // reused (it waits for its own fence, not the timeline): sh_save keeps the slot's results at its reuse. (Before 2026-11-12 such a report took the completion time, the
+         // same for every report carried to one signal: a game reading the GPU time between two of them read 0 ms, Ocarina of Time's dynamic resolution with the GPU waits on)
+diff --git a/dm/gfx/vk_android/vka_fg_backend.h b/dm/gfx/vk_android/vka_fg_backend.h
+new file mode 100644
+index 0000000..a763c99
+--- /dev/null
++++ b/dm/gfx/vk_android/vka_fg_backend.h
+@@ -0,0 +1,85 @@
++// Frame generation backends (vka_framegen.c): what makes the generated frames between two game frames. vka_framegen.c keeps everything they share (settings, the
++// window texture's copy, pacing, command-buffer slots, the submit, the outputs the present shows) and asks a backend only to load, to be made for a size, for the
++// image a game frame is copied into, to record the generated frames, and to be freed. LSFG (Lossless Scaling's, lsfg/, needs the player's Lossless.dll) is one.
++// The pure part (no Vulkan) is tested by engine/host/tests/t_android_fgbackend.c.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum { VKA_FG_LSFG, VKA_FG_ZEROFG, VKA_FG_NBACKENDS };
++enum { VKA_FG_ASK_AUTO, VKA_FG_ASK_LSFG, VKA_FG_ASK_ZEROFG, VKA_FG_ASK_UNKNOWN };
++
++// DM_FG_BACKEND: lsfg, zerofg, or auto (unset or empty: auto). Any other value is unknown and treated as auto (the caller says so in the log)
++static inline int vka_fg_backend_ask(const char *e) {
++    if (!e || !*e || !strcmp(e, "auto")) return VKA_FG_ASK_AUTO;
++    if (!strcmp(e, "lsfg")) return VKA_FG_ASK_LSFG;
++    if (!strcmp(e, "zerofg")) return VKA_FG_ASK_ZEROFG;
++    return VKA_FG_ASK_UNKNOWN;
++}
++
++// The backends to try, in order, into order[]; the first one that loads runs. built[b]: backend b is in this build. auto: LSFG first (it runs only when the
++// player's Lossless.dll loads), then ZeroFG. A backend asked for by name is the only one tried, so a player who asks for LSFG never gets ZeroFG behind their back.
++// Returns how many (0: nothing asked for is in this build)
++static inline int vka_fg_backend_order(int ask, const int built[VKA_FG_NBACKENDS], int order[VKA_FG_NBACKENDS]) {
++    int n = 0;
++    if (ask == VKA_FG_ASK_LSFG) { if (built[VKA_FG_LSFG]) order[n++] = VKA_FG_LSFG; return n; }
++    if (ask == VKA_FG_ASK_ZEROFG) { if (built[VKA_FG_ZEROFG]) order[n++] = VKA_FG_ZEROFG; return n; }
++    if (built[VKA_FG_LSFG]) order[n++] = VKA_FG_LSFG;
++    if (built[VKA_FG_ZEROFG]) order[n++] = VKA_FG_ZEROFG;
++    return n;
++}
++
++static inline const char *vka_fg_backend_name(int b) { return b == VKA_FG_LSFG ? "lsfg" : b == VKA_FG_ZEROFG ? "zerofg" : "none"; }
++static inline const char *vka_fg_ask_name(int ask) { return ask == VKA_FG_ASK_LSFG ? "lsfg" : ask == VKA_FG_ASK_ZEROFG ? "zerofg" : "auto"; }
++
++// The backend's state (vka_framegen.c F.state: 0 not tried, 1 ready, -1 unavailable) once frame generation is switched off: a failure is forgotten, so the next
++// on picks again (the player may have fixed what failed, or chosen another generator); a ready backend stays loaded
++static inline int vka_fg_state_when_off(int state) { return state < 0 ? 0 : state; }
++
++// A choice made while the game runs (the in-game panel: nxhost_framegen_backend_set): live is the ask it set (-1: none since the start), cur the ask the running
++// backend was picked with (-1: none picked yet). 1 when the running backend must be dropped and picked again with live; an unknown live value never switches
++static inline int vka_fg_backend_switch(int live, int cur) {
++    if (live < 0 || live == VKA_FG_ASK_UNKNOWN || cur < 0) return 0;
++    return live != cur;
++}
++
++// ZeroFG (third_party/zerofg) allows 1 to 8 frame contexts. Its 1.3 engine has one algorithm context whatever the index (src/zerofg.cc, context_count = 1)
++// and ignores the index it is given: each record takes the next copy of the descriptor sets it writes, round robin over frame_context_count copies
++// (src/df/df_context.cc, slot_ = (slot_ + 1) % frame_contexts_). So the count must cover every record that can still be in flight: vka_framegen.c waits for a
++// slot's fence before reusing it, so at most VKA_FG_ZFG_SLOTS slots x VKA_FG_ZFG_GENS generated frames = 6 records. vka_fg_zfg_context still passes a distinct
++// index per record (slot * VKA_FG_ZFG_GENS + g), which INTEGRATION.md asks for and an engine that honours the index would need
++enum { VKA_FG_ZFG_SLOTS = 2, VKA_FG_ZFG_GENS = 3, VKA_FG_ZFG_CONTEXTS = VKA_FG_ZFG_SLOTS * VKA_FG_ZFG_GENS, VKA_FG_ZFG_MAX_CONTEXTS = 8 };
++static inline uint32_t vka_fg_zfg_context(unsigned slot, size_t g) { return (uint32_t)slot * VKA_FG_ZFG_GENS + (uint32_t)g; }
++// generated frame g of ng sits at (g + 1) / (ng + 1) between the two game frames: 0.5 at x2, 1/3 and 2/3 at x3, 0.25, 0.5 and 0.75 at x4
++static inline float vka_fg_zfg_phase(size_t g, size_t ng) { return (float)(g + 1) / (float)(ng + 1); }
++// game frame count lives in ring image count & 1 with sequence count + 1: strictly increasing and never 0 (0 tells ZeroFG "unknown", a full record every time), so
++// the pair (count - 1, count) starts where the last pair ended and ZeroFG reuses its work
++static inline unsigned vka_fg_zfg_ring(uint64_t count) { return (unsigned)(count & 1); }
++static inline uint64_t vka_fg_zfg_sequence(uint64_t count) { return count + 1; }
++// The device's effective Vulkan version, which ZeroFG checks against its floor (1.3): the lower of the version the replay's instance asks for (vka_dev.c: 1.4 when
++// the loader has it, else 1.3) and the physical device's
++static inline uint32_t vka_fg_effective_api(uint32_t instance_version, uint32_t device_version) {
++    const uint32_t v13 = (1u << 22) | (3u << 12), v14 = (1u << 22) | (4u << 12);   // VK_API_VERSION_1_3, VK_API_VERSION_1_4
++    uint32_t app = instance_version >= v14 ? v14 : v13;
++    return app < device_version ? app : device_version;
++}
++
++#if defined(VK_VERSION_1_0) && defined(NX_LSFG)   // (after vka.h)
++#include "lsfg/lsfg.h"   // LSFG_MAX_GENERATIONS (the outputs), lsfg_dbg_img
++// One backend. vka_framegen.c makes the outputs (RGBA8 storage images the present shows, LSFG_MAX_GENERATIONS of them) and calls it on the present thread
++typedef struct {
++    const char *name;   // "lsfg", "zerofg": the log and the status line
++    int slots;          // command-buffer slots it allows in flight (at most vka_framegen.c's NFG)
++    int uses_flow;      // DM_LSFG_FLOW changes what it makes (a change rebuilds it)
++    int (*load)(char *why, int n);   // once: the device check (and Lossless.dll for LSFG). 0 = it cannot run here, why says it
++    int (*build)(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENERATIONS], VkImageView views[LSFG_MAX_GENERATIONS]);   // made for frames of e
++    void (*begin)(VkCommandBuffer cb);   // first in each frame's command buffer, before the copy into input (may be NULL)
++    VkImage (*input)(uint64_t count);   // the image (GENERAL layout) game frame count is copied into
++    // after that copy, in cb: up to ng generated frames between game frames count - 1 and count into outs[0..ng); returns how many it recorded. slot: the
++    // command-buffer slot (0..slots), whose previous submission is complete
++    size_t (*record)(VkCommandBuffer cb, unsigned slot, uint64_t count, int warm, size_t ng);
++    void (*free)(void);   // the GPU is done with it (vka_queue_idle); also after a failed build
++    int (*debug_images)(lsfg_dbg_img *out, int max);   // DM_LSFG_DUMP's extra images, or NULL
++} vka_fg_backend;
++#endif
+diff --git a/dm/gfx/vk_android/vka_fg_pace.h b/dm/gfx/vk_android/vka_fg_pace.h
+index 7207036..518d781 100644
+--- a/dm/gfx/vk_android/vka_fg_pace.h
++++ b/dm/gfx/vk_android/vka_fg_pace.h
+@@ -1,4 +1,4 @@
+-// PEANUTS(upstream-candidate): pure-C frame-generation pacing math (used by vka_framegen.c and tested by dm/host/tests/t_android_fgpace.c).
++// pure-C frame-generation pacing math (used by vka_framegen.c and tested by engine/host/tests/t_android_fgpace.c).
+ // Breaks the positive feedback loop between lsfg_pacer's smoothed_interval, VK_GOOGLE_display_timing hold,
+ // and FIFO swapchain backpressure: when vkAcquireNextImageKHR blocks while the present thread spent no time
+ // waiting for the game (neither in the present queue nor on the game's GPU fence), the measured arrival interval
+@@ -61,3 +61,11 @@ static inline vka_fg_pace_out vka_fg_pace_step(lsfg_pacer *pacer, uint64_t *coun
+     }
+     return o;
+ }
++
++// A fence wait in steps that stops once the GPU is hung (vka_framegen.c, as vka_present.c present_one's loop): a hung GPU on these drivers may never signal the fence
++// nor report a lost device. wait(arg) is one step (vkWaitForFences with a 100 ms timeout); the result is its last one, `timeout` when the wait gave up on a hang
++static inline int vka_fg_wait_bounded(int (*wait)(void *), int (*hung)(void), void *arg, int timeout) {
++    int r;
++    while ((r = wait(arg)) == timeout && !hung()) {}
++    return r;
++}
+diff --git a/dm/gfx/vk_android/vka_fg_zerofg.c b/dm/gfx/vk_android/vka_fg_zerofg.c
+new file mode 100644
+index 0000000..0bdb657
+--- /dev/null
++++ b/dm/gfx/vk_android/vka_fg_zerofg.c
+@@ -0,0 +1,103 @@
++// ZeroFG as a frame generation backend (vka_fg_backend.h): no Lossless.dll, ZeroFG ships its own shaders. Built when CMake has NX_ZEROFG; it rides on the LSFG path's
++// pacing, so it needs NX_LSFG too. ZeroFG only records into the command buffer it is given (zerofg/zerofg_c.h): vka_framegen.c keeps the copy, slots, submit and present.
++#include "vka.h"
++#include <stdio.h>
++#if defined(NX_LSFG) && defined(NX_ZEROFG)
++#include "vka_fg_backend.h"
++#include "zerofg/zerofg_c.h"   // ZeroFG (Apache-2.0 OR GPL-2.0-or-later)
++
++vka_img *vka_fg_image_new(VkExtent2D e, int i, VkImageView *view);   // vka_framegen.c: an RGBA8 storage image as the outputs are
++
++// command buffer slots with ZeroFG: each phase of a pair needs its own frame context, and ZeroFG allows 8 (VKA_FG_ZFG_SLOTS 2 x 3 generated frames = 6). One slot was
++// always enough in the x2, x3 and x4 runs of #3048
++enum { ZFG_SLOTS = VKA_FG_ZFG_SLOTS };
++_Static_assert(VKA_FG_ZFG_GENS == LSFG_MAX_GENERATIONS && VKA_FG_ZFG_CONTEXTS <= VKA_FG_ZFG_MAX_CONTEXTS, "ZeroFG frame contexts");
++static struct {
++    zfg *zfg; vka_img *zin[2]; VkImageView zin_view[2]; int zinit;   // ZeroFG's engine, the ring of the last two game frames (frame c in zin[c & 1]), and whether the images have their first layout
++    vka_img *out[LSFG_MAX_GENERATIONS]; VkImageView out_view[LSFG_MAX_GENERATIONS]; VkExtent2D ext;
++} Z;
++
++// What the logical device has enabled: vka_dev.c enables every feature the GPU reports, so these are the GPU's. api: the effective version (the instance's and the
++// device's lower, not the device's alone); the subgroup properties feed ZeroFG's subgroup fast paths (zeros turned them off)
++static struct { int sync2, extfmt, f16; uint32_t api, sg_size, sg_min, sg_max, sg_stages, sg_ops; } ZC;
++static int zfg_load(char *why, int n) {
++    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
++    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
++    vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
++    VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
++    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p13};
++    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11};
++    vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
++    uint32_t inst = VK_API_VERSION_1_0; if (vk.vkEnumerateInstanceVersion) vk.vkEnumerateInstanceVersion(&inst);
++    ZC.api = vka_fg_effective_api(inst, V.props.apiVersion);
++    ZC.sync2 = f13.synchronization2; ZC.extfmt = f2.features.shaderStorageImageExtendedFormats; ZC.f16 = f12.shaderFloat16;
++    ZC.sg_size = p11.subgroupSize; ZC.sg_stages = p11.subgroupSupportedStages; ZC.sg_ops = p11.subgroupSupportedOperations;
++    ZC.sg_min = f13.subgroupSizeControl ? p13.minSubgroupSize : p11.subgroupSize; ZC.sg_max = f13.subgroupSizeControl ? p13.maxSubgroupSize : p11.subgroupSize;
++    const char *miss = ZC.api < VK_API_VERSION_1_3 ? "Vulkan 1.3" : !ZC.sync2 ? "synchronization2" : !ZC.extfmt ? "shaderStorageImageExtendedFormats" : NULL;
++    if (miss) { snprintf(why, (size_t)n, "the GPU lacks %s (ZeroFG)", miss); return 0; }
++    VLOG("frame generation: ZeroFG on Vulkan %u.%u, subgroups %u (%u..%u), operations %#x, float16 %d", VK_API_VERSION_MAJOR(ZC.api), VK_API_VERSION_MINOR(ZC.api),
++         ZC.sg_size, ZC.sg_min, ZC.sg_max, ZC.sg_ops, ZC.f16);
++    return 1;
++}
++
++static void zfg_free(void) {
++    if (Z.zfg) { zfg_destroy(Z.zfg); Z.zfg = NULL; }
++    for (int i = 0; i < 2; i++) {
++        if (Z.zin_view[i]) vk.vkDestroyImageView(V.dev, Z.zin_view[i], NULL);
++        Z.zin_view[i] = VK_NULL_HANDLE;
++        if (Z.zin[i]) vka_tex_drop(Z.zin[i]);
++        Z.zin[i] = NULL;
++    }
++    Z.zinit = 0;
++}
++
++static int zfg_build(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENERATIONS], VkImageView views[LSFG_MAX_GENERATIONS]) {
++    (void)flow;
++    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) { Z.out[i] = outs[i]; Z.out_view[i] = views[i]; }
++    for (int i = 0; i < 2; i++) if (!(Z.zin[i] = vka_fg_image_new(e, LSFG_MAX_GENERATIONS + i, &Z.zin_view[i]))) { zfg_free(); return 0; }
++    zfg_config c = {.instance = V.inst, .physical_device = V.pd, .device = V.dev, .get_instance_proc_addr = vk.vkGetInstanceProcAddr, .api_version = ZC.api,
++                    .synchronization2 = ZC.sync2, .extended_formats = ZC.extfmt, .shader_float16 = ZC.f16, .frame_contexts = VKA_FG_ZFG_CONTEXTS,
++                    .subgroup_size = ZC.sg_size, .subgroup_min_size = ZC.sg_min, .subgroup_max_size = ZC.sg_max, .subgroup_stages = ZC.sg_stages, .subgroup_operations = ZC.sg_ops,
++                    .economy = 1};   // ReallyZero: the economy engine, for the Adreno 740 class (ZeroFG's own numbers are from an Adreno 840)
++    int st = 0; uint64_t t0 = now_ns();
++    Z.zfg = zfg_create(&c, &st);
++    if (!Z.zfg) { VRED("frame generation: ZeroFG could not be made (status %d)", st); zfg_free(); return 0; }
++    st = zfg_resize(Z.zfg, e.width, e.height, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM);
++    if (st) { VRED("frame generation: ZeroFG could not be sized %ux%u (status %d)", e.width, e.height, st); zfg_free(); return 0; }
++    Z.ext = e;
++    VLOG("frame generation: ZeroFG for %ux%u made in %.1f ms", e.width, e.height, (now_ns() - t0) / 1e6);
++    return 1;
++}
++
++static VkImage zfg_input(uint64_t count) { return Z.zin[vka_fg_zfg_ring(count)]->img; }
++
++static size_t zfg_record(VkCommandBuffer cb, unsigned k, uint64_t count, int warm, size_t ng) {
++    (void)warm;
++    VkExtent2D e = Z.ext;
++    vka_barrier(cb);   // the copy into the ring, before ZeroFG samples it
++    // Frame c is in zin[c & 1] with sequence c + 1 (strictly increasing, never 0), so the pair (c - 1, c) continues the last one. Each phase has its own context: slot * 3 + g
++    unsigned rp = vka_fg_zfg_ring(count + 1), rc = vka_fg_zfg_ring(count);   // (count + 1) & 1 is (count - 1) & 1: the previous game frame
++    zfg_image prev = {Z.zin[rp]->img, Z.zin_view[rp], VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, e.width, e.height, Z.zin[0]->usage, vka_fg_zfg_sequence(count - 1)};
++    zfg_image cur = {Z.zin[rc]->img, Z.zin_view[rc], VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, e.width, e.height, Z.zin[0]->usage, vka_fg_zfg_sequence(count)};
++    int bad = 0;
++    for (size_t g = 0; g < ng; g++) {
++        zfg_image out = {Z.out[g]->img, Z.out_view[g], VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, e.width, e.height, Z.out[g]->usage, 0};
++        int zr = zfg_interpolate(Z.zfg, cb, vka_fg_zfg_context(k, g), &prev, &cur, vka_fg_zfg_phase(g, ng), &out);
++        if (zr) { bad = zr; break; }
++    }
++    if (bad) { VRED_ONCE("frame generation: ZeroFG failed to record (status %d): not generating", bad); ng = 0; }
++    return ng;
++}
++
++// The ring's and the outputs' first layout: GENERAL, as the chain's images are (lsfg_chain.c). Before the first copy into the ring (vka_framegen.c)
++static void zfg_begin(VkCommandBuffer cb) {
++    if (Z.zinit || !Z.zfg) return;
++    for (int i = 0; i < 2; i++) vka_img_barrier(cb, Z.zin[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) vka_img_barrier(cb, Z.out[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++    Z.zinit = 1;
++}
++
++// no flow (ZeroFG solves its own at half resolution), no debug images: DM_LSFG_DUMP writes the generated frames only
++const vka_fg_backend vka_fg_zerofg = {"zerofg", ZFG_SLOTS, 0, zfg_load, zfg_build, zfg_begin, zfg_input, zfg_record, zfg_free, NULL};
++#endif
+diff --git a/dm/gfx/vk_android/vka_framegen.c b/dm/gfx/vk_android/vka_framegen.c
+index 3af9478..3b4fdc8 100644
+--- a/dm/gfx/vk_android/vka_framegen.c
++++ b/dm/gfx/vk_android/vka_framegen.c
+@@ -1,12 +1,11 @@
+-// Frame generation in the present (Lossless Scaling's LSFG, ported from Eden in dm/gfx/vk_android/lsfg, GPL-3.0-or-later): the present thread hands each game frame here
++// Frame generation in the present (Lossless Scaling's LSFG, ported from Eden in engine/gfx/vk_android/lsfg, GPL-3.0-or-later): the present thread hands each game frame here
+ // before it presents it (vka_fg_frame, one call in vka_present.c present_main). The frame's picture (the window texture's crop) is copied into the chain's input, the shared
+ // passes run, and the generated frames between the previous game frame and this one are written to images of their own, which the present shows before the game frame,
+ // each held for an equal share of the game's measured frame interval (display timing). The work is one command buffer per game frame on the replay's queue: it waits for the
+ // frame's own timeline value as the present does, and the presents after it read the outputs in queue order behind a full barrier. Off by default; the user's own
+ // Lossless.dll (the launcher finds it and passes DM_LSFG_DLL) is read once. Without NX_LSFG (a build without the GPL folder) every call reports "not in this build".
+ // Settings: DM_LSFG=1, DM_LSFG_MULT=2..4, DM_LSFG_TARGET=0|fps, DM_LSFG_FLOW=0 (auto: the optical flow at the game's own resolution) or 25..100 (%), changed while running by
+-// nxhost_framegen_set (the launcher's in-game settings)
+-#if defined(__ANDROID__)
++// nxhost_framegen_set (the launcher's in-game settings). What makes the generated frames is a backend (vka_fg_backend.h, picked once by DM_FG_BACKEND); the rest is shared
+ #include "vka.h"
+ #include "vk_android.h"
+ #include <stdio.h>
+@@ -16,7 +15,8 @@
+ #include <math.h>
+ #ifdef NX_LSFG
+ #include "lsfg/lsfg.h"
+-#include "vka_fg_pace.h"   // PEANUTS(upstream-candidate): closed-loop pacing math
++#include "vka_fg_pace.h"   // closed-loop pacing math
++#include "vka_fg_backend.h"   // what makes the generated frames: LSFG here
+ #endif
+ 
+ static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 75, g_state;   // g_state: 0 off, 1 generating, 2 on and not generating, -1 unavailable
+@@ -35,7 +35,7 @@ static void settings_init(void) {
+     atomic_compare_exchange_strong(&g_on, &exp, e && atoi(e) ? 1 : 0);
+ }
+ 
+-// PEANUTS: let window display policy observe initialized requested FG state independently of rendering warm-up.
++// let window display policy observe initialized requested FG state independently of rendering warm-up.
+ int nxhost_framegen_enabled(void) { settings_init(); return atomic_load(&g_on) > 0; }
+ 
+ void nxhost_framegen_set(int on, int multiplier, int target_rate, int flow_pct) {
+@@ -55,29 +55,41 @@ int nxhost_framegen_status(char *buf, int n) {
+ 
+ #ifndef NX_LSFG
+ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence, int format,
+-                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period) {   // PEANUTS(upstream-candidate)
++                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period, uint64_t *wait_ns) {
+     (void)serial; (void)crop; (void)period; (void)fence; (void)format; (void)acq_s; (void)game_wait_s; (void)gen;
+-    settings_init(); *hold = 0; *out_period = 0;
++    settings_init(); *hold = 0; *out_period = 0; *wait_ns = 0;
+     if (atomic_load(&g_on) > 0) { atomic_store(&g_state, -1); reason("%s", "not in this build (built without NX_LSFG)"); vka_fps_fg(-1, 1); }
+     return 0;
+ }
++const char *nxhost_framegen_backend(void) { return ""; }
++void nxhost_framegen_backend_set(const char *name) { (void)name; }
+ #else
+ enum { NFG = 3 };
+ static struct {
+-    int state;                         // 0 not tried, 1 ready (modules loaded), -1 unavailable
+-    lsfg_modules mods;
+-    lsfg_chain *chain; VkExtent2D ext; int flow;
++    int state;                         // 0 not tried, 1 ready (a backend loaded: be), -1 unavailable
++    int ask;                           // the ask be was picked with (VKA_FG_ASK_*), valid while state is not 0: a different one chosen in game picks again
++    const vka_fg_backend *be; int built; VkExtent2D ext; int flow;   // built: be is made for ext (and flow, when it uses one)
+     vka_img *out[LSFG_MAX_GENERATIONS]; VkImageView out_view[LSFG_MAX_GENERATIONS];
+     VkCommandPool pool; struct { VkCommandBuffer cb; VkFence fence; vka_img *held; int submitted; } fr[NFG]; unsigned fi;
+-    lsfg_pacer pacer; uint64_t count; uint32_t warm_streak; size_t prev_ng;   // PEANUTS(upstream-candidate): prev_ng
++    lsfg_pacer pacer; uint64_t count; uint32_t warm_streak; size_t prev_ng;   // prev_ng
+     double out_period, longer_since;   // the output period the window's frame rate is set for, and since when a longer one is wanted
+ } F;
+ 
++// The generator: the one running ("lsfg", "zerofg"; "" before one loaded or when none could), for the launcher's overlay. A choice made in game
++// (nxhost_framegen_backend_set: "lsfg", "zerofg" or "auto") drops the running one at the next game frame and picks again, as DM_FG_BACKEND does at the start
++static _Atomic int g_backend = -1, g_live_ask = -1;
++const char *nxhost_framegen_backend(void) { int b = atomic_load(&g_backend); return b < 0 ? "" : vka_fg_backend_name(b); }
++void nxhost_framegen_backend_set(const char *name) {
++    int ask = vka_fg_backend_ask(name);
++    if (ask == VKA_FG_ASK_UNKNOWN) { VRED("frame generation: generator %s chosen in game is not lsfg, zerofg or auto: ignored", name ? name : "(null)"); return; }
++    atomic_store(&g_live_ask, ask);
++}
++
+ static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+-static void unavailable(const char *why, const char *a) { F.state = -1; reason(why, a); atomic_store(&g_state, -1); VRED("frame generation unavailable: %s", g_reason); }
++static void unavailable(const char *why, const char *a) { F.state = -1; atomic_store(&g_backend, -1); reason(why, a); atomic_store(&g_state, -1); VRED("frame generation unavailable: %s", g_reason); }
+ 
+ // The device must have what the shaders use (Float16, StorageImageExtendedFormats, StorageImageWriteWithoutFormat), null descriptors, and storage images of the chain's formats
+-static int device_ok(void) {
++static const char *device_miss(void) {
+     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
+@@ -88,35 +100,93 @@ static int device_ok(void) {
+         VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, fmts[i], &fp);
+         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) miss = "storage images of R8, RGBA8 or RGBA16F";
+     }
+-    if (miss) { unavailable("the GPU lacks %s", miss); return 0; }
+-    return 1;
++    return miss;
+ }
+ 
+-static int load(void) {
+-    if (F.state) return F.state > 0;
+-    if (!device_ok()) return 0;
++// ---------- LSFG, the backend that reads the player's Lossless.dll ----------
++static struct { lsfg_modules mods; lsfg_chain *chain; int loaded; } L;
++static int lsfg_load(char *why, int n) {
++    const char *miss = device_miss();
++    if (miss) { snprintf(why, (size_t)n, "the GPU lacks %s", miss); return 0; }
++    if (L.loaded) return 1;   // picked again in the same run (a switch back from ZeroFG in game): the DLL's modules are still here
+     const char *path = getenv("DM_LSFG_DLL");
+-    if (!path || !*path) { unavailable("%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
++    if (!path || !*path) { snprintf(why, (size_t)n, "%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
+     uint64_t t0 = now_ns();
+-    int r = lsfg_dll_load(path, &F.mods);
+-    if (r) { char b[200]; snprintf(b, sizeof b, "%s: %s", path, lsfg_status_name(r)); unavailable("%s", b); return 0; }
+-    VLOG("frame generation: %d shaders from %s (%.1f ms)", F.mods.n, path, (now_ns() - t0) / 1e6);
+-    F.state = 1;
++    int r = lsfg_dll_load(path, &L.mods);
++    if (r) { snprintf(why, (size_t)n, "%s: %s", path, lsfg_status_name(r)); return 0; }
++    VLOG("frame generation: %d shaders from %s (%.1f ms)", L.mods.n, path, (now_ns() - t0) / 1e6);
++    L.loaded = 1;
+     return 1;
+ }
++static int lsfg_build(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENERATIONS], VkImageView views[LSFG_MAX_GENERATIONS]) {
++    VkImage imgs[LSFG_MAX_GENERATIONS];
++    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) imgs[i] = outs[i]->img;
++    uint64_t t0 = now_ns();
++    L.chain = lsfg_chain_new(&L.mods, e, flow ? flow / 100.0f : 1.0f, imgs, views);
++    if (!L.chain) return 0;
++    VLOG("frame generation: chain for %ux%u made in %.1f ms", e.width, e.height, (now_ns() - t0) / 1e6);
++    return 1;
++}
++static VkImage lsfg_input(uint64_t count) { return lsfg_chain_input(L.chain, count); }
++static size_t lsfg_record(VkCommandBuffer cb, unsigned slot, uint64_t count, int warm, size_t ng) {
++    (void)slot;
++    if (warm) lsfg_chain_shared(L.chain, cb, count);
++    for (size_t g = 0; g < ng; g++) lsfg_chain_generate(L.chain, cb, count, ng, g);
++    return ng;
++}
++static void lsfg_free(void) { lsfg_chain_free(L.chain); L.chain = NULL; }
++static int lsfg_debug(lsfg_dbg_img *out, int max) { return lsfg_chain_debug_images(L.chain, out, max); }
++static const vka_fg_backend LSFG = {"lsfg", NFG, 1, lsfg_load, lsfg_build, NULL, lsfg_input, lsfg_record, lsfg_free, lsfg_debug};
++
++// The backend, picked once when frame generation first runs (DM_FG_BACKEND, vka_fg_backend.h); one log line says which and why
++#ifdef NX_ZEROFG
++extern const vka_fg_backend vka_fg_zerofg;   // vka_fg_zerofg.c
++#endif
++static const vka_fg_backend *const BACKENDS[VKA_FG_NBACKENDS] = {[VKA_FG_LSFG] = &LSFG,
++#ifdef NX_ZEROFG
++    [VKA_FG_ZEROFG] = &vka_fg_zerofg,
++#endif
++};
++static int load(void) {
++    if (F.state) return F.state > 0;
++    const char *e = getenv("DM_FG_BACKEND");
++    int live = atomic_load(&g_live_ask), ask = vka_fg_backend_ask(e), built[VKA_FG_NBACKENDS], order[VKA_FG_NBACKENDS];
++    if (live >= 0) { ask = live; e = vka_fg_ask_name(live); }   // chosen in game since the start
++    F.ask = ask;
++    for (int b = 0; b < VKA_FG_NBACKENDS; b++) built[b] = BACKENDS[b] != NULL;
++    if (ask == VKA_FG_ASK_UNKNOWN) VRED("frame generation: DM_FG_BACKEND=%s is not lsfg, zerofg or auto: auto", e);
++    int n = vka_fg_backend_order(ask, built, order);
++    if (!n) { unavailable("DM_FG_BACKEND=%s: not in this build", e); return 0; }
++    char why[VKA_FG_NBACKENDS][200];
++    for (int i = 0; i < n; i++) {
++        const vka_fg_backend *b = BACKENDS[order[i]];
++        why[i][0] = 0;
++        if (!b->load(why[i], (int)sizeof why[i])) continue;
++        if (ask == VKA_FG_ASK_LSFG || ask == VKA_FG_ASK_ZEROFG) VLOG("frame generation: %s (DM_FG_BACKEND=%s)", b->name, e);
++        else if (!i) VLOG("frame generation: %s (auto: %s)", b->name, order[i] == VKA_FG_LSFG ? "Lossless.dll loaded" : "LSFG is not in this build");
++        else VLOG("frame generation: %s (auto: %s not available: %s)", b->name, BACKENDS[order[0]]->name, why[0]);
++        F.be = b; F.state = 1; atomic_store(&g_backend, order[i]);
++        return 1;
++    }
++    if (n == 1) { unavailable("%s", why[0]); return 0; }
++    char all[420]; snprintf(all, sizeof all, "%s: %s; %s: %s", BACKENDS[order[0]]->name, why[0], BACKENDS[order[1]]->name, why[1]);
++    unavailable("%s", all);
++    return 0;
++}
+ 
+ static void teardown(void) {
+-    if (!F.chain && !F.out[0]) return;
++    if (!F.built && !F.out[0]) return;
+     vka_queue_idle();   // (a CPU wait: a gate holding the queue opens, vka_dev.c)
+     for (int i = 0; i < NFG; i++) if (F.fr[i].held) { vka_tex_drop(F.fr[i].held); F.fr[i].held = NULL; }
+-    lsfg_chain_free(F.chain); F.chain = NULL;
++    if (F.be) F.be->free();
++    F.built = 0;
+     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) {
+         if (F.out_view[i]) vk.vkDestroyImageView(V.dev, F.out_view[i], NULL);
+         F.out_view[i] = VK_NULL_HANDLE;
+         if (F.out[i]) vka_tex_drop(F.out[i]);   // the last reference: destroyed by vka_tex.c (with the views the present made of it)
+         F.out[i] = NULL;
+     }
+-    lsfg_pacer_reset(&F.pacer); F.count = 0; F.warm_streak = 0; F.prev_ng = 0; F.out_period = 0; F.longer_since = 0;   // PEANUTS(upstream-candidate)
++    lsfg_pacer_reset(&F.pacer); F.count = 0; F.warm_streak = 0; F.prev_ng = 0; F.out_period = 0; F.longer_since = 0;
+ }
+ 
+ // An output as a vka_img, so the present shows it as it shows the window texture (blit or the rotated copy) and keeps it alive while it reads it
+@@ -141,6 +211,7 @@ static vka_img *out_new(VkExtent2D e, int i, VkImageView *view) {
+     if (r) { VRED("frame generation: output image %ux%u: %d", e.width, e.height, r); vka_tex_drop(im); return NULL; }
+     return im;
+ }
++vka_img *vka_fg_image_new(VkExtent2D e, int i, VkImageView *view) { return out_new(e, i, view); }   // for a backend's own images (vka_fg_backend.h)
+ 
+ static VkFormat raw_unorm_twin(VkFormat f) {   // as vka_present.c's
+     switch (f) {
+@@ -167,13 +238,9 @@ static int rebuild_now(VkExtent2D e, int flow);
+ static int rebuild(VkExtent2D e, int flow) { vka_gate_host_stall(1); int ok = rebuild_now(e, flow); vka_gate_host_stall(0); return ok; }
+ static int rebuild_now(VkExtent2D e, int flow) {
+     teardown();
+-    VkImage imgs[LSFG_MAX_GENERATIONS];
+-    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) { if (!(F.out[i] = out_new(e, i, &F.out_view[i]))) { teardown(); return 0; } imgs[i] = F.out[i]->img; }
+-    uint64_t t0 = now_ns();
+-    F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, imgs, F.out_view);
+-    if (!F.chain) { teardown(); return 0; }
+-    F.ext = e; F.flow = flow;
+-    VLOG("frame generation: chain for %ux%u made in %.1f ms", e.width, e.height, (now_ns() - t0) / 1e6);
++    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) if (!(F.out[i] = out_new(e, i, &F.out_view[i]))) { teardown(); return 0; }
++    if (!F.be->build(e, flow, F.out, F.out_view)) { teardown(); return 0; }
++    F.built = 1; F.ext = e; F.flow = flow;
+     return 1;
+ }
+ 
+@@ -185,7 +252,7 @@ static float half_f(uint16_t h) {
+     return s ? -v : v;
+ }
+ static void fg_dump(unsigned k, uint64_t count, size_t ng) {
+-    lsfg_dbg_img im[16]; int n = lsfg_chain_debug_images(F.chain, im, 12);
++    lsfg_dbg_img im[16]; int n = F.be->debug_images ? F.be->debug_images(im, 12) : 0;   // (none: the generated frames only)
+     for (size_t g = 0; g < ng && n < 16; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, gn[g]}; }
+     VkDeviceSize off[16], tot = 0;
+     for (int i = 0; i < n; i++) { int bpp = im[i].fmt == VK_FORMAT_R8_UNORM ? 1 : im[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; off[i] = tot; tot += ((VkDeviceSize)im[i].ext.width * im[i].ext.height * bpp + 255) & ~(VkDeviceSize)255; }
+@@ -238,16 +305,24 @@ static void fg_dump(unsigned k, uint64_t count, size_t ng) {
+     if (mem) vk.vkFreeMemory(V.dev, mem, NULL);
+ }
+ 
++static int fence_step(void *f) { return (int)vk.vkWaitForFences(V.dev, 1, (VkFence *)f, VK_TRUE, 100000000ull); }
+ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence, int format,
+-                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period) {   // PEANUTS(upstream-candidate)
++                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period, uint64_t *wait_ns) {
+     settings_init();
+-    *hold = 0; *out_period = 0;
++    *hold = 0; *out_period = 0; *wait_ns = 0;
+     if (vka_hung()) return 0;
+     int on = atomic_load(&g_on) > 0, mult = atomic_load(&g_mult), target = atomic_load(&g_target), flow = atomic_load(&g_flow);
++    int live = atomic_load(&g_live_ask);
++    if (F.state && vka_fg_backend_switch(live, F.ask)) {   // another generator chosen in game: drop this one (or its failure) and pick again
++        VLOG("frame generation: %s chosen in game (was %s)", vka_fg_ask_name(live), F.be ? F.be->name : "unavailable");
++        teardown(); F.state = 0; F.be = NULL; atomic_store(&g_backend, -1);
++    }
+     if (!on) {
+-        if (F.chain) { teardown(); VLOG("frame generation off"); }
+-        if (F.state >= 0) { atomic_store(&g_state, 0); reason("%s", "off"); }
+-        vka_fps_fg(F.state < 0 ? -1 : 0, 1);
++        if (F.built) { teardown(); VLOG("frame generation off"); }
++        // Off forgets a failure (LSFG without its DLL, say): the overlay and the panel say off, and the next on tries the choice again
++        if (F.state < 0) { F.state = vka_fg_state_when_off(F.state); F.be = NULL; atomic_store(&g_backend, -1); }
++        atomic_store(&g_state, 0); reason("%s", "off");
++        vka_fps_fg(0, 1);
+         return 0;
+     }
+     if (!load()) { vka_fps_fg(-1, 1); return 0; }
+@@ -267,7 +342,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+     if (!im) return 0;
+     int cx = 0, cy = 0, cw = (int)im->w, ch = (int)im->h;
+     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
+-    if (im->rsc && crop && crop[2] > 0 && crop[3] > 0 && !vka_rs_rect(im, &cx, &cy, &cw, &ch)) { cx = cy = 0; cw = (int)im->w; ch = (int)im->h; }   // PEANUTS: DM_RES_SCALE: the crop in a scaled window texture's pixels (the chain is then made at that size, as the present reads it)
++    if (im->rsc && crop && crop[2] > 0 && crop[3] > 0 && !vka_rs_rect(im, &cx, &cy, &cw, &ch)) { cx = cy = 0; cw = (int)im->w; ch = (int)im->h; }   // DM_RES_SCALE: the crop in a scaled window texture's pixels (the chain is then made at that size, as the present reads it)
+     VkFormatProperties fp = {0}; vk.vkGetPhysicalDeviceFormatProperties(V.pd, im->f.vk, &fp);
+     if (!im->inited || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->f.kind || im->samples != 1 || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || cw <= 0 || ch <= 0) {
+         VRED_ONCE("frame generation: window texture serial %llu (format %#x) cannot be copied into the chain: not generating", (unsigned long long)im->serial, im->d.format);
+@@ -284,15 +359,18 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+     if (wv) { static int told; if (!told++) VLOG("frame generation: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d (owner serial %llu): copied in its own format",
+                                                 (unsigned long long)serial, format, wv, im->f.vk, (unsigned long long)im->serial); }
+     VkExtent2D e = {(uint32_t)cw, (uint32_t)ch};
+-    if (!F.chain || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow) {
++    if (!F.built || F.ext.width != e.width || F.ext.height != e.height || (F.be->uses_flow && F.flow != flow)) {
+         if (!rebuild(e, flow)) { vka_tex_drop(im); unavailable("%s", "the frame generation chain could not be made (see the [RED] lines)"); vka_fps_fg(-1, 1); return 0; }
+     }
+     F.pacer.decoupled = &nxhost_fps_decoupled && nxhost_fps_decoupled();   // the game's speed follows its measured rate (hle_fpslock.c sead_rate), not only held by the limiter
+     F.pacer.min_base = (float)VKA_ENV("DM_LSFG_MIN_FPS", 30);   // its floor (live)
+     // DM_VK_FG_REFRESH_CAP=0: no cap (a driver whose display timing reports a refresh the panel does not run at)
+     uint64_t rns = VKA_ENV("DM_VK_FG_REFRESH_CAP", 1) ? vka_refresh_ns() : 0;
++#ifdef PEANUTS_LINUX   // PNL: no display timing here: the window system's figure (vka_present.c)
++    uint64_t pnl_fg_refresh_ns(void); if (!rns && !V.display_timing && VKA_ENV("DM_VK_FG_REFRESH_CAP", 1)) rns = pnl_fg_refresh_ns();
++#endif
+     uint64_t count = F.count;
+-    // PEANUTS(upstream-candidate): break FIFO/display_timing slowdown feedback loop in vka_fg_pace_step
++    // break FIFO/display_timing slowdown feedback loop in vka_fg_pace_step
+     vka_fg_pace_out po = vka_fg_pace_step(&F.pacer, &F.count, &F.warm_streak, LSFG_MAX_GENERATIONS, mult, target, period, rns, mono_s(), F.prev_ng, acq_s, game_wait_s);
+     int warm = po.warm, capped = po.capped;
+     size_t ng = po.ng;
+@@ -304,7 +382,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+       }
+       was_thr = po.throttled; }
+ 
+-    unsigned k = F.fi++ % NFG;
++    unsigned k = F.fi++ % (unsigned)F.be->slots;
+     if (!F.fr[k].cb) {
+         if (!F.pool) { VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf}; vk.vkCreateCommandPool(V.dev, &pi, NULL, &F.pool); }
+         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = F.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+@@ -312,7 +390,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+         vk.vkAllocateCommandBuffers(V.dev, &ai, &F.fr[k].cb); vk.vkCreateFence(V.dev, &fi, NULL, &F.fr[k].fence);
+     }
+     if (F.fr[k].submitted) {
+-        VkResult wait = vk.vkWaitForFences(V.dev, 1, &F.fr[k].fence, VK_TRUE, UINT64_MAX);
++        VkResult wait = (VkResult)vka_fg_wait_bounded(fence_step, vka_hung, &F.fr[k].fence, VK_TIMEOUT);   // 100 ms steps until a GPU hang (vka_fg_pace.h)
+         if (wait != VK_SUCCESS) {
+             if (wait == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a frame generation submission");
+             // The old input can still be in use. Skip the new one and leave the fence and command buffer for a later wait.
+@@ -326,21 +404,29 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+     vk.vkBeginCommandBuffer(cb, &bi);
+     vka_barrier(cb);   // the replay's writes to the window texture, and the presents still reading the outputs (earlier submissions)
++    if (F.be->begin) F.be->begin(cb);
+     if (wv) {   // the same rectangle as the blit (1:1, no flip), without the read in the image's format
+         VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
+-        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, F.be->input(count), VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+     } else {
+         VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {cw, ch, 1}}};
+-        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
++        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, F.be->input(count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+     }
+-    if (warm) lsfg_chain_shared(F.chain, cb, count);
+-    for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
++    ng = F.be->record(cb, k, count, warm, ng);   // the generated frames into F.out[0..ng): fewer when the backend could not record them
+     vka_barrier(cb);   // the outputs for the presents after this
+     vk.vkEndCommandBuffer(cb);
+     VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &fence};
+     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = fence ? 1 : 0, .pWaitSemaphores = &V.tl, .pWaitDstStageMask = &st,
+                        .commandBufferCount = 1, .pCommandBuffers = &cb};
++    // The game frame done on the GPU before the queue lock is taken, as the present's own pre-wait (vka_present.c present_one): on Turnip/KGSL a submission that waits for
++    // a timeline value still pending can block inside vkQueueSubmit with the lock held. The time is the game's GPU wait for the pacer (*wait_ns, present_main).
++    // DM_VK_PRESENT_PREWAIT=0 turns this off too
++    if (fence && !vka_hung() && VKA_ENV("DM_VK_PRESENT_PREWAIT", -1) != 0 && fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE)) {
++        uint64_t t0 = now_ns(); VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns); vka_tl_wait(V.tl, fence, vka_hang_ns()); *wait_ns = now_ns() - t0;
++    }
++    // A hang declared during that wait: no submit that waits for a value never signalled while holding the lock. The frame is dropped as a failed submit is
++    if (vka_hung()) { vka_tex_drop(im); F.fr[k].submitted = 0; F.count = count; F.warm_streak = 0; F.pacer.issued = 0; F.prev_ng = 0; return 0; }
+     pthread_mutex_lock(&V.qmu); VkResult r = vk.vkQueueSubmit(V.q, 1, &si, F.fr[k].fence); pthread_mutex_unlock(&V.qmu);
+     F.fr[k].submitted = r == VK_SUCCESS;   // teardown can release the held image without changing the fence
+     F.fr[k].held = im;   // the window texture stays alive until this submission is done
+@@ -355,7 +441,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+       if (d != last) { last = d; left = d > 0 ? d : 0; }
+       if (left > 0 && ng) { left--; fg_dump(k, count, ng); } }
+     for (size_t g = 0; g < ng; g++) gen[g] = F.out[g];
+-    F.prev_ng = ng;   // PEANUTS(upstream-candidate)
++    F.prev_ng = ng;
+     double interval = po.interval;
+     if (ng) *hold = po.hold;
+     int st2 = ng ? 1 : 2;
+@@ -371,4 +457,3 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
+     return (int)ng;
+ }
+ #endif
+-#endif
+diff --git a/dm/gfx/vk_android/vka_guest.c b/dm/gfx/vk_android/vka_guest.c
+index 643369a..3962dbe 100644
+--- a/dm/gfx/vk_android/vka_guest.c
++++ b/dm/gfx/vk_android/vka_guest.c
+@@ -13,6 +13,7 @@ static PFN_vkGetInstanceProcAddr gipa;
+ static PFN_vkGetDeviceProcAddr real_gdpa;
+ static PFN_vkCreateInstance create_instance;
+ static PFN_vkEnumerateInstanceExtensionProperties enumerate_extensions;
++static PFN_vkEnumerateInstanceVersion enumerate_instance_version;
+ static PFN_vkCreateGraphicsPipelines compile_pipelines __attribute__((used));  // read by the entry below
+ 
+ // KH2 draws on a 72 KiB nn::os fiber. A cold Android pipeline compile may use
+@@ -105,6 +106,7 @@ static void open_loader(void) {
+     GUEST_WSI(LOAD)
+ #undef LOAD
+     if (!gipa || !create_instance || !enumerate_extensions) die("[RED] guest Vulkan: selected loader lacks Vulkan instance dispatch");
++    enumerate_instance_version = (PFN_vkEnumerateInstanceVersion)gipa(NULL, "vkEnumerateInstanceVersion");
+     load_noalloc();
+     load_proxy();
+     VLOG("guest Vulkan: Android loader (%s), mapping VI surfaces to the game window", vka_driver_tag() ? vka_driver_tag() : "system");
+@@ -125,9 +127,22 @@ static VkResult create(const VkInstanceCreateInfo *in, const VkAllocationCallbac
+     for (uint32_t i = 0; i < in->enabledExtensionCount; ++i) names[i] = android_extension_name(in->ppEnabledExtensionNames[i]);
+     VkInstanceCreateInfo ci = *in;
+     ci.ppEnabledExtensionNames = names;
+-    FP_IN; VkResult r = create_instance(&ci, NULL, instance); FP_OUT;
++    VkApplicationInfo app;
++    uint32_t loader_api = VK_API_VERSION_1_0;
++    FP_IN;
++    if (!enumerate_instance_version || enumerate_instance_version(&loader_api) != VK_SUCCESS) loader_api = VK_API_VERSION_1_0;
++    ci.pApplicationInfo = guest_instance_app_info(in->pApplicationInfo, loader_api, &app);
++    VkResult r = create_instance(&ci, NULL, instance);
++    if (r != VK_SUCCESS && ci.pApplicationInfo == &app) {   // a driver that refuses the raised version: as the game asked
++        ci.pApplicationInfo = in->pApplicationInfo;
++        r = create_instance(&ci, NULL, instance);
++    }
++    FP_OUT;
+     if (names != local) free(names);
+-    VLOG("guest vkCreateInstance: %d", r);
++    uint32_t gapi = in->pApplicationInfo ? in->pApplicationInfo->apiVersion : 0;
++    uint32_t eapi = ci.pApplicationInfo ? ci.pApplicationInfo->apiVersion : 0;
++    VLOG("guest vkCreateInstance: %d (guest api %u.%u, instance api %u.%u)", r,
++         VK_API_VERSION_MAJOR(gapi), VK_API_VERSION_MINOR(gapi), VK_API_VERSION_MAJOR(eapi), VK_API_VERSION_MINOR(eapi));
+     return r;
+ }
+ 
+diff --git a/dm/gfx/vk_android/vka_guest_ext.h b/dm/gfx/vk_android/vka_guest_ext.h
+index 887ab12..fbf47da 100644
+--- a/dm/gfx/vk_android/vka_guest_ext.h
++++ b/dm/gfx/vk_android/vka_guest_ext.h
+@@ -22,3 +22,17 @@ static inline void guest_extension_names(VkExtensionProperties *props, uint32_t
+         props[i].specVersion = VK_NN_VI_SURFACE_SPEC_VERSION;
+     }
+ }
++
++// Android 17's libvulkan.so calls driver::GetPhysicalDeviceImageFormatProperties2 from
++// vkGetPhysicalDeviceSurfaceFormatsKHR without checking the KHR fallback for NULL (Android issue #558150893).
++// Spec-compliant Mesa/Turnip drivers return NULL for core 1.1 procs on a Vulkan 1.0 instance, so floor
++// apiVersion to 1.1 whenever the Android loader supports 1.1+.
++static inline const VkApplicationInfo *guest_instance_app_info(
++    const VkApplicationInfo *in, uint32_t loader_api, VkApplicationInfo *out) {
++    if (loader_api < VK_API_VERSION_1_1) return in;
++    if (in && in->apiVersion >= VK_API_VERSION_1_1) return in;
++    if (in) *out = *in;
++    else { memset(out, 0, sizeof *out); out->sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; }
++    out->apiVersion = VK_API_VERSION_1_1;
++    return out;
++}
+diff --git a/dm/gfx/vk_android/vka_present.c b/dm/gfx/vk_android/vka_present.c
+index 1608996..25ba231 100644
+--- a/dm/gfx/vk_android/vka_present.c
++++ b/dm/gfx/vk_android/vka_present.c
+@@ -983,7 +983,6 @@ static int present_one(const pq_item *it) {
+     uint64_t acq_dt = now_ns() - t0;
+     g_drawable_ns += acq_dt;
+     g_fg_acq_ns += acq_dt;   // PEANUTS(upstream-candidate): per-game-frame swapchain acquire wait
+-    if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("vkAcquireNextImageKHR");
+     if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_recreate = 1; vka_tex_drop(im); return 0; }
+     if (r == VK_SUBOPTIMAL_KHR) suboptimal();   // presented this once; the next present recreates when the size or the rotation changed
+     if (vka_acq_timeout(&g_acq_to, r == VK_TIMEOUT)) {   // the presentation engine gives no image back: a new swapchain at the next present (vka_acqwait.h)
+@@ -1194,6 +1193,19 @@ static int present_one(const pq_item *it) {
+     return 1;
+ }
+ 
++#ifdef PEANUTS_LINUX
++// PNL: without display timing nothing holds an image longer than one refresh: on a 120 Hz panel a 30 fps game's generated frame was up for 8 ms and the game's own for 25.
++// The present thread waits instead, up to the image's place after the first (never for one refresh: FIFO does that itself, and better)
++uint64_t pnl_fg_refresh_ns(void) { static uint64_t v; if (!v) { double hz = g_win ? pnl_window_refresh_hz(g_win) : 0; if (hz < 20 || hz > 500) hz = 60; v = (uint64_t)(1e9 / hz); VLOG("frame generation: the screen runs at %.0f Hz", hz); } return v; }
++static void pnl_fg_pace(uint64_t t0, int i, double hold) {
++    if (V.display_timing || i <= 0 || hold <= 0 || hold > 0.1 || hold * 1e9 < 1.4 * (double)pnl_fg_refresh_ns()) return;
++    uint64_t at = t0 + (uint64_t)(hold * 1e9 * i), now = now_ns();
++    if (now < at) { struct timespec ts = {0, (long)(at - now)}; if (at - now < 200000000ull) nanosleep(&ts, NULL); }
++}
++#define PNL_FG_PACE(i) pnl_fg_pace(fg_t0, (i), hold)
++#else
++#define PNL_FG_PACE(i) ((void)fg_t0)
++#endif
+ void vka_perf_thread(int nice); void vka_perf_frame(double period_s);   // vka_perf.c
+ static void *present_main(void *arg) {
+     (void)arg; pthread_setname_np(pthread_self(), "vk-present"); vka_fp_host("vk-present"); vka_perf_thread(-8);
+@@ -1206,21 +1218,24 @@ static void *present_main(void *arg) {
+         if (g_win_ack != g_win_gen) { window_take(); prev_acq_ns = prev_gpu_ns = 0; continue; }
+         pq_item it = g_pq[g_pq_read % PQ]; g_pq_read++;
+         pthread_mutex_unlock(&g_pmu);
+-        vka_img *gen[VKA_FG_MAX]; double hold = 0, out_period = 0;   // frame generation: the images shown before this frame, each for hold seconds
++        vka_img *gen[VKA_FG_MAX]; double hold = 0, out_period = 0; uint64_t fg_wait_ns = 0;   // frame generation: the images shown before this frame, each for hold seconds
+         if (vka_rs_on()) pthread_mutex_lock(&vka_rs_mu);   // PEANUTS: DM_RES_SCALE: frame generation reads the window texture's size and handle too (present_one)
+         int ng = g_surf ? vka_fg_frame(it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence, (int)it.t.d.format,
+-                                       (double)prev_acq_ns / 1e9, (double)(pq_wait_ns + prev_gpu_ns) / 1e9, gen, &hold, &out_period) : 0;   // PEANUTS(upstream-candidate)
++                                       (double)prev_acq_ns / 1e9, (double)(pq_wait_ns + prev_gpu_ns) / 1e9, gen, &hold, &out_period, &fg_wait_ns) : 0;   // PEANUTS(upstream-candidate)
+         if (vka_rs_on()) pthread_mutex_unlock(&vka_rs_mu);   // PEANUTS
+         double game_period = it.period;
+         g_fg_on = out_period > 0;
+         if (out_period > 0) it.period = out_period;
+-        g_fg_acq_ns = 0; g_fg_gpu_ns = 0;   // PEANUTS(upstream-candidate)
++        if (g_fg_on && !ng) { int nxhost_fps_limit_get(void) __attribute__((weak)); int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0; if (lim > 0 && game_period < 1.0 / lim) game_period = 1.0 / lim; }
++        g_fg_acq_ns = 0; g_fg_gpu_ns = fg_wait_ns;   // PEANUTS(upstream-candidate)
+         // PEANUTS: DM_LSFG_GEN_PREWAIT (live, default 1): a generated frame's copy carries the game frame's fence, so present_one gives it the CPU pre-wait (DM_VK_PRESENT_PREWAIT)
+         // and its submission waits for that timeline value as the game frame's does. With fence 0 the copy went to the queue at once, and with host-signalled timelines the
+         // driver could hold it back while Android already showed the image (black bands on the AYN Thor, gone with DM_VK_TL_HOST=0). 0: fence 0, as before
+         int gen_pw = ng ? VKA_ENV("DM_LSFG_GEN_PREWAIT", 1) : 0;   // PEANUTS
+-        for (int g = 0; g < ng; g++) { pq_item gi = it; gi.src = gen[g]; gi.has_crop = 0; gi.ticket = 0; gi.fence = gen_pw ? it.fence : 0; gi.hold = hold; vka_fps_note(present_one(&gi), 1); }   // PEANUTS: gi.fence (DM_LSFG_GEN_PREWAIT)
++        uint64_t fg_t0 = now_ns();
++        for (int g = 0; g < ng; g++) { PNL_FG_PACE(g); pq_item gi = it; gi.src = gen[g]; gi.has_crop = 0; gi.ticket = 0; gi.fence = gen_pw ? it.fence : 0; gi.hold = hold; vka_fps_note(present_one(&gi), 1); }   // PEANUTS: gi.fence (DM_LSFG_GEN_PREWAIT)
+         it.hold = ng ? hold : game_period;
++        if (ng) PNL_FG_PACE(ng);
+         int shown = present_one(&it);
+         vka_tex_drop(it.pin);   // PEANUTS(upstream-candidate): the game's present's hold (vka_present_fill)
+         prev_acq_ns = g_fg_acq_ns; prev_gpu_ns = g_fg_gpu_ns;   // PEANUTS(upstream-candidate)
+diff --git a/dm/gfx/vk_android/vka_resscale.inc b/dm/gfx/vk_android/vka_resscale.inc
+index a02429b..37d35ea 100644
+--- a/dm/gfx/vk_android/vka_resscale.inc
++++ b/dm/gfx/vk_android/vka_resscale.inc
+@@ -8,7 +8,7 @@
+ // render_scale[1 + i] scales the integer coordinates of a fetch from a plain 2D texture and unscales its size query), which the replay only had filled with 1.0.
+ //
+ // Which images: only one the GPU fills (content ST_ZERO, never uploaded from the storage), a plain 2D texture with one level, one layer and one sample, of a colour   // PEANUTS: #734
+-// format the device can blit (float, normalized or integer: an integer one is blitted nearest, #703) or a depth format, with none of the linear, image (shader storage), sparse or video flags, and not a power-of-two
++// format the device can blit (float, normalized or integer: an integer one is blitted nearest, #703) or a depth format, not a GL texture's image (GL draws its memory), with none of the linear, image (shader storage), sparse or video flags, and not a power-of-two
+ // square (shadow maps, cube faces, bakes: scaling those costs memory for nothing on screen; DM_RES_SCALE_POT=1 takes them too). It is scaled at its first use as a
+ // render target (or as the other side of a copy with a scaled image), never when it is made: a texture that is only ever sampled or uploaded stays as it is.
+ //
+@@ -63,6 +63,7 @@ static int rs_can_locked(vka_img *im) {
+     static int pot = -1; if (pot < 0) { const char *e = getenv("DM_RES_SCALE_POT"); pot = e && atoi(e) != 0; }
+     uint32_t lim = V.props.limits.maxImageDimension2D;
+     if (im->mode != ST_ZERO || im->from_mem || im->track || im->vtrack || im->wt || im->is_video || im->rs || im->vpool || im->soft || im->base) no = 1;   // not GPU content alone
++    else if (im->gl_ahb) no = 1;   // a GL texture's image (img_create_gl): its memory is GL's AHardwareBuffer, which GL keeps drawing into; a scaled image made again by img_create would hold one copy of it and never see GL's later frames (NARUTO X BORUTO's menus and text gone at any scale but 1x, #1596 #3364)
+     else if (d->target != NVN_TEXTURE_TARGET_2D || im->layers != 1 || im->levels != 1 || im->samples != 1 || im->depth != 1 || compressed(&im->f)) no = 1;   // PEANUTS: #734
+     else if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) no = 1;
+     else if (!pot && d->width == d->height && !(d->width & (d->width - 1))) no = 1;                      // a power-of-two square
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+index a76746d..6a7e68e 100644
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -199,6 +199,7 @@ void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len));
+ void dm_res_report_register(void (*fn)(uint32_t tick, const char *why));   // Resource count callback (registered by the graphics layer): called every 250 ticks, when the loading screen has been dismissed, and on exit when the record is full
+ void (*dm_res_report_cb(void))(uint32_t tick, const char *why);   // Get the registered resource count callback (null if not registered)
+ void dm_guest_write_prepare(void *addr, size_t len);
++int dm_lang_index(void);   // hle_oe.c: the language the game is given, as 1 + its index in Horizon's language list (1 ja, 2 en-US ... 20 th; the companion runtime's PnRtConfig.language)
+ void dm_guest_heap_range(uint64_t *base, size_t *open_len);   // hle_svc.c: the guest heap's base and opened length (guest addresses), 0 / 0 when none
+ void dm_guest_alias_range(uint64_t *base, size_t *cap);   // hle_svc.c: the alias region as this run has it (guest address and size: the run's, not the profile's mem_alias), 0 / 0 before the block is reserved
+ int dm_guest_heap_read(uint64_t addr, void *out, size_t len);    // hle_svc.c: hole-free guest heap read for the cheat VM (under the memory lock); 0 = ok, 1 = a byte outside the opened span
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+index c957a04..2b81e09 100644
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -39,6 +39,7 @@ typedef struct {
+     _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
+     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock)
+     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
++    _Atomic uint64_t played_bytes;     // bytes consumed from queued guest buffers since open (GetAudioOutPlayedSampleCount)
+     int host_out;                      // PEANUTS: the in-process audio renderer's output (dm_pcmout_open): no feeder ring by default (aa_open)
+ } aout;
+ 
+@@ -90,7 +91,7 @@ static void *event_notify(void *p) {
+ // Take n bytes from the pending queue and hand them to the output side; once a whole block has played, move it to released and notify the ordinary thread.
+ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // PEANUTS: pad 0 (the feeder thread, aa_feeder) takes what is queued, counts and pads nothing, and returns the bytes it took; pad 1 is the callback's
+     int released = 0;
+-    int16_t *s16 = (int16_t *)dst; const uint64_t n0 = n;
++    int16_t *s16 = (int16_t *)dst; const uint64_t n0 = n; uint64_t played = 0;
+     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
+     while (n) {
+         uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_acquire);
+@@ -101,7 +102,7 @@ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // PEANUT
+         gbuf *b = a->q[qh & (QMAX - 1)];
+         uint64_t k = b->size - a->pos; if (k > n) k = n;
+         memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+-        dst += k; n -= k; a->pos += k;
++        dst += k; n -= k; a->pos += k; played += k;
+         if (a->pos >= b->size) {
+             uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
+             uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
+@@ -119,6 +120,7 @@ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // PEANUT
+         float v; memcpy(&v, &vb, 4);
+         for (uint64_t i = 0; i < ns; i++) { float x = s16[i] * v; s16[i] = (int16_t)(x > 32767.f ? 32767.f : x < -32768.f ? -32768.f : x); }
+     }
++    if (played) atomic_fetch_add_explicit(&a->played_bytes, played, memory_order_relaxed);
+     if (released) {
+         if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
+         if (a->rel_sem) plat_sem_signal(a->rel_sem);
+@@ -556,6 +558,10 @@ HLE_FORCE("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", "buffers appe
+     aout *a = ao(g);
+     return atomic_load_explicit(&a->q_tail, memory_order_acquire) - atomic_load_explicit(&a->q_head, memory_order_acquire);
+ }
++HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "sample-frames played since open", uint64_t, h_au_PlayedSamples, const void *g) {
++    const aout *a = ao(g);
++    return atomic_load_explicit(&a->played_bytes, memory_order_acquire) / (2 * (uint64_t)a->ch);
++}
+ HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
+ HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }
+ HLE_FORCE("_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE", "device name; the host has only the default device", const char *, h_au_Name, const void *g) { (void)g; return "DeviceOut"; }
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 5bde35e..6f9d689 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -66,6 +66,7 @@ typedef struct {
+     int txn_root;                    // canonical mount entry for this backing transaction, or -1
+     int save;                        // mounted as save data (a transaction, or its read-only fallback): Unmount frees its name (h_fs_Unmount)
+     int held;                        // a save the game has mounted and not unmounted since: another mount of its name fails (mount_rom_ex)
++    int journal_reported;            // one warning per blocked save transaction, under its write lock
+     _Atomic int poison;              // failure state belongs to this backing, not to the process
+     _Atomic uint64_t first_write_ns;
+ } mount_t;
+@@ -427,6 +428,7 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
+         else {
+             strlcpy(g_mnt[s].commit, dir, sizeof g_mnt[0].commit);
+             g_mnt[s].txn_root = s;
++            g_mnt[s].journal_reported = 0;   // a mount slot can be reused
+             atomic_store(&g_mnt[s].poison, 0);
+             atomic_store(&g_mnt[s].first_write_ns, 0);
+             strlcpy(g_mnt[s].dir, work, sizeof g_mnt[0].dir); }
+@@ -1155,7 +1157,12 @@ static Result commit_mount_locked(int i, int *notify_error) {
+     }
+     char neu[1100]; snprintf(neu, sizeof neu, "%s.new", g_mnt[i].commit);
+     Result r = RES_OK; int sr;
+-    if (save_journal_pending(g_mnt[i].commit)) { LOG("[RED] save commit: an earlier commit's journal (%s.pend1 / .pend2) could not be finished; this commit is refused (it is finished at the next mount)", g_mnt[i].commit); r = RES_FAIL; }   // PEANUTS
++    // a game can retry thousands of times. Keep trying recovery, but don't bury the original error in identical warnings.
++    int pending = save_journal_pending(g_mnt[i].commit);
++    if (pending && !g_mnt[txn].journal_reported)
++        LOG("[RED] save commit: an earlier commit's journal (%s.pend1 / .pend2) could not be finished; commits are refused until recovery succeeds", g_mnt[i].commit);
++    g_mnt[txn].journal_reported = pending;
++    if (pending) r = RES_FAIL;
+     else if (!access(neu, F_OK) && rm_tree(neu)) { LOG("[RED] save commit: cannot clear the %s left over errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
+     else if (plat_clone_changed(g_mnt[i].dir, g_mnt[i].commit, neu)) {   // PEANUTS: a copy of what changed (#571)
+         LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index b58ae45..d697311 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -634,9 +634,16 @@ HLE_FORCE("_ZN2nn3hid14DisconnectNpadERKj", "disconnect a controller: the front
+         if (!atomic_exchange(&said, 1)) LOG("hid: the game disconnects npad %#x, the console's own controls: they stay connected, as on a console (said once)", *id);
+         return;
+     }
+-    LOG("hid: the game disconnects npad %#x (player %d)", id ? *id : 0, p + 1);
++    // An npad with no controller has nothing to let go, and its style does not change. A game may ask that of every npad each frame, and an event for each call
++    // sent it back to look at its controllers every time
++    if (!id || !style_of(*id)) {
++        static _Atomic uint32_t said_empty; uint32_t bit = id ? id_bit(*id) : 0;
++        if (!(atomic_fetch_or(&said_empty, bit) & bit) && bit) LOG("hid: the game disconnects npad %#x, which has no controller: nothing to do (said once)", *id);
++        return;
++    }
++    LOG("hid: the game disconnects npad %#x (player %d)", *id, p + 1);
+     void (*fn)(int, int, int) = atomic_load(&g_assign_fn);
+-    if (p >= 0 && fn) { fn(DM_PAD_DISCONNECT, p, 0); style_changed(id ? *id : 0); }
++    if (p >= 0 && fn) { fn(DM_PAD_DISCONNECT, p, 0); style_changed(*id); }
+ }
+ static uint32_t g_hold_type;
+ HLE_FORCE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "Joy-Con hold orientation; the host only records it", void, h_hid_HoldType, int t) { g_hold_type = (uint32_t)t; }
+@@ -997,6 +1004,16 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "dual Joy-Con
+ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con current state (not connected on the host)", void, h_hid_StateJoyLeft, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYLEFT); }
+ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYRIGHT); }
+ 
++// HOME is handled by the front end. Keep the game's accidental press setting per npad, including before a controller connects.
++static _Atomic uint32_t g_home_protection;
++HLE_FORCE("_ZN2nn3hid44IsUnintendedHomeButtonInputProtectionEnabledERKj", "read the HOME button setting for this npad", bool, h_hid_GetHomeProtection, const uint32_t *id) {
++    return (atomic_load(&g_home_protection) & id_bit(*id)) != 0;
++}
++HLE_FORCE("_ZN2nn3hid41EnableUnintendedHomeButtonInputProtectionERKjb", "remember the HOME button setting for this npad", void, h_hid_SetHomeProtection, const uint32_t *id, bool enabled) {
++    if (enabled) atomic_fetch_or(&g_home_protection, id_bit(*id));
++    else atomic_fetch_and(&g_home_protection, ~id_bit(*id));
++}
++
+ static uint32_t g_comm_mode, g_hh_mode;
+ HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)g_hold_type; }
+ HLE_FORCE("_ZN2nn3hid24GetSupportedNpadStyleSetEv", "supported controller styles: all", uint32_t, h_hid_GetStyles, void) { return g_styles_supported; }
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+index 8a0b63b..9e6924a 100644
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -238,6 +241,14 @@ HLE_FORCE("_ZN2nn2oe29BeginAutoSleepDisabledSectionEv", "open an auto-sleep disa
+ HLE_FORCE("_ZN2nn2oe27EndAutoSleepDisabledSectionEv", "close an auto-sleep disabled section (through am)", void, h_oe_NoSleepEnd, void) { if (g_nosleep > 0) g_nosleep--; }
+ HLE_FORCE("_ZN2nn2oe19IsAutoSleepDisabledEv", "whether an auto-sleep disabled section is open", unsigned, h_oe_NoSleepQ, void) { return g_nosleep > 0; }
+ HLE_FORCE("_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv", "whether the application requested an inactivity extension", unsigned, h_oe_InactivityExtQ, void) { return g_inactivity_mode != 0; }
++// Super Smash Bros. Ultimate (build 21450C647B8C5940): the Sound Test scene (Vault > Sounds) switches the handheld screen's backlight for "listen with the screen off" and sets how the TV's power follows
++// the console, all through am. With oe::Initialize taken over there is no applet proxy: the SDK's own SwitchLcdBacklightOn read through 0 at sdk+0x32daa0 as the scene was built. The host never turns the screen off
++HLE_FORCE("_ZN2nn2oe20SwitchLcdBacklightOnEv", "handheld screen backlight on (through am); the host never turns the screen off", void, h_oe_LcdOn, void) {}
++HLE_FORCE("_ZN2nn2oe21SwitchLcdBacklightOffEv", "handheld screen backlight off (through am); the host never turns the screen off", void, h_oe_LcdOff, void) {}
++HLE_FORCE("_ZN2nn2oe27SetTvPowerStateMatchingModeENS0_24TvPowerStateMatchingModeE", "whether the TV's power follows the console's (through am); the host has no TV link", void, h_oe_TvPowerMatch, int mode) { (void)mode; }
++HLE_FORCE_BIG("_ZN2nn2oe28RequestToRelaunchApplicationEv", "the game asks the system to start it again (through am): the host has no relaunch, the call is logged and ignored", void, h_oe_Relaunch, void) {
++    static int once; if (!once++) LOG("[RED] oe: RequestToRelaunchApplication called: ignored (the host does not start the game again)");
++}
+ // Hyrule Warriors: Age of Calamity (SDK 9.6.0, main+0x8d1238): the copyright frame buffer, an overlay the system draws only into screenshots and recordings. The SDK hands the buffer to am as transfer memory
+ // (svcCreateTransferMemory, then a null applet proxy). The host has no system capture, so it keeps nothing
+ HLE_FORCE("_ZN2nn2oe30InitializeCopyrightFrameBufferEPvm", "copyright overlay buffer (for screenshots / recording, through am); the host has no system screenshot", void, h_oe_CopyrightInit, void *buf, size_t n) { (void)buf; (void)n; }
+@@ -327,7 +338,7 @@ HLE_FORCE("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", "default display resol
+ }
+ HLE_FORCE_BIG("_ZN2nn2oe38GetDefaultDisplayResolutionChangeEventEPNS_2os11SystemEventE", "default display resolution change event: signalled when the operation mode changes",   // PEANUTS: on the big host stack, as it logs (Resident Evil 4 crashed going to Home: the log line ran a game thread off its stack)
+           void, h_oe_DefResEv, void *ev) {
+-    hle_bind_system_event(ev, 0);
++    hle_bind_system_event(ev, 1);   // Horizon's event is EventClearMode_AutoClear: TryWaitSystemEvent consumes the signal without a separate ClearSystemEvent
+     int n = atomic_load(&g_defres_n);
+     for (int i = 0; i < n; i++) if (g_defres_ev[i] == ev) return;
+     if (n < DEFRES_EV) { g_defres_ev[n] = ev; atomic_store(&g_defres_n, n + 1); }
+@@ -474,6 +485,15 @@ static void dm_lang(char out[8]) {
+         else if (strcmp(e, out)) LOG("language: DM_LANG=%s is %s", e, out);
+     }
+ }
++// The same language as 1 + its index in Horizon's language list (nn::settings::Language, the order of set's available language codes; Eden's Settings::Language
++// has the same order): what a companion's "msbt:" texts are read in (engine/peanuts/rt/peanuts_rt.h PnRtConfig.language). zh-CN and zh-TW are the list's
++// older Chinese entries, which dm_lang_code never gives
++int dm_lang_index(void) {
++    static const char *const codes[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR", "pl", "th"};
++    char c[8]; dm_lang(c);
++    for (int i = 0; i < (int)(sizeof codes / sizeof *codes); i++) if (!strcmp(c, codes[i])) return i + 1;
++    return 2;
++}
+ 
+ // nn::settings::LanguageCode = struct { char string[8]; }, 8 bytes returned by value in x0
+ HLE_FORCE("_ZN2nn2oe18GetDesiredLanguageEv", "system language query; value from DM_LANG", uint64_t, h_oe_GetLang, void) {
+diff --git a/dm/host/main.c b/dm/host/main.c
+index edd34fb..f5471c4 100644
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -43,7 +43,7 @@ static void guest_main(void) {
+     { void dm_guest_spawn_selftest(void); dm_guest_spawn_selftest(); }   // DM_GUEST_SPAWN_TEST self-test of host-created guest threads (hle_guestthread.c)
+     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
+     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
+-    LOG(">>> nnMain"); ((fn0)req("nnMain"))();
++    LOG(">>> nnMain"); ((fn2)req("nnMain"))((uint64_t)g_argc, (uint64_t)g_argv);
+     LOG("nnMain returned");
+ }
+ 
+diff --git a/dm/peanuts/import/nx_direct.c b/dm/peanuts/import/nx_direct.c
+index 74f0d4d..44236d9 100644
+--- a/dm/peanuts/import/nx_direct.c
++++ b/dm/peanuts/import/nx_direct.c
+@@ -392,13 +392,9 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
+     if (urom >= 0) {
+         rom_nca = &upd_prog; rom_sec = urom; role = "update";
+         if (upd_prog.sec[urom].crypt_type == 4) {
+-            if (brom < 0) {
+-                // Stub base with no RomFS: only valid if update's BKTR carries all bytes itself (checked by nx_nca_set_base / reloc)
+-                if (!has_base_prog) NX_FAIL("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
+-                NX_FAIL("the update v%u patches the base game's RomFS, which the base dump lacks", upd->version);
+-            }
+-            if (!crypt_supported(&base_prog, brom, 0, "base")) goto fail;
+-            if (nx_nca_set_base(&upd_prog, urom, &base_prog, brom)) goto fail;
++            if (!has_base_prog) NX_FAIL("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
++            if (brom >= 0 && !crypt_supported(&base_prog, brom, 0, "base")) goto fail;
++            if (nx_nca_set_update_base(&upd_prog, urom, &base_prog, brom, upd->version)) goto fail;   // (a base with no RomFS section: the update must carry every byte itself)
+         }
+     } else if (brom >= 0) {
+         rom_nca = &base_prog; rom_sec = brom;
+@@ -698,9 +694,9 @@ NxRomfs *nximport_romfs_open(const char *spec) {
+         if (urom >= 0) {
+             r->top = &r->upd; r->sec = urom; role = "update";
+             if (r->upd.sec[urom].crypt_type == 4) {
+-                if (brom < 0) NX_FAIL("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
+-                if (!crypt_supported(&r->base, brom, 0, "base")) goto fail;
+-                if (nx_nca_set_base(&r->upd, urom, &r->base, brom)) goto fail;
++                if (!r->has_base) NX_FAIL("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
++                if (brom >= 0 && !crypt_supported(&r->base, brom, 0, "base")) goto fail;
++                if (nx_nca_set_update_base(&r->upd, urom, &r->base, brom, upd->version)) goto fail;
+             }
+         } else if (brom >= 0) {
+             r->top = &r->base; r->sec = brom;
+diff --git a/dm/peanuts/import/nx_internal.h b/dm/peanuts/import/nx_internal.h
+index 8177f97..ff37c93 100644
+--- a/dm/peanuts/import/nx_internal.h
++++ b/dm/peanuts/import/nx_internal.h
+@@ -99,6 +99,7 @@ int nx_nca_open_store(NxNca *n, const NxContainer *c, const NxEntry *e, NxStore
+ void nx_nca_close(NxNca *n);
+ int nx_nca_find_section(const NxNca *n, int fs_type);   // the first section of that type (an ExeFS is the lowest PFS0), -1 none
+ int nx_nca_set_base(NxNca *patch, int sec, NxNca *base, int base_sec);   // a BKTR section's base RomFS section; loads the tables
++int nx_nca_set_update_base(NxNca *upd, int sec, NxNca *base, int base_sec, uint32_t version);   // the same for an update's RomFS over its game's base, whose program NCA may have no RomFS (base_sec < 0)
+ // the section's bytes: decrypted, virtual for BKTR, and for a compressed section the data level [data_off, data_off + the decompressed size) decompressed
+ // (the hash layers before data_off stay raw, so the trees' data_off-relative offsets hold for every section)
+ int nx_sec_read(NxNca *n, int sec, uint64_t off, void *buf, size_t len);
+diff --git a/dm/peanuts/import/nx_nca.c b/dm/peanuts/import/nx_nca.c
+index 6383c53..3c7607c 100644
+--- a/dm/peanuts/import/nx_nca.c
++++ b/dm/peanuts/import/nx_nca.c
+@@ -443,6 +443,19 @@ fail:
+     free(rb); free(sb); if (b) { free(b->r); free(b->s); free(b); } return -1;
+ }
+ 
++// A base whose program NCA has no RomFS section (Batman: Arkham Knight's 7 MB base, only ExeFS and a logo) gives the patch no base: its relocations must then all point
++// into the update's own data. One that points into the base is refused here, before a check of the hash levels would read it and call the update damaged
++int nx_nca_set_update_base(NxNca *upd, int s, NxNca *base, int base_sec, uint32_t version) {
++    if (nx_nca_set_base(upd, s, base_sec >= 0 ? base : NULL, base_sec)) return -1;
++    if (base_sec >= 0) return 0;
++    const NxBktr *b = upd->sec[s].bktr;
++    for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt) {
++        nx_err("the update v%u reads parts of the base game's RomFS, and the base has no RomFS: the base is not the one this update was made for", version);
++        return -1;
++    }
++    return 0;
++}
++
+ static const NxReloc *find_reloc(const NxBktr *b, uint64_t v) { return find_reloc_in(b->r, b->nr, v); }
+ static const NxSubsec *find_sub(const NxBktr *b, uint64_t p) {
+     uint32_t lo = 0, hi = b->ns;
+@@ -757,7 +770,8 @@ int nx_nca_open_store(NxNca *n, const NxContainer *c, const NxEntry *e, NxStore
+     if (kg >= 32 || kaek > 2) { snprintf(n->key_why, sizeof n->key_why, "key generation %d / key area index %d out of range", kg, kaek); }
+     else if (n->has_rights) {
+         uint8_t tk[16];
+-        if (!find_titlekey(c, n->hdr + 0x230, tk)) snprintf(n->key_why, sizeof n->key_why, "no ticket for its rights id (not in the file, nor in title.keys)");
++        if (!find_titlekey(c, n->hdr + 0x230, tk)) snprintf(n->key_why, sizeof n->key_why, "%s", c && c->personal
++                ? "no ticket it can be read with: the file's is personalized (its title key is wrapped for one console)" : "no ticket for its rights id (not in the file, nor in title.keys)");
+         else if (!nx_keys.has_titlekek[kg]) snprintf(n->key_why, sizeof n->key_why, "prod.keys has no titlekek_%02x", kg);
+         else { NxAes k; nx_aes_init(&k, nx_keys.titlekek[kg]); nx_aes_decrypt_block(&k, tk, tk); nx_aes_init(&n->key, tk); memcpy(n->key_raw, tk, 16); n->key_ok = 1; }
+     } else {
+diff --git a/dm/peanuts/import/nximport.c b/dm/peanuts/import/nximport.c
+index 827f542..6935462 100644
+--- a/dm/peanuts/import/nximport.c
++++ b/dm/peanuts/import/nximport.c
+@@ -691,13 +691,7 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
+             int ex = nx_nca_find_section(pn, NX_FS_PFS0), ro = nx_nca_find_section(pn, NX_FS_ROMFS);
+             if (ro >= 0 && pn->sec[ro].crypt_type == 4) {
+                 if (!base_prog) NX_FAIL("the update v%u patches the base game's RomFS: the base %s must be among the inputs", t->version, base_title_id);
+-                // PEANUTS: a base whose program NCA has no RomFS section (Batman: Arkham Knight's 7 MB base, only ExeFS and a logo) gives the patch no base: its
+-                // relocations must then all point into the update's own data. One that points into the base is refused here, before the check below would
+-                // read it and call the update damaged
+-                if (nx_nca_set_base(pn, ro, base_rom >= 0 ? base_prog : NULL, base_rom)) goto out;
+-                if (base_rom < 0) { const NxBktr *b = pn->sec[ro].bktr;   // PEANUTS
+-                    for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt)
+-                        NX_FAIL("the update v%u reads parts of the base game's RomFS, and the base %s has no RomFS: the base is not the one this update was made for", t->version, base_title_id); }
++                if (nx_nca_set_update_base(pn, ro, base_prog, base_rom, t->version)) goto out;   // (a base with no RomFS section: the update must carry every byte itself)
+                 // the patched image against the update's own hash levels (an NCZ was checked whole already): what the update carries and what it maps from the
+                 // base, as the writer reads it. The base's bytes are checked against the base's levels on the way (bktr_read), so each file is named for its own
+                 // PEANUTS: over a base with no RomFS every byte it checks is the update's own
+diff --git a/dm/peanuts/peanuts.c b/dm/peanuts/peanuts.c
+index 12f0adf..a8096a8 100644
+--- a/dm/peanuts/peanuts.c
++++ b/dm/peanuts/peanuts.c
+@@ -789,11 +789,14 @@ int nxhost_peanuts_haptic(float *amplitude, int *ms, int *respect_system, int *k
+ static _Atomic int g_rt_state;   // 0 pending, 1 loaded, 2 no package, 3 pn_rt_create refused
+ int nxhost_peanuts_rt_state(void) { return atomic_load(&g_rt_state); }
+ 
+-// The running title, from the pack folder's name: the app's packs/<title ID>, or <title ID>-work/android-pack beside the dump. 0 when neither
++// The running title: the profile's program ID (game.tsv program_id, which is the title ID in every profile). The pack folder's name could not tell it for a
++// code-mod build (<build>/<title ID>/mod-<hash>/pack: 0, so another title's package could load and <title ID>-work/peanuts was not searched). Without a profile
++// value, from the folder's name: the app's packs/<title ID>[-mod-<hash>], <title ID>-work/android-pack beside the dump, or <title ID>/mod-<hash>/pack. 0 when none
+ static uint64_t rt_running_title(void) {
++    if ((uint64_t)DM_GAME_PROGRAM_ID) return (uint64_t)DM_GAME_PROGRAM_ID;
+     const char *p = dm_module_dir(); if (!p) return 0;
+     char buf[768]; snprintf(buf, sizeof buf, "%s", p);
+-    for (int up = 0; up < 2; up++) {
++    for (int up = 0; up < 3; up++) {
+         size_t l = strlen(buf); while (l && buf[l - 1] == '/') buf[--l] = 0;
+         char *slash = strrchr(buf, '/'); const char *base = slash ? slash + 1 : buf;
+         if (strlen(base) >= 16) { char *end; uint64_t t = strtoull(base, &end, 16); if (end - base == 16 && (*end == 0 || *end == '-')) return t; }
+@@ -953,6 +956,7 @@ static void rt_start(void) {
+     c.romfs_dir = base_romfs[0] ? base_romfs : NULL;
+     c.romfs_overlay_dirs = getenv("DM_ROMFS_OVERLAY");   // the mods' folders the game's rom: mount reads first (hle_fs.c): a companion sees the files the game sees (Luminescent Platinum's companion tells the mod by one of its files)
+     c.title_id = title;
++    c.language = dm_lang_index();   // the language the game is given (hle_oe.c, DM_LANG): a companion's "msbt:" texts follow it (0 read American English whatever the game showed)
+     // The whole NSO build id when the launcher hands it (PN_BUILD_ID, dev.peanuts.build.GameEnv: 64 hex digits; the host's own is the first 8 bytes): a package's native
+     // module may list whole ids and refuse a prefix. Taken only when it begins with the host's
+     const char *full = getenv("PN_BUILD_ID");
+diff --git a/dm/peanuts/peanuts_nsp.c b/dm/peanuts/peanuts_nsp.c
+index 0b54afd..4c1b754 100644
+--- a/dm/peanuts/peanuts_nsp.c
++++ b/dm/peanuts/peanuts_nsp.c
+@@ -234,9 +234,9 @@ romfs_img *pn_nsp_open(const char *spec, uint64_t title_id, const char *main_bui
+         if (uro >= 0) {
+             a->top = &a->upd; a->sec = uro; role = "update";
+             if (a->upd.sec[uro].crypt_type == 4) {
+-                if (brom < 0) BAD("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
+-                if (!crypt_ok(&a->base, brom, 0, "base", why, wn)) goto bad;
+-                if (nx_nca_set_base(&a->upd, uro, &a->base, brom)) BAD("the update's patch tables: %s", nximport_last_error());
++                if (!a->has_base) BAD("the update v%u patches the base game's RomFS: the base dump must be among the files", upd->version);
++                if (brom >= 0 && !crypt_ok(&a->base, brom, 0, "base", why, wn)) goto bad;
++                if (nx_nca_set_update_base(&a->upd, uro, &a->base, brom, upd->version)) BAD("the update's patch tables: %s", nximport_last_error());   // (a base with no RomFS section too)
+             }
+         } else if (brom >= 0) {
+             a->top = &a->base; a->sec = brom;
+diff --git a/dm/peanuts/rt/CMakeLists.txt b/dm/peanuts/rt/CMakeLists.txt
+index 430d710..71c3fba 100644
+--- a/dm/peanuts/rt/CMakeLists.txt
++++ b/dm/peanuts/rt/CMakeLists.txt
+@@ -147,6 +147,12 @@ if(PEANUTS_RT_TEST)
+   add_test(NAME svc_test COMMAND svc_test)
+   add_test(NAME gaps_test COMMAND gaps_test ${CMAKE_CURRENT_BINARY_DIR}/gaps_test.scratch)
+   add_test(NAME vka_readback_test COMMAND vka_readback_test)
++  # The shim's VFS: a package path ("file:", "romfs:", an overlay, a provider RomFS) never leaves its folder
++  add_executable(vfs_test test/vfs_test.cpp)
++  target_link_libraries(vfs_test PRIVATE peanuts_rt)
++  target_include_directories(vfs_test PRIVATE ${PNRT_DIR}/shim ${PNRT_DIR} ${PNRT_INC_ROOT} ${PNRT_THIRD_PARTY})
++  target_compile_definitions(vfs_test PRIVATE PNRT=1 EDEN_DSMOD_BUILD_DEV_TOOLS=0)
++  add_test(NAME vfs_test COMMAND vfs_test ${CMAKE_CURRENT_BINARY_DIR}/vfs_test.scratch)
+   add_executable(rt_test test/rt_test.cpp)
+   target_link_libraries(rt_test PRIVATE peanuts_rt)
+   target_include_directories(rt_test PRIVATE ${PNRT_THIRD_PARTY}/stb ${PNRT_THIRD_PARTY})
+@@ -155,6 +161,12 @@ if(PEANUTS_RT_TEST)
+   target_link_libraries(aux_sink_test PRIVATE peanuts_rt)
+   target_include_directories(aux_sink_test PRIVATE ${PNRT_DIR}/shim ${PNRT_INC_ROOT} ${PNRT_THIRD_PARTY})
+   target_compile_definitions(aux_sink_test PRIVATE PNRT=1 EDEN_DSMOD_BUILD_DEV_TOOLS=0)
++  # The caps a package meets: manifest numbers, a wide image blit, deep JSON, an MSBT bomb, image headers larger than their data
++  add_executable(limits_test test/limits_test.cpp)
++  target_link_libraries(limits_test PRIVATE peanuts_rt)
++  target_include_directories(limits_test PRIVATE ${PNRT_DIR}/shim ${PNRT_INC_ROOT} ${PNRT_THIRD_PARTY})
++  target_compile_definitions(limits_test PRIVATE PNRT=1 EDEN_DSMOD_BUILD_DEV_TOOLS=0)
++  add_test(NAME limits_test COMMAND limits_test)
+   # R6: the host's .nup RomFS provider (dm/peanuts/peanuts_nup.c over dm/host/nup_image.h) read on this PC. nup_image.h
+   # includes dm/host/plat/plat.h, which refuses any target but Apple / Android arm64: the provider unit alone is compiled
+   # as if for Android (declarations only; nothing of plat.h is called but plat_sha256, which nup_test defines over the
+@@ -168,4 +180,11 @@ if(PEANUTS_RT_TEST)
+       COMPILE_OPTIONS "-Wno-unused-function;-std=gnu11")
+     set_source_files_properties(${PNRT_DIR}/../../third_party/zstd/zstddeclib.c PROPERTIES COMPILE_OPTIONS "-O2;-w")
+   endif()
++  # The lift rule (PORT.md): given an exported Eden Duo v1.4.0 tree, -DPNRT_EDEN_TREE=<tree>, ctest also runs check_pnrt_marks.py.
++  # Off without it (CI has no Eden Duo tree and fetches nothing).
++  set(PNRT_EDEN_TREE "" CACHE PATH "Eden Duo source tree of the lifted release, for the PNRT marks check (optional)")
++  if(PNRT_EDEN_TREE)
++    find_package(Python3 REQUIRED COMPONENTS Interpreter)
++    add_test(NAME pnrt_marks COMMAND ${Python3_EXECUTABLE} ${PNRT_DIR}/test/check_pnrt_marks.py ${PNRT_EDEN_TREE})
++  endif()
+ endif()
+diff --git a/dm/peanuts/rt/mods/engine_ichigo.cpp b/dm/peanuts/rt/mods/engine_ichigo.cpp
+index eb50472..28214bf 100644
+--- a/dm/peanuts/rt/mods/engine_ichigo.cpp
++++ b/dm/peanuts/rt/mods/engine_ichigo.cpp
+@@ -140,6 +140,11 @@ bool ModRuntime::DecodeSosXtx(std::span<const u8> raw, Image& out) {
+         return false;
+     if (width > 16384 || height > 16384) // PNRT: the largest Switch texture; larger, the u32 size math wrapped
+         return false;
++    // PNRT: fewer pixel bytes than the texture's blocks (or texels) is refused before the image is allocated
++    if (pixels.size() < (format == FormatBc1 ? u64{(width + 3) / 4} * ((height + 3) / 4) * 8
++                         : format == FormatBc3 || format == FormatBc7 ? u64{(width + 3) / 4} * ((height + 3) / 4) * 16
++                                                                      : u64{width} * height * 4))
++        return false;
+     if (format == FormatBc1 || format == FormatBc3 || format == FormatBc7) {
+         const u32 block_bytes = format == FormatBc1 ? 8u : 16u;
+         const u32 wide = (width + 3) / 4, tall = (height + 3) / 4;
+diff --git a/dm/peanuts/rt/mods/engine_mercury.cpp b/dm/peanuts/rt/mods/engine_mercury.cpp
+index 19efb8c..d935964 100644
+--- a/dm/peanuts/rt/mods/engine_mercury.cpp
++++ b/dm/peanuts/rt/mods/engine_mercury.cpp
+@@ -143,6 +143,12 @@ bool ModRuntime::DecodeBctex(std::span<const u8> file, Image& out) {
+         return false;
+     }
+     static constexpr u32 FormatBc1 = 0x42, FormatBc3 = 0x44;
++    // PNRT: fewer pixel bytes than the texture's blocks (or texels) is refused before the image is allocated
++    if (pixels.size() < (format == FormatBc1 ? u64{(width + 3) / 4} * ((height + 3) / 4) * 8
++                         : format == FormatBc3 ? u64{(width + 3) / 4} * ((height + 3) / 4) * 16
++                                               : u64{width} * height * 4)) {
++        return false;
++    }
+     if (format == FormatBc1 || format == FormatBc3) {
+         // Block-compressed. The tiling works on 4x4 blocks rather than pixels, so the deswizzle
+         // runs over a grid a quarter the size with the block as its unit. Dread's fonts are BC3,
+diff --git a/dm/peanuts/rt/mods/mod_actions.cpp b/dm/peanuts/rt/mods/mod_actions.cpp
+index 686d4d6..0374514 100644
+--- a/dm/peanuts/rt/mods/mod_actions.cpp
++++ b/dm/peanuts/rt/mods/mod_actions.cpp
+@@ -194,7 +194,7 @@ const DataPoint* ModRuntime::ResolveElementPoint(const std::string& name, s64& i
+         return nullptr;
+     }
+     const s64 i = std::stoll(name.substr(digits));
+-    if (i >= std::max<s64>(1, base->second.count) && base->second.count_bind.empty()) {
++    if (i >= std::max<s64>(1, base->second.count)) { // PNRT: also with a count_bind: the index stays within the parsed count
+         return nullptr;
+     }
+     index = i;
+@@ -669,6 +669,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
+                 }
+                 const u32 hold0 = std::max(2u, action.frames);
+                 PressToken(token, hold0);
++                times = std::min(times, 255u); // PNRT: a press queue of at most 255 presses (a counter's distance was any u32)
+                 for (u32 i = 1; i < times; ++i) {
+                     press_queue.push_back(ScheduledPress{
+                         token, tick_count + static_cast<u64>(i) * action.gap, hold0});
+@@ -687,6 +688,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
+         }
+         const u32 hold = std::max(2u, action.frames);
+         PressToken(token, hold);
++        times = std::min(times, 255u); // PNRT: as above
+         for (u32 i = 1; i < times; ++i) {
+             press_queue.push_back(
+                 ScheduledPress{token, tick_count + static_cast<u64>(i) * action.gap, hold});
+diff --git a/dm/peanuts/rt/mods/mod_assets.cpp b/dm/peanuts/rt/mods/mod_assets.cpp
+index bf804b2..de43403 100644
+--- a/dm/peanuts/rt/mods/mod_assets.cpp
++++ b/dm/peanuts/rt/mods/mod_assets.cpp
+@@ -312,6 +312,8 @@ bool ModRuntime::DecodeDds(std::span<const u8> file, Image& out) {
+     const size_t avail = file.size() - data_off;
+     const u32 block_bytes = bc1 ? 8u : 16u;
+     const u32 wide = (w + 3) / 4, tall = (h + 3) / 4;
++    if (u64{wide} * tall * block_bytes > avail) // PNRT: refused before the allocation: a header alone asked for up to 1 GiB
++        return false;
+     std::vector<u8> rgba(static_cast<size_t>(w) * h * 4, 0);
+     size_t src = 0;
+     for (u32 by = 0; by < tall; ++by) {
+diff --git a/dm/peanuts/rt/mods/mod_manifest.cpp b/dm/peanuts/rt/mods/mod_manifest.cpp
+index 5261995..89e5d87 100644
+--- a/dm/peanuts/rt/mods/mod_manifest.cpp
++++ b/dm/peanuts/rt/mods/mod_manifest.cpp
+@@ -139,17 +139,21 @@ s64 ParseNumber(const nlohmann::json& value, s64 fallback = 0) {
+ }
+ 
+ // Coordinates accept decimal JSON numbers; game addresses keep integer parsing.
++// PNRT: a package's numbers are capped where they are read (rects and offsets at +-(1 << 20) as mod_ui_expand.cpp's Unbounded,
++// canvases at 8192, counts and repeats below): a page, a list or a decode of any size the package asks for was allocated or
++// looped over whole. The published packages stay far below every cap (rects 4000, canvas 1240x1080 and 1080x1620).
++constexpr s64 PnrtMaxCoordinate = s64{1} << 20;
++constexpr u32 PnrtMaxCanvas = 8192;
++constexpr s64 PnrtMaxCount = 4096, PnrtMaxRepeat = 65536;
+ s32 ParseCoordinate(const nlohmann::json& value) {
+     if (value.is_number_float()) {
+         const double n = value.get<double>();
+         if (!std::isfinite(n))
+             return 0;
+-        return static_cast<s32>(
+-            std::round(std::clamp(n, static_cast<double>(std::numeric_limits<s32>::min()),
+-                                  static_cast<double>(std::numeric_limits<s32>::max()))));
++        return static_cast<s32>(std::round(std::clamp(n, -static_cast<double>(PnrtMaxCoordinate), // PNRT: capped
++                                                      static_cast<double>(PnrtMaxCoordinate))));
+     }
+-    return static_cast<s32>(std::clamp<s64>(ParseNumber(value), std::numeric_limits<s32>::min(),
+-                                            std::numeric_limits<s32>::max()));
++    return static_cast<s32>(std::clamp<s64>(ParseNumber(value), -PnrtMaxCoordinate, PnrtMaxCoordinate)); // PNRT: capped
+ }
+ 
+ ValueType ParseValueType(const std::string& text) {
+@@ -289,7 +293,7 @@ void ParsePoints(const nlohmann::json& points_json, Manifest& manifest) {
+                 point.chain.push_back(0);
+             }
+         }
+-        point.count = def.contains("count") ? ParseNumber(def.at("count")) : 1;
++        point.count = def.contains("count") ? std::min(ParseNumber(def.at("count")), PnrtMaxCount) : 1; // PNRT: capped
+         point.count_bind = def.value("count_bind", std::string{});
+         // Integer post-read modifiers: shift, mask, bit (= shift n, mask 1), popcount.
+         if (def.contains("shift")) {
+@@ -557,7 +561,7 @@ std::optional<ScrollRegion> ParseScrollRegion(const nlohmann::json& j) {
+     ScrollRegion r;
+     r.id = j.at("id").get<std::string>();
+     for (size_t i = 0; i < 4; ++i) {
+-        r.rect[i] = static_cast<s32>(ParseNumber(j.at("rect")[i]));
++        r.rect[i] = static_cast<s32>(std::clamp<s64>(ParseNumber(j.at("rect")[i]), -PnrtMaxCoordinate, PnrtMaxCoordinate)); // PNRT: capped
+     }
+     r.count_bind = j.value("count_bind", std::string{});
+     r.row_h = static_cast<s32>(j.contains("row_h") ? ParseNumber(j.at("row_h")) : 0);
+@@ -1199,7 +1203,7 @@ void ParseMapAreasInto(const nlohmann::json& areas,
+                 }
+                 DynamicMarkerDef dm;
+                 dm.group = d.value("group", std::string{});
+-                dm.count = d.contains("count") ? ParseNumber(d.at("count")) : 0;
++                dm.count = d.contains("count") ? std::min(ParseNumber(d.at("count")), PnrtMaxCount) : 0; // PNRT: capped
+                 dm.x = d.value("x", std::string{});
+                 dm.y = d.value("y", std::string{});
+                 dm.kind = d.value("kind", std::string{});
+@@ -1472,14 +1476,14 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
+     manifest.format = json.value("format", 1u);
+     manifest.name = json.value("name", std::string{"dual screen mod"});
+     manifest.poll_hz = json.value("poll_hz", 60u);
+-    manifest.canvas_w = json.value("canvas_w", 0u);
+-    manifest.canvas_h = json.value("canvas_h", 0u);
++    manifest.canvas_w = std::min(json.value("canvas_w", 0u), PnrtMaxCanvas); // PNRT: capped (as alt_w, alt_h below)
++    manifest.canvas_h = std::min(json.value("canvas_h", 0u), PnrtMaxCanvas);
+     // "canvas_alt" (runtime 25): {"w", "h", "when": "portrait" (default) | "narrow"}. Malformed,
+     // not an object, or zero w/h is ignored (logged), leaving canvas selection exactly as before.
+     if (json.contains("canvas_alt")) {
+         const auto& ca = json.at("canvas_alt");
+-        const u32 alt_w = ca.is_object() ? ca.value("w", 0u) : 0u;
+-        const u32 alt_h = ca.is_object() ? ca.value("h", 0u) : 0u;
++        const u32 alt_w = ca.is_object() ? std::min(ca.value("w", 0u), PnrtMaxCanvas) : 0u; // PNRT: capped
++        const u32 alt_h = ca.is_object() ? std::min(ca.value("h", 0u), PnrtMaxCanvas) : 0u;
+         if (ca.is_object() && alt_w != 0 && alt_h != 0) {
+             manifest.canvas_alt_w = alt_w;
+             manifest.canvas_alt_h = alt_h;
+@@ -1761,7 +1765,7 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
+                     widget.swipe_px = static_cast<s32>(
+                         w.contains("swipe_px") ? ParseNumber(w.at("swipe_px")) : 0);
+                     widget.id = w.value("id", std::string{});
+-                    widget.repeat = w.contains("repeat") ? ParseNumber(w.at("repeat")) : 0;
++                    widget.repeat = w.contains("repeat") ? std::min(ParseNumber(w.at("repeat")), PnrtMaxRepeat) : 0; // PNRT: capped
+                     widget.repeat_bind = w.value("repeat_bind", std::string{});
+                     widget.repeat_div = static_cast<s32>(w.value("repeat_div", 1));
+                     widget.repeat_cols = static_cast<s32>(w.value("repeat_cols", 0));
+diff --git a/dm/peanuts/rt/mods/mod_map.cpp b/dm/peanuts/rt/mods/mod_map.cpp
+index 18ebcd2..17d94e6 100644
+--- a/dm/peanuts/rt/mods/mod_map.cpp
++++ b/dm/peanuts/rt/mods/mod_map.cpp
+@@ -878,7 +878,8 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
+             src.substr(by + 1, hash == std::string::npos ? std::string::npos : hash - by - 1)
+                 .c_str());
+         const auto area = manifest.map_areas.find(area_name);
+-        if (area == manifest.map_areas.end() || width <= 0 || height <= 0) {
++        if (area == manifest.map_areas.end() || width <= 0 || height <= 0 ||
++            width > 8192 || height > 8192) { // PNRT: a raster as large as the largest canvas, not any size a key names
+             return nullptr;
+         }
+         // An area with a prerendered image never rasterises geometry: the picture is returned
+diff --git a/dm/peanuts/rt/mods/mod_module.cpp b/dm/peanuts/rt/mods/mod_module.cpp
+index d62ca07..cf4474f 100644
+--- a/dm/peanuts/rt/mods/mod_module.cpp
++++ b/dm/peanuts/rt/mods/mod_module.cpp
+@@ -197,7 +197,10 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
+     }
+     try {
+         const auto raw = ReadBounded(assets->GetFile("manifest.json"), MaxPackageMetadataBytes);
+-        const auto manifest = nlohmann::json::parse(raw);
++        const auto manifest = ParsePackageJsonBytes(raw); // PNRT: depth-limited (mod_package_io.h)
++        if (manifest.is_discarded()) {
++            throw std::runtime_error("manifest.json is not valid JSON or is nested too deeply");
++        }
+         if (!manifest.contains("module")) {
+             if (manifest.value("requires_module", false)) {
+                 throw std::runtime_error(
+diff --git a/dm/peanuts/rt/mods/mod_module_host.cpp b/dm/peanuts/rt/mods/mod_module_host.cpp
+index aa83c4d..4455b25 100644
+--- a/dm/peanuts/rt/mods/mod_module_host.cpp
++++ b/dm/peanuts/rt/mods/mod_module_host.cpp
+@@ -297,6 +297,10 @@ void ModRuntime::InitializeGameModule() {
+     };
+     module_host.begin_output = [](void*) {};
+     module_host.end_output = [](void*) {};
++    // PNRT: the log hunks below (values and .diag texts) share one budget, 300 lines a run (3000 with DM_RT_VALUES=1), and one lock
++    static std::mutex pnrt_log_mu;
++    static int pnrt_log_lines = 0;
++    static const bool pnrt_log_all = [] { const char* e = std::getenv("DM_RT_VALUES"); return e && *e && *e != '0'; }();
+     module_host.publish_i64 = [](void* p, const char* name, s64 value) {
+         auto& rt = *static_cast<ModRuntime*>(p);
+         if (rt.module_snapshot && ValidString(name, MaxName)) {
+@@ -307,15 +311,13 @@ void ModRuntime::InitializeGameModule() {
+         if (ValidString(name, MaxName)) {
+             const std::string_view n{name};
+             const auto ends = [&](std::string_view tail) { return n.size() >= tail.size() && n.substr(n.size() - tail.size()) == tail; };
+-            static const bool all = [] { const char* e = std::getenv("DM_RT_VALUES"); return e && *e && *e != '0'; }(); // PNRT: DM_RT_VALUES=1: every value
++            const bool all = pnrt_log_all; // PNRT: DM_RT_VALUES=1: every value
+             if (all || ends("_failures") || ends("_hidden") || ends("_supported") || ends("_request") || ends("_version")) {
+-                static std::mutex mu;
+                 static std::map<std::string, s64, std::less<>> last; // looked up by the view: no string made per publish
+-                static int lines;
+-                std::scoped_lock lk{mu};
++                std::scoped_lock lk{pnrt_log_mu};
+                 const auto it = last.find(n);
+-                if ((it == last.end() || it->second != value) && lines < (all ? 3000 : 300)) {
+-                    ++lines;
++                if ((it == last.end() || it->second != value) && pnrt_log_lines < (all ? 3000 : 300)) {
++                    ++pnrt_log_lines;
+                     if (it == last.end()) {
+                         last.emplace(n, value);
+                     } else {
+@@ -337,19 +339,29 @@ void ModRuntime::InitializeGameModule() {
+         if (!rt.module_snapshot || !ValidString(name, MaxName) || !ValidString(value, MaxText)) {
+             return;
+         }
+-        // PNRT: a module's diagnostic texts (names ending in ".diag": why a reader is not ready) go to the log when they change; nothing shows them on this host
++        // PNRT: a module's diagnostic texts (names ending in ".diag": why a reader is not ready) go to the log when they change, cut to
++        // 256 bytes and within the budget the values share; nothing shows them on this host
+         if (const size_t nl = std::strlen(name); nl > 5 && std::strcmp(name + nl - 5, ".diag") == 0) {
+-            static std::mutex mu;
+             static std::map<std::string, std::string, std::less<>> last; // looked up by the view: no string made per publish
+-            std::scoped_lock lk{mu};
+-            const std::string_view key{name, nl}, text{value};
++            std::scoped_lock lk{pnrt_log_mu};
++            std::string_view text{value};
++            if (text.size() > 256) {
++                size_t cut = 256;
++                while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
++                    --cut; // not inside a UTF-8 sequence
++                }
++                text = text.substr(0, cut);
++            }
++            const std::string_view key{name, nl};
+             const auto it = last.find(key);
+-            if (it == last.end()) {
+-                last.emplace(key, text);
+-                LOG_INFO(Core, "DSMod module text {} = '{}'", name, value);
+-            } else if (it->second != text) {
+-                it->second = text;
+-                LOG_INFO(Core, "DSMod module text {} = '{}'", name, value);
++            if ((it == last.end() || it->second != text) && pnrt_log_lines < (pnrt_log_all ? 3000 : 300)) {
++                ++pnrt_log_lines;
++                if (it == last.end()) {
++                    last.emplace(key, text);
++                } else {
++                    it->second = text;
++                }
++                LOG_INFO(Core, "DSMod module text {} = '{}'", name, text);
+             }
+         }
+         if (std::strcmp(name, "__map_state") == 0) {
+diff --git a/dm/peanuts/rt/mods/mod_msbt.cpp b/dm/peanuts/rt/mods/mod_msbt.cpp
+index 46e2271..de50805 100644
+--- a/dm/peanuts/rt/mods/mod_msbt.cpp
++++ b/dm/peanuts/rt/mods/mod_msbt.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <unordered_set> // PNRT: Parse's label names
+ 
+ #include "core/mods/mod_msbt.h"
+ #include "core/mods/mod_types.h"
+@@ -184,6 +185,7 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
+     }
+     const u16 sections = r.U16(14);
+     std::vector<std::pair<u32, std::string>> labels;
++    std::unordered_set<std::string> label_names; // PNRT: see LBL1 below
+     u64 txt_at = 0, txt_size = 0;
+     u64 at = 0x20;
+     for (u16 s = 0; s < sections && r.Has(at, 16); ++s) {
+@@ -203,9 +205,11 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
+                     if (!r.Has(p + 1, u64{len} + 4)) {
+                         break;
+                     }
+-                    labels.emplace_back(
+-                        r.U32(p + 1 + len),
+-                        std::string(reinterpret_cast<const char*>(bytes.data() + p + 1), len));
++                    // PNRT: a label name seen before is dropped here (the first one won anyway): buckets pointing at the same
++                    // entries made a list, and a decode per entry, as long as the file allowed
++                    if (std::string name(reinterpret_cast<const char*>(bytes.data() + p + 1), len); label_names.insert(name).second) {
++                        labels.emplace_back(r.U32(p + 1 + len), std::move(name));
++                    }
+                     p += 1 + u64{len} + 4;
+                 }
+             }
+@@ -225,10 +229,24 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
+         return false;
+     }
+     out.texts.reserve(labels.size());
++    // PNRT: each TXT2 entry is decoded once (a label sharing it takes a copy), and the texts together stay within a few times
++    // the TXT2 section: many labels on one long message made output of the file's size squared
++    std::unordered_map<u32, const std::string*> decoded;
++    const u64 budget = 4 * txt_size + 4096;
++    u64 total = 0;
+     for (const auto& [index, name] : labels) {
+         if (index >= count) {
+             continue;
+         }
++        if (const auto seen = decoded.find(index); seen != decoded.end()) { // PNRT: decoded before
++            if ((total += seen->second->size()) <= budget) {
++                out.texts.emplace(name, *seen->second);
++                continue;
++            }
++            error = "decoded text over " + std::to_string(budget) + " bytes";
++            out = {};
++            return false;
++        }
+         const u64 begin = txt_at + r.U32(txt_at + 4 + u64{index} * 4);
+         const u64 end =
+             index + 1 < count ? txt_at + r.U32(txt_at + 8 + u64{index} * 4) : txt_at + txt_size;
+@@ -237,7 +255,8 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
+         }
+         std::string text;
+         DecodeMessage(r, begin, end, out.encoding, options, out, text);
+-        out.texts.emplace(name, std::move(text));
++        total += text.size(); // PNRT: one decode is at most about 1.5 times its bytes, so this stays within the budget
++        decoded.emplace(index, &out.texts.emplace(name, std::move(text)).first->second);
+     }
+     return true;
+ }
+diff --git a/dm/peanuts/rt/mods/mod_nx_assets.cpp b/dm/peanuts/rt/mods/mod_nx_assets.cpp
+index 541960a..8c435d5 100644
+--- a/dm/peanuts/rt/mods/mod_nx_assets.cpp
++++ b/dm/peanuts/rt/mods/mod_nx_assets.cpp
+@@ -401,6 +401,10 @@ bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t,
+         return false;
+     }
+     const u64 available = std::min(layer_bytes, bntx_size - offset);
++    if (available < u64{grid_w} * grid_h * bpp) { // PNRT: fewer bytes than the texture's blocks: refused before the allocations below
++        error = "short texture data";
++        return false;
++    }
+     std::vector<u8> tiled(available);
+     if (!read(offset, tiled)) {
+         error = "short texture data";
+diff --git a/dm/peanuts/rt/mods/mod_package_io.h b/dm/peanuts/rt/mods/mod_package_io.h
+index b688458..2556078 100644
+--- a/dm/peanuts/rt/mods/mod_package_io.h
++++ b/dm/peanuts/rt/mods/mod_package_io.h
+@@ -40,13 +40,32 @@ inline std::optional<std::vector<u8>> ReadPackageBytes(const FileSys::VirtualFil
+     return bytes;
+ }
+ 
++// PNRT: package JSON nested deeper than this is refused. The parser's own depth count (its callback) is used, so brackets
++// inside strings count for nothing; the runtime walks, copies and prints values recursively, and a few hundred thousand
++// brackets in a 4 MiB file overflowed the stack there. A discarded value means invalid or too deep.
++inline constexpr int MaxPackageJsonDepth = 512;
++inline nlohmann::json ParsePackageJsonBytes(const std::vector<u8>& bytes) {
++    bool too_deep = false;
++    auto json = nlohmann::json::parse(
++        bytes.begin(), bytes.end(),
++        [&too_deep](int depth, nlohmann::json::parse_event_t, nlohmann::json&) {
++            if (depth >= MaxPackageJsonDepth) { // depth counts from 0: refused past 512 levels
++                too_deep = true;
++                return false; // not kept: the deep part is never built
++            }
++            return true;
++        },
++        false);
++    return too_deep ? nlohmann::json(nlohmann::json::value_t::discarded) : json;
++}
++
+ inline std::optional<nlohmann::json> ReadPackageJson(const FileSys::VirtualFile& file,
+                                                      size_t limit = MaxPackageMetadataBytes) {
+     const auto bytes = ReadPackageBytes(file, limit);
+     if (!bytes) {
+         return std::nullopt;
+     }
+-    auto json = nlohmann::json::parse(bytes->begin(), bytes->end(), nullptr, false);
++    auto json = ParsePackageJsonBytes(*bytes); // PNRT: depth-limited
+     if (json.is_discarded()) {
+         LOG_WARNING(Core, "DSMod: {} is not valid JSON; the package is not loaded", file->GetName());
+         return std::nullopt;
+diff --git a/dm/peanuts/rt/mods/mod_pages.cpp b/dm/peanuts/rt/mods/mod_pages.cpp
+index 53029d4..f331e78 100644
+--- a/dm/peanuts/rt/mods/mod_pages.cpp
++++ b/dm/peanuts/rt/mods/mod_pages.cpp
+@@ -315,9 +315,12 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
+         // 1. The page being left, frozen as it was on screen: the canvas already holds it after a
+         //    CPU frame (or the previous target, when a transition is interrupted); otherwise
+         //    (GPU path, HUD-only canvas) it is drawn once on the CPU.
++        //    Either way only when the canvas has the target size: a canvas switch in the same tick
++        //    leaves a resized, blank canvas behind.
++        // PNRT: Eden Duo a58fadaa8a (runtime 27), taken early: the comment above and the condition below
+         const bool reuse =
+-            page_anim.active || (canvas_page == req.from && !canvas_hud &&
+-                                 canvas.Width() == target_w && canvas.Height() == target_h);
++            (page_anim.active || (canvas_page == req.from && !canvas_hud)) &&
++            canvas.Width() == target_w && canvas.Height() == target_h; // PNRT: a58fadaa8a
+         if (!reuse) {
+             RenderPageTo(pages[req.from], snapshot, nullptr, nullptr, nullptr, nullptr);
+         }
+diff --git a/dm/peanuts/rt/mods/mod_redraw.cpp b/dm/peanuts/rt/mods/mod_redraw.cpp
+index 73a9298..58d8392 100644
+--- a/dm/peanuts/rt/mods/mod_redraw.cpp
++++ b/dm/peanuts/rt/mods/mod_redraw.cpp
+@@ -1263,6 +1263,13 @@ void ModRuntime::PublishUi(const StateSnapshot& snapshot) {
+         dispatch_page = current_page;
+         dispatch_w = target_w;
+         dispatch_h = target_h;
++        // PNRT: Eden Duo 57a1365da2 (runtime 27), taken early.
++        // This frame is drawn into worker_canvas, not canvas: canvas still holds whatever a
++        // transition or a synchronous redraw last put there (for a page entered by a transition,
++        // the page as it looked on ARRIVAL). Leaving canvas_page set let DrivePageTransition
++        // (mod_pages.cpp) reuse that canvas as its "from" frame, so every change made on the page
++        // snapped back while it animated out. Clear it, so the page being left is drawn fresh.
++        canvas_page = ~size_t{0};
+     } else {
+         if (!RenderPageRects(page, snapshot, dl, &animating, &map_draw_records,
+                              groups_dirty || !render_extras.groups.empty() ? &render_extras
+@@ -2317,24 +2324,27 @@ std::array<s32, 4> RepeatTemplateUnionRect(const Widget& w, const Page& page) {
+             return region->rect;
+         }
+     }
+-    s32 x0 = w.rect[0], y0 = w.rect[1];
+-    s32 x1 = w.rect[0] + w.rect[2], y1 = w.rect[1] + w.rect[3];
++    // PNRT: the union in 64 bits, then clamped to +-(1 << 29), so the width fits too (the s32 products of a count and a step wrapped)
++    s64 x0 = w.rect[0], y0 = w.rect[1];
++    s64 x1 = s64{w.rect[0]} + w.rect[2], y1 = s64{w.rect[1]} + w.rect[3];
+     for (s64 i = 0; i < w.repeat; ++i) {
+-        s32 ox, oy;
++        s64 ox, oy; // PNRT: 64 bits
+         if (w.repeat_cols > 0) {
+             const s64 col = i % w.repeat_cols, row = i / w.repeat_cols;
+-            ox = static_cast<s32>(col) * w.repeat_dx;
+-            oy = static_cast<s32>(row) * w.repeat_row_dy;
++            ox = col * w.repeat_dx; // PNRT: 64 bits
++            oy = row * w.repeat_row_dy;
+         } else {
+-            ox = static_cast<s32>(i) * w.repeat_dx;
+-            oy = static_cast<s32>(i) * w.repeat_dy;
++            ox = i * w.repeat_dx; // PNRT: 64 bits
++            oy = i * w.repeat_dy;
+         }
+         x0 = std::min(x0, w.rect[0] + ox);
+         y0 = std::min(y0, w.rect[1] + oy);
+         x1 = std::max(x1, w.rect[0] + ox + w.rect[2]);
+         y1 = std::max(y1, w.rect[1] + oy + w.rect[3]);
+     }
+-    return {x0, y0, x1 - x0, y1 - y0};
++    static constexpr s64 Lim = s64{1} << 29; // PNRT
++    const auto fit = [](s64 v) { return static_cast<s32>(std::clamp(v, -Lim, Lim)); };
++    return {fit(x0), fit(y0), fit(x1) - fit(x0), fit(y1) - fit(y0)};
+ }
+ 
+ /// Whether the redraw worker may repaint a Map widget marker-only (RenderExtras::maps): a plain
+diff --git a/dm/peanuts/rt/mods/mod_texture_readback.cpp b/dm/peanuts/rt/mods/mod_texture_readback.cpp
+index b579ad4..94a6d65 100644
+--- a/dm/peanuts/rt/mods/mod_texture_readback.cpp
++++ b/dm/peanuts/rt/mods/mod_texture_readback.cpp
+@@ -29,7 +29,7 @@ static_assert(EDEN_DSMOD_TEXTURE_REQUIRE_RENDER_TARGET ==
+ static_assert(EDEN_DSMOD_TEXTURE_REQUIRE_SRGB == VideoCore::DSMod::ReadbackRequireSrgb);
+ static_assert(EDEN_DSMOD_TEXTURE_REQUIRE_UNORM == VideoCore::DSMod::ReadbackRequireUnorm);
+ static_assert(EDEN_DSMOD_TEXTURE_REQUIRE_REDRAWN == VideoCore::DSMod::ReadbackRequireRedrawn);
+-static_assert(EDEN_DSMOD_TEXTURE_DECODE_BLOCKS == VideoCore::DSMod::ReadbackDecodeBlocks);
++static_assert(EDEN_DSMOD_TEXTURE_DECODE_BLOCKS == VideoCore::DSMod::ReadbackDecodeBlocks); // PNRT: the Peanuts extension flag
+ 
+ constexpr auto Timeout = std::chrono::milliseconds{EDEN_DSMOD_TEXTURE_TIMEOUT_MS};
+ constexpr auto RateWindow = std::chrono::seconds{1};
+diff --git a/dm/peanuts/rt/mods/mod_ui_image.cpp b/dm/peanuts/rt/mods/mod_ui_image.cpp
+index 66a9010..3bfaf8b 100644
+--- a/dm/peanuts/rt/mods/mod_ui_image.cpp
++++ b/dm/peanuts/rt/mods/mod_ui_image.cpp
+@@ -54,6 +54,182 @@ void Canvas::DrawImage(s32 x, s32 y, s32 rw, s32 rh, const Image& image, u32 tin
+                     tint);
+ }
+ 
++#if PNRT // PNRT: the column table covers only the clip's columns (c0..c1), not the whole rect: a rect of any width
++         // (a package's, or a zoomed map's) allocated and walked one entry a column. Same columns drawn, same pixels.
++void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s32 sx, s32 sy,
++                             s32 sw, s32 sh, u32 tint, bool flip_x, bool flip_y) {
++    if (!image.Valid() || rw <= 0 || rh <= 0 || sw <= 0 || sh <= 0) {
++        return;
++    }
++    const bool plain = tint == 0xFFFFFFFFu;
++    // Precompute column -> source-x once instead of a 64-bit divide per pixel (~480x fewer divides
++    // for a full-panel map blit). Same floor formula and bounds, so the output is bit-identical;
++    // -1 marks a column sampling outside the image / off-canvas, skipped in the row loop.
++    static thread_local std::vector<s32> col_src;
++    const s32 c0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x0) - x, 0, rw));
++    const s32 c1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x1) - x, c0, rw));
++    col_src.assign(static_cast<size_t>(c1 - c0), -1);
++    const s32 iw = static_cast<s32>(image.w);
++    for (s32 col = c0; col < c1; ++col) {
++        const s32 px = x + col;
++        if (px < clip_x0 || px >= clip_x1) {
++            continue;
++        }
++        const s32 off = static_cast<s32>(static_cast<s64>(col) * sw / rw);
++        const s32 src_x = flip_x ? sx + (sw - 1) - off : sx + off;
++        if (src_x < 0 || src_x >= iw) {
++            continue;
++        }
++        col_src[static_cast<size_t>(col - c0)] = src_x;
++    }
++    // The drawn columns form one run (clipping and the image edge only cut the ends).
++    s32 run0 = rw, run1 = 0;
++    for (s32 col = c0; col < c1; ++col) {
++        if (col_src[static_cast<size_t>(col - c0)] >= 0) {
++            run0 = std::min(run0, col);
++            run1 = col + 1;
++        }
++    }
++    // An upscaled blit repeats source rows: a row drawn only with opaque texels does not depend on
++    // what was under it, so the next row from the same source row is a copy of it.
++    s32 reuse_src_y = -1;
++    const u32* reuse_row = nullptr;
++    const bool full_opacity = EffectiveOpacity() >= 1.0f; // ApplyDrawOpacity is the identity
++    if (run1 <= run0) {
++        return; // nothing of the image falls inside the clip
++    }
++    // Tint() per channel as a lookup; only worth building for a large blit (not for a glyph).
++    const bool use_lut = !plain && full_opacity && static_cast<s64>(rw) * rh >= 4096;
++    // A tint that only scales alpha (a translucent map icon): one small table, same result as Tint.
++    const bool alpha_only = !plain && !use_lut && (tint & 0x00FFFFFFu) == 0x00FFFFFFu;
++    // Filled only when used (every entry is written before any is read): a glyph blit used to
++    // zero 5 KB of tables it never touched.
++    std::array<u32, 256> alpha_lut;
++    if (alpha_only) {
++        const u32 ta = tint >> 24;
++        for (u32 v = 0; v < 256; ++v) {
++            alpha_lut[v] = ((v * ta) / 255) << 24;
++        }
++    }
++    std::array<std::array<u32, 256>, 4> tint_lut;
++    if (use_lut) {
++        for (u32 ch = 0; ch < 4; ++ch) {
++            const u32 t = (tint >> (ch * 8)) & 0xFF;
++            for (u32 v = 0; v < 256; ++v) {
++                tint_lut[ch][v] = ((v * t) / 255) << (ch * 8);
++            }
++        }
++    }
++    // Untinted, unflipped: the drawn columns split into spans whose source columns are
++    // consecutive (the whole row at 1:1, a few texels long when scaling). A span of opaque texels
++    // is stored exactly as the per-pixel loop would store it, so it is copied whole; a span holding
++    // any other alpha takes the per-pixel path below. (A 1:1 map blit is one copy per row.)
++    struct Span {
++        s32 col, src_x, len;
++    };
++    static thread_local std::vector<Span> spans;
++    spans.clear();
++    const bool use_spans = plain && !flip_x;
++    if (use_spans) {
++        for (s32 col = run0; col < run1; ++col) {
++            const s32 src_x = col_src[static_cast<size_t>(col - c0)];
++            if (src_x < 0) {
++                continue;
++            }
++            if (!spans.empty() && spans.back().col + spans.back().len == col &&
++                spans.back().src_x + spans.back().len == src_x) {
++                ++spans.back().len;
++            } else {
++                spans.push_back({col, src_x, 1});
++            }
++        }
++    }
++    const s32 row0 = std::max(0, clip_y0 - y);
++    const s32 row1 = std::min(rh, clip_y1 - y);
++    for (s32 row = row0; row < row1; ++row) {
++        const s32 py = y + row;
++        const s32 off_y = static_cast<s32>(static_cast<s64>(row) * sh / rh);
++        const s32 src_y = flip_y ? sy + (sh - 1) - off_y : sy + off_y;
++        if (src_y < 0 || src_y >= static_cast<s32>(image.h)) {
++            continue;
++        }
++        u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
++        const u32* const src = image.pixels.data() + static_cast<size_t>(src_y) * image.w;
++        if (!full_opacity) {
++            for (s32 col = c0; col < c1; ++col) {
++                const s32 src_x = col_src[static_cast<size_t>(col - c0)];
++                if (src_x < 0) {
++                    continue;
++                }
++                u32 texel = src[src_x];
++                if (!plain) {
++                    texel = Tint(texel, tint);
++                }
++                dst[x + col] = Blend(dst[x + col], ApplyDrawOpacity(texel));
++            }
++            continue;
++        }
++        // Full opacity (the common case): the tint comes from the per-channel table and an opaque
++        // texel is stored directly -- exactly what Tint + Blend compute, without their per-pixel
++        // arithmetic (a tinted full-page background went from ~9 ms to ~1.5 ms).
++        if (src_y == reuse_src_y && reuse_row != nullptr && run1 > run0) {
++            std::memcpy(dst + x + run0, reuse_row + x + run0,
++                        static_cast<size_t>(run1 - run0) * sizeof(u32));
++            continue;
++        }
++        bool opaque_row = true;
++        if (use_spans) {
++            for (const Span& span : spans) {
++                const u32* const s = src + span.src_x;
++                u32* const d = dst + x + span.col;
++                u32 alpha_and = 0xFF000000u;
++                for (s32 i = 0; i < span.len; ++i) {
++                    alpha_and &= s[i];
++                }
++                if ((alpha_and >> 24) == 0xFF) {
++                    std::memcpy(d, s, static_cast<size_t>(span.len) * sizeof(u32));
++                    continue;
++                }
++                for (s32 i = 0; i < span.len; ++i) {
++                    const u32 texel = s[i];
++                    if ((texel >> 24) == 0xFF) {
++                        d[i] = texel;
++                    } else {
++                        d[i] = Blend(d[i], texel);
++                        opaque_row = false;
++                    }
++                }
++            }
++            reuse_src_y = opaque_row ? src_y : -1;
++            reuse_row = opaque_row ? dst : nullptr;
++            continue;
++        }
++        for (s32 col = c0; col < c1; ++col) {
++            const s32 src_x = col_src[static_cast<size_t>(col - c0)];
++            if (src_x < 0) {
++                continue;
++            }
++            u32 texel = src[src_x];
++            if (use_lut) {
++                texel = tint_lut[0][texel & 0xFF] | tint_lut[1][(texel >> 8) & 0xFF] |
++                        tint_lut[2][(texel >> 16) & 0xFF] | tint_lut[3][texel >> 24];
++            } else if (alpha_only) {
++                texel = (texel & 0x00FFFFFFu) | alpha_lut[texel >> 24];
++            } else if (!plain) {
++                texel = Tint(texel, tint);
++            }
++            if ((texel >> 24) == 0xFF) {
++                dst[x + col] = texel;
++            } else {
++                dst[x + col] = Blend(dst[x + col], texel);
++                opaque_row = false;
++            }
++        }
++        reuse_src_y = opaque_row ? src_y : -1;
++        reuse_row = opaque_row ? dst : nullptr;
++    }
++}
++#else // PNRT: Eden Duo's function, unchanged
+ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s32 sx, s32 sy,
+                              s32 sw, s32 sh, u32 tint, bool flip_x, bool flip_y) {
+     if (!image.Valid() || rw <= 0 || rh <= 0 || sw <= 0 || sh <= 0) {
+@@ -225,6 +401,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
+         reuse_row = opaque_row ? dst : nullptr;
+     }
+ }
++#endif // PNRT
+ 
+ void Canvas::DrawImageMask(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s32 sx, s32 sy, s32 sw,
+                            s32 sh, u32 argb) {
+@@ -271,10 +448,11 @@ void Canvas::DrawImageRegionRotated(s32 x, s32 y, s32 rw, s32 rh, const Image& i
+     const float c = std::cos(angle_rad), s = std::sin(angle_rad);
+     const float half_w = static_cast<float>(rw) * 0.5f, half_h = static_cast<float>(rh) * 0.5f;
+     const float radius = std::sqrt(half_w * half_w + half_h * half_h) + 1.0f;
+-    const s32 x0 = std::max(clip_x0, static_cast<s32>(std::floor(cx - radius)));
+-    const s32 x1 = std::min(clip_x1 - 1, static_cast<s32>(std::ceil(cx + radius)));
+-    const s32 y0 = std::max(clip_y0, static_cast<s32>(std::floor(cy - radius)));
+-    const s32 y1 = std::min(clip_y1 - 1, static_cast<s32>(std::ceil(cy + radius)));
++    // PNRT: the bounding box is clamped to the clip before it becomes an integer (a rect past the s32 range made the cast undefined)
++    const s32 x0 = static_cast<s32>(std::max<double>(clip_x0, std::min<double>(std::floor(cx - radius), clip_x1)));
++    const s32 x1 = static_cast<s32>(std::min<double>(clip_x1 - 1, std::max<double>(std::ceil(cx + radius), clip_x0 - 1)));
++    const s32 y0 = static_cast<s32>(std::max<double>(clip_y0, std::min<double>(std::floor(cy - radius), clip_y1)));
++    const s32 y1 = static_cast<s32>(std::min<double>(clip_y1 - 1, std::max<double>(std::ceil(cy + radius), clip_y0 - 1)));
+     const float su = static_cast<float>(sw) / static_cast<float>(rw);
+     const float sv = static_cast<float>(sh) / static_cast<float>(rh);
+     const s32 iw = static_cast<s32>(image.w), ih = static_cast<s32>(image.h);
+diff --git a/dm/peanuts/rt/peanuts_helper.cpp b/dm/peanuts/rt/peanuts_helper.cpp
+index 95e472b..c89c95a 100644
+--- a/dm/peanuts/rt/peanuts_helper.cpp
++++ b/dm/peanuts/rt/peanuts_helper.cpp
+@@ -833,24 +833,47 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
+         (into ? late : order).push_back(i);
+     }
+     order.insert(order.end(), late.begin(), late.end());
+-    // The error (errno) of the patch that could not be written, 0 when all are. Called with the game's threads stopped when the
+-    // host can: system calls and stores only, nothing that allocates or logs
+-    u64 failed_offset = 0;
++    // One patch's bytes into main, a word at a time: the error (errno) when its pages cannot be made writable, else 0
++    const auto store = [&](u64 offset, const u8* bytes, u64 n) -> int {
++        const u64 at = base + offset, pg = at & ~(ps - 1), len = ((at + n + ps - 1) & ~(ps - 1)) - pg;
++        if (mprotect(reinterpret_cast<void*>(pg), len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
++            return errno ? errno : EIO;
++        }
++        for (u64 k = 0; k < n; k += 4) {
++            u32 word{};
++            std::memcpy(&word, bytes + k, 4);
++            __atomic_store_n(reinterpret_cast<u32*>(at + k), word, __ATOMIC_RELEASE);
++        }
++        mprotect(reinterpret_cast<void*>(pg), len, PROT_READ | PROT_EXEC);
++        __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + n));
++        return 0;
++    };
++    // The error (errno) of the patch that could not be written, 0 when all are. A plan is all or nothing: when one patch cannot be
++    // written, the ones already written get main's own bytes back (w.expected, which they held), last first, within the same stop.
++    // Left in place, they branched into a helper the package was told is not installed. Called with the game's threads stopped when
++    // the host can: system calls and stores only, nothing that allocates or logs (what the undo could not restore is logged after it)
++    u64 failed_offset = 0, undo_failed_offset = 0;
++    int undo_error = 0;
++    size_t undone = 0;
+     const auto write_patches = [&]() -> int {
+-        for (const size_t i : order) {
+-            const auto& w = plan.Writes()[i];
+-            const u64 at = base + w.offset, n = staged[i].size(), pg = at & ~(ps - 1), len = ((at + n + ps - 1) & ~(ps - 1)) - pg;
+-            if (mprotect(reinterpret_cast<void*>(pg), len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+-                failed_offset = w.offset;
+-                return errno ? errno : EIO;
++        for (size_t done = 0; done < order.size(); ++done) {
++            const auto& w = plan.Writes()[order[done]];
++            const int e = store(w.offset, staged[order[done]].data(), staged[order[done]].size());
++            if (e == 0) {
++                continue;
+             }
+-            for (u64 k = 0; k < n; k += 4) {
+-                u32 word{};
+-                std::memcpy(&word, staged[i].data() + k, 4);
+-                __atomic_store_n(reinterpret_cast<u32*>(at + k), word, __ATOMIC_RELEASE);
++            failed_offset = w.offset;
++            for (size_t r = done; r-- > 0;) {
++                const auto& u = plan.Writes()[order[r]];
++                const int ue = store(u.offset, u.expected.data(), u.expected.size());
++                if (ue == 0) {
++                    ++undone;
++                } else if (undo_error == 0) {
++                    undo_error = ue;
++                    undo_failed_offset = u.offset;
++                }
+             }
+-            mprotect(reinterpret_cast<void*>(pg), len, PROT_READ | PROT_EXEC);
+-            __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + n));
++            return e;
+         }
+         return 0;
+     };
+@@ -895,7 +918,13 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
+         return out;
+     }
+     if (write_error != 0) {
+-        out.error = fmt::format("main+{:#x} cannot be patched ({}): the helper is not installed", failed_offset, std::strerror(write_error));
++        if (undo_error != 0) {
++            LOG_ERROR(Core, "[RED] peanuts_rt: main+{:#x} could not be given its own bytes back ({}) after main+{:#x} failed: a patch of the load plan stays "
++                            "in main, and branches into a helper the package is told is not installed",
++                      undo_failed_offset, std::strerror(undo_error), failed_offset);
++        }
++        out.error = fmt::format("main+{:#x} cannot be patched ({}): the helper is not installed, {} patch(es) written before it undone", failed_offset,
++                                std::strerror(write_error), undone);
+         return out;
+     }
+     system.SetDualScreenGuestMailbox(mailbox, plan.MailboxSize(), plan.MailboxEpochOffset() ? epoch : 0);
+diff --git a/dm/peanuts/rt/peanuts_rt.h b/dm/peanuts/rt/peanuts_rt.h
+index 79e84f8..d6d69b8 100644
+--- a/dm/peanuts/rt/peanuts_rt.h
++++ b/dm/peanuts/rt/peanuts_rt.h
+@@ -261,7 +261,8 @@ size_t pn_rt_status(PnRt* rt, char* buf, size_t n);
+ /// What the shim headers call (shim.cpp has the bodies): Core::System::RunWithGuestThreadsSuspended and the emulated
+ /// controllers the runtime reads for controller focus mode.
+ namespace PnShim {
+-/// Runs `fn` with every game thread stopped. False, without running it, when the host cannot stop them now.
++/// Runs `fn` with every game thread stopped. False, without running it, when the host cannot stop them now; false too when a
++/// guest write inside `fn` failed, and then every guest write `fn` made is put back before the threads run again.
+ bool RunWithGuestStopped(const std::function<void()>& fn);
+ void SetGuest(const PnRtGuest& guest);
+ /// Inside the function of RunWithGuestStopped only: how many game threads may be executing in [lo, hi) or return into it
+diff --git a/dm/peanuts/rt/shim/shim.cpp b/dm/peanuts/rt/shim/shim.cpp
+index 6d97985..17b5d13 100644
+--- a/dm/peanuts/rt/shim/shim.cpp
++++ b/dm/peanuts/rt/shim/shim.cpp
+@@ -129,6 +129,16 @@ std::vector<u8> VfsFile::ReadAllBytes() const {
+     return ReadBytes(GetSize(), 0);
+ }
+ 
++namespace {
++// One step of a path inside a VFS folder: a name of that folder, never one that leads out of it. Refused: empty, ".", "..", and a
++// name holding '/', '\' or NUL. A package's "file:", "romfs:", "base:" or "aoc:" path, and a RomFS overlay, must stay under its
++// root; ".." or an absolute name in a step would open any file the app may read.
++bool IsPlainName(std::string_view name) {
++    return !name.empty() && name != "." && name != ".." &&
++           name.find_first_of(std::string_view{"/\\\0", 3}) == std::string_view::npos;
++}
++} // namespace
++
+ VirtualFile VfsDirectory::GetFileRelative(std::string_view path) const {
+     VirtualDir dir;
+     std::string_view rest = path;
+@@ -138,10 +148,14 @@ VirtualFile VfsDirectory::GetFileRelative(std::string_view path) const {
+     const VfsDirectory* at = this;
+     for (;;) {
+         const auto slash = rest.find('/');
++        const auto part = rest.substr(0, slash);
++        if (!IsPlainName(part)) {
++            return nullptr;
++        }
+         if (slash == std::string_view::npos) {
+-            return at->GetFile(rest);
++            return at->GetFile(part);
+         }
+-        dir = at->GetSubdirectory(rest.substr(0, slash));
++        dir = at->GetSubdirectory(part);
+         if (!dir) {
+             return nullptr;
+         }
+@@ -160,6 +174,9 @@ VirtualDir VfsDirectory::GetDirectoryRelative(std::string_view path) const {
+         if (rest.empty()) break;
+         const auto slash = rest.find('/');
+         const auto part = rest.substr(0, slash);
++        if (!IsPlainName(part)) {
++            return nullptr;
++        }
+         dir = at->GetSubdirectory(part);
+         if (!dir) {
+             return nullptr;
+@@ -224,10 +241,10 @@ public:
+         return out;
+     }
+     VirtualFile GetFile(std::string_view name) const override {
+-        return OpenHostFile(path / std::string{name});
++        return IsPlainName(name) ? OpenHostFile(path / std::string{name}) : nullptr;
+     }
+     VirtualDir GetSubdirectory(std::string_view name) const override {
+-        return OpenHostDirectory(path / std::string{name});
++        return IsPlainName(name) ? OpenHostDirectory(path / std::string{name}) : nullptr;
+     }
+     std::string GetFullPath() const override {
+         return path.string();
+@@ -432,6 +449,9 @@ public:
+         return out;
+     }
+     VirtualFile GetFile(std::string_view name) const override {
++        if (!IsPlainName(name)) {
++            return nullptr;
++        }
+         const std::string full = ProviderJoin(path, name);
+         u64 size = 0;
+         const int handle = state->cb.open(state->cb.user, full.c_str(), &size);
+@@ -441,7 +461,7 @@ public:
+         return std::make_shared<ProviderFile>(state, full, handle, size);
+     }
+     VirtualDir GetSubdirectory(std::string_view name) const override {
+-        if (state->cb.list == nullptr) {
++        if (state->cb.list == nullptr || !IsPlainName(name)) {
+             return nullptr;
+         }
+         const std::string full = ProviderJoin(path, name);
+@@ -492,6 +512,86 @@ VirtualDir OpenProviderDirectory(const PnRtRomfs& provider) {
+ } // namespace FileSys
+ 
+ // --- guest memory -------------------------------------------------------------------------------
++// The undo log of a stop (RunWithGuestStopped below). While the game's threads are stopped, every Write8..64 and WriteBlock
++// first keeps the bytes it replaces. A write that fails (the backend refuses it, the old bytes cannot be read, the log is full)
++// fails the whole stop: no later write of that stop is made, the kept bytes are put back newest first, and RunWithGuestStopped
++// returns false. So a module's write batch and a manifest action's stores land whole or not at all, as on the emulator where a
++// write into mapped memory cannot fail. The buffers are made before the first stop of a thread: nothing allocates inside one
++// (a stopped game thread may hold the allocator's lock).
++namespace PnShim {
++namespace {
++struct UndoEntry {
++    const Core::Memory::Backend* backend;
++    u64 address;
++    u32 offset; // into UndoLog::bytes
++    u32 size;
++};
++struct UndoLog {
++    static constexpr size_t MaxEntries = 1024;     // a write batch is at most 32 writes (EDEN_DSMOD_WRITE_BATCH_MAX_OPS)
++    static constexpr size_t MaxBytes = 64 * 1024; // of at most 64 bytes each
++    std::unique_ptr<UndoEntry[]> entries;
++    std::unique_ptr<u8[]> bytes;
++    size_t count{}, used{};
++    bool active{}, failed{};
++};
++thread_local UndoLog t_undo;
++
++/// A guest write. Outside a stop, the backend's write as it is. Inside one, logged first and refused after a failure.
++bool GuestWrite(const Core::Memory::Backend& b, u64 address, const void* src, size_t size) {
++    UndoLog& log = t_undo;
++    if (!log.active) {
++        return b.write && b.write(b.user, address, src, size);
++    }
++    if (log.failed) {
++        return false;
++    }
++    if (!b.write || !b.read || size == 0 || log.count == UndoLog::MaxEntries || size > UndoLog::MaxBytes - log.used ||
++        !b.read(b.user, address, log.bytes.get() + log.used, size)) {
++        log.failed = true;
++        return false;
++    }
++    // Kept before the write: a write that fails half way is put back too
++    log.entries[log.count++] = {&b, address, static_cast<u32>(log.used), static_cast<u32>(size)};
++    log.used += size;
++    if (!b.write(b.user, address, src, size)) {
++        log.failed = true;
++        return false;
++    }
++    return true;
++}
++
++void UndoReserve() {
++    UndoLog& log = t_undo;
++    if (!log.entries) {
++        log.entries = std::make_unique<UndoEntry[]>(UndoLog::MaxEntries);
++        log.bytes = std::make_unique<u8[]>(UndoLog::MaxBytes);
++    }
++}
++
++void UndoBegin() {
++    UndoLog& log = t_undo;
++    log.count = log.used = 0;
++    log.failed = false;
++    log.active = true;
++}
++
++/// Ends the log of a stop: puts the kept bytes back, newest first, when a write failed or `fn` did not finish. True when it kept them.
++bool UndoEnd(bool finished) {
++    UndoLog& log = t_undo;
++    const bool undo = log.failed || !finished;
++    if (undo) {
++        for (size_t i = log.count; i-- > 0;) {
++            const UndoEntry& e = log.entries[i];
++            e.backend->write(e.backend->user, e.address, log.bytes.get() + e.offset, e.size);
++        }
++    }
++    log.count = log.used = 0;
++    log.active = false;
++    return !undo;
++}
++} // namespace
++} // namespace PnShim
++
+ namespace Core::Memory {
+ 
+ bool Memory::IsValidVirtualAddressRange(VAddr base, u64 size) const {
+@@ -518,9 +618,7 @@ static T ReadT(const Backend& b, VAddr addr) {
+ }
+ template <typename T>
+ static void WriteT(const Backend& b, VAddr addr, T value) {
+-    if (b.write) {
+-        b.write(b.user, addr, &value, sizeof(T));
+-    }
++    PnShim::GuestWrite(b, addr, &value, sizeof(T));
+ }
+ u8 Memory::Read8(VAddr addr) {
+     return ReadT<u8>(backend, addr);
+@@ -558,7 +656,7 @@ bool Memory::ReadBlock(VAddr src_addr, void* dest_buffer, std::size_t size) {
+     return true;
+ }
+ bool Memory::WriteBlock(VAddr dest_addr, const void* src_buffer, std::size_t size) {
+-    return backend.write && backend.write(backend.user, dest_addr, src_buffer, size);
++    return PnShim::GuestWrite(backend, dest_addr, src_buffer, size);
+ }
+ std::string Memory::ReadCString(VAddr vaddr, std::size_t max_length) {
+     std::string out;
+@@ -579,7 +677,8 @@ std::string Memory::ReadCString(VAddr vaddr, std::size_t max_length) {
+ // refused while a pause or resume is under way). Here the host stops the game's real threads
+ // through PnRtGuest. What is kept of Eden's contract: `fn` runs only while no game thread executes
+ // game code, and a stop that cannot be had is reported as false so the caller writes nothing (a
+-// module's write batch) or says so. What this host adds is a bound: Eden waits for its cores
++// module's write batch) or says so. A write that fails inside the stop undoes every write of it and also gives false (the
++// undo log above). What this host adds is a bound: Eden waits for its cores
+ // without one, a host thread in the middle of host work may take long to come back to game code.
+ //
+ // Threads: any thread may call RunWithGuestStopped (the tick thread does); the host's stop is
+@@ -635,9 +734,9 @@ int StoppedIn(uint64_t lo, uint64_t hi) {
+ }
+ 
+ bool RunWithGuestStopped(const std::function<void()>& fn) {
+-    if (t_stopped_depth > 0) { // this thread already holds the game stopped
++    if (t_stopped_depth > 0) { // this thread already holds the game stopped: its writes join the outer stop's log
+         fn();
+-        return true;
++        return !t_undo.failed;
+     }
+     if (g_guest.stop == nullptr || g_guest.resume == nullptr) {
+         g_stop_failed.fetch_add(1, std::memory_order_relaxed);
+@@ -651,6 +750,7 @@ bool RunWithGuestStopped(const std::function<void()>& fn) {
+         g_stop_failed.fetch_add(1, std::memory_order_relaxed);
+         return false; // a stop was given up a moment ago: do not hold the game up again so soon
+     }
++    UndoReserve(); // before the stop: nothing allocates inside it
+     const int stopped = g_guest.stop(g_guest.user, StopTimeoutMs);
+     if (stopped < 0) {
+         // Busy: another stop held the game for the whole bound (the host waited for it). Not a sign that the game's threads
+@@ -677,10 +777,22 @@ bool RunWithGuestStopped(const std::function<void()>& fn) {
+             g_guest.resume(g_guest.user);
+         }
+     };
++    // Destroyed before Resume: the kept bytes are back before a game thread runs again (also when `fn` throws)
++    struct Undo {
++        bool finished{};
++        bool& kept;
++        ~Undo() {
++            kept = UndoEnd(finished);
++        }
++    };
++    bool kept = false;
+     {
+         ++t_stopped_depth;
+         const Resume resume;
++        UndoBegin();
++        Undo undo{.kept = kept};
+         fn();
++        undo.finished = true;
+     }
+     const int64_t t1 = MonoNs();
+     g_stop_failed_at.store(0, std::memory_order_relaxed);
+@@ -688,6 +800,14 @@ bool RunWithGuestStopped(const std::function<void()>& fn) {
+     RaiseMax(g_stop_longest_ns, static_cast<uint64_t>(t1 - t0));
+     RaiseMax(g_longest_window_ns, static_cast<uint64_t>(t1 - t0));
+     ReportStops(t1);
++    if (!kept) {
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            LOG_WARNING(Core, "peanuts_rt: a guest write failed while the game's threads were stopped: every write of that stop was put back "
++                              "(logged once)");
++        }
++        return false;
++    }
+     return true;
+ }
+ 
+diff --git a/dm/peanuts/rt/shim/shim_readback.cpp b/dm/peanuts/rt/shim/shim_readback.cpp
+index f20a99e..2c9c000 100644
+--- a/dm/peanuts/rt/shim/shim_readback.cpp
++++ b/dm/peanuts/rt/shim/shim_readback.cpp
+@@ -3,8 +3,9 @@
+ // (dm/gfx/vk_android/vka_readback.h) and turns the replay's answer into the runtime's result with the runtime's own rules, unchanged:
+ // VideoCore::DSMod::PickReadbackImage chooses the image among the candidates the replay lists, PackReadbackPixels makes the tight R8 / RGBA8 rows.
+ // Formats: exactly the emulator's. R8 from an R8 texture; four bytes a pixel, R, G, B, A in memory order, from an RGBA8 or BGRA8 texture, linear or sRGB (the bytes as
+-// stored, no conversion of the sRGB curve). Block-compressed, depth, float, packed and 16-bit formats, arrays, 3D and multisampled textures answer MISMATCH (by
+-// address) or NOT_FOUND (by size). Rows are the image's own, first row first. A colour target's sRGB or linear class is that of the view the game draws it
++// stored, no conversion of the sRGB curve). With the Peanuts flag EDEN_DSMOD_TEXTURE_DECODE_BLOCKS and format RGBA8, a BC1 to BC5 (unsigned) texture is also
++// served, decoded to R, G, B, A bytes (shim/pn_bc_decode.h). Other block-compressed formats (and BC1 to BC5 without the flag), depth, float, packed and
++// 16-bit formats, arrays, 3D and multisampled textures answer MISMATCH (by address) or NOT_FOUND (by size). Rows are the image's own, first row first. A colour target's sRGB or linear class is that of the view the game draws it
+ // through (textures of both formats over one storage share one image on this host).
+ // A request's gpu_address is, on this host, the address of the texture's storage in the game's memory (there is no GPU address space): a module gets it from a
+ // result and passes it back, as on the emulator; an address taken from the emulator's own GPU address space means nothing here.
+diff --git a/dm/peanuts/rt/shim/video_core/dsmod/texture_readback.h b/dm/peanuts/rt/shim/video_core/dsmod/texture_readback.h
+index bce33ca..d5c522e 100644
+--- a/dm/peanuts/rt/shim/video_core/dsmod/texture_readback.h
++++ b/dm/peanuts/rt/shim/video_core/dsmod/texture_readback.h
+@@ -52,7 +52,7 @@ inline constexpr u32 ReadbackRequireRedrawn = 1u << 3; ///< drawn into as a colo
+ inline constexpr u32 ReadbackDecodeBlocks = 1u << 4;
+ inline constexpr u32 ReadbackKnownFlags = ReadbackRequireRenderTarget | ReadbackRequireSrgb |
+                                           ReadbackRequireUnorm | ReadbackRequireRedrawn |
+-                                          ReadbackDecodeBlocks;
++                                          ReadbackDecodeBlocks; // PNRT: the decode flag is a known flag
+ 
+ struct ReadbackRequest {
+     /// The texture's base address in the title's GPU address space; 0 = the single newest
+@@ -120,7 +120,7 @@ using ReadbackCallback = std::function<void(ReadbackResult&&)>;
+ /// Whether a guest surface format belongs to the requested family. Only plain 8-bit unorm/srgb
+ /// colour formats qualify: compressed, depth, float or packed formats are never converted.
+ [[nodiscard]] constexpr bool ReadbackFormatMatches(Surface::PixelFormat guest,
+-                                                   ReadbackFormat want, bool decode_blocks = false) {
++                                                   ReadbackFormat want, bool decode_blocks = false) { // PNRT: decode_blocks
+     using Surface::PixelFormat;
+     if (decode_blocks && want == ReadbackFormat::RGBA8 &&
+         (guest == PixelFormat::BC1_RGBA_UNORM || guest == PixelFormat::BC2_UNORM ||
+@@ -190,7 +190,7 @@ template <typename Range>
+         const bool fits = image.plain_2d && image.current && image.width == request.width &&
+                           image.height == request.height &&
+                           ReadbackFormatMatches(image.format, request.format,
+-                                                (request.flags & ReadbackDecodeBlocks) != 0) &&
++                                                (request.flags & ReadbackDecodeBlocks) != 0) && // PNRT: the request's decode flag
+                           ReadbackFlagsMatch(image, request.flags);
+         if (request.gpu_addr != 0) {
+             if (image.gpu_addr != request.gpu_addr) {
+diff --git a/peanuts/scripts/nup-extract.py b/peanuts/scripts/nup-extract.py
+index 28bf796..b55231a 100755
+--- a/peanuts/scripts/nup-extract.py
++++ b/peanuts/scripts/nup-extract.py
+@@ -3,6 +3,7 @@
+ # survey and provisional profile, dm/gfx/tools/shader_split.py): a new game's first steps (peanuts-docs/development/NEW-GAME.md). The .nup is only read.
+ #   base package       <out>/base/exefs, <out>/base/romfs
+ #   update packages    <out>/updates/<version>/exefs, romfs
++#   other programs     program/<index>/ under the base or update folder, as scripts/pack_dump.py program_dir reads it
+ #   add-on packages    <out>/dlc/<add-on title ID>/<version>/romfs
+ #   nup-extract.py "Game [01006B601380E000][v0].nup" "<work dir>/dump"
+ #   nup-extract.py "Game.nup" "<work dir>/dump" --exefs-only      the code modules alone (MBs, not GBs): enough to read build IDs, not for the survey
+@@ -27,8 +28,9 @@ def die(msg): sys.exit(f'[RED] {msg}')
+ def target(p):
+     """The folder of package p in the dump layout"""
+     kind = nup.KINDS.get(p.kind)
+-    if kind == 'base': return Path('base')
+-    if kind == 'update': return Path('updates') / str(p.version)
++    if kind in ('base', 'update'):
++        root = Path('base') if kind == 'base' else Path('updates') / str(p.version)
++        return root / 'program' / str(p.program) if p.program else root
+     if kind == 'addon': return Path('dlc') / f'{p.title_id:016X}' / str(p.version)
+     return None
+ 

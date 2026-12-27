@@ -1,0 +1,47 @@
+--- a/dm/gfx/vk_android/vka_tex.c
++++ b/dm/gfx/vk_android/vka_tex.c
+@@ -481,6 +481,12 @@ static int vl_learn(VkFormat a, VkFormat b, uint32_t w, uint32_t h) {   // calle
+     return 1;
+ }
+ 
++// PEANUTS (#347): a 3D texture's learned view formats hold for every size (w = h = 0, as image-intent pairs do). Luigi's Mansion 3 samples its R32G32_UINT light volumes
++// as R32G32_SFLOAT and makes them in a new size per room (28x33x14, 12x10x6, ...): a pair keyed by the size was learned again at each new size, and the image made
++// before it was remade only after the draw that asked (inside a pass), which read the volume as unbound: a frame of wrong lighting. 3D images are small and are not
++// render targets, so a longer format list costs them little. DM_VK_VIEW_LEARN_3D=0: by the size, as before. Live: images made from now on
++static int vl_any_size(int target) { return target == NVN_TEXTURE_TARGET_3D && VKA_ENV("DM_VK_VIEW_LEARN_3D", 1); }
++
+ static VkImageViewType view_type(int target, uint32_t layers) {
+     switch (target) {
+     case NVN_TEXTURE_TARGET_1D: return VK_IMAGE_VIEW_TYPE_2D; case NVN_TEXTURE_TARGET_1D_ARRAY: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;   // one-row 2D images (img_create)
+@@ -662,7 +668,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
+     VkFormat alt = f->kind == 0 && srgb_twin(f->vk) != f->vk ? srgb_twin(f->vk) :
+                    f->kind == 0 && raw_unorm_twin(f->vk) != f->vk ? raw_unorm_twin(f->vk) : VK_FORMAT_UNDEFINED;
+     im->fl = (vkfl){0};
+-    if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
++    if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0 || vl_any_size(d->target), x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
+     if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
+     // PEANUTS: tbuf (see above). A buffer texture's integer format takes its float twin in the list, a float one its uint twin: the translator declares a fetched texture float
+     // when it has no type answer, and KTGL takes the bits back with as_type<int> (nvn_mtl.m tbuf_view_format), so the view of the shader's class (class_twin) is there without waiting for the pair to be learned
+@@ -2845,7 +2851,7 @@ static VkImageView image_view(vka_img *im, VkFormat fmt, VkImageViewType type, V
+     int listed = img_lists(im, fmt) || fmt == raw_unorm_twin(im->f.vk);
+     if (!listed) {   // a format outside the image's format list (img_create): its own format instead; the pair is learned for the images made from now on (Learned view formats)
+         int learned = 0;   // (only uncompressed colour formats of one texel size: vl_learn checks the pair)
+-        if (im->f.kind <= 2 && !compressed(&im->f)) { pthread_mutex_lock(&g_vlmu); learned = vl_learn(im->f.vk, fmt, im->rsc ? (uint32_t)im->d.width : im->w, im->rsc ? (uint32_t)im->d.height : im->h); /* PEANUTS: by the texture's size for a scaled image (DM_RES_SCALE) */ pthread_mutex_unlock(&g_vlmu); }
++        if (im->f.kind <= 2 && !compressed(&im->f)) { pthread_mutex_lock(&g_vlmu); learned = vl_any_size(im->d.target) ? vl_learn(im->f.vk, fmt, 0, 0) : vl_learn(im->f.vk, fmt, im->rsc ? (uint32_t)im->d.width : im->w, im->rsc ? (uint32_t)im->d.height : im->h); /* PEANUTS: by the texture's size for a scaled image (DM_RES_SCALE); every size for a 3D one (vl_any_size) */ pthread_mutex_unlock(&g_vlmu); }
+         if (learned)
+             VLOG("image VkFormat %d (NVN %#x, %ux%u) asked for a view as VkFormat %d, which its format list does not have: viewed in its own format; learned (images of this format and size made from now on, and in the next runs, take it)", im->f.vk, im->d.format, im->w, im->h, fmt);
+         else { static struct { VkFormat a, b; } seen[32]; static int ns; int k = 0;
+@@ -4318,9 +4324,10 @@ static int relist_takes(const vka_img *im, VkFormat v) {
+     pthread_mutex_lock(&g_vlmu);
+     int ok = vl_pair_ok(im->f.vk, v);
+     if (ok) {
+-        if (vl_learn(im->f.vk, v, im->w, im->h))
+-            VLOG("image VkFormat %d (NVN %#x, %ux%u) asked for a sampled view as VkFormat %d, which its format list does not have: learned (images of this format and size made from now on, and in the next runs, take it); this image is remade with it", im->f.vk, im->d.format, im->w, im->h, v);
+-        VkFormat x[VKFL_MAX]; int n = vl_formats(im->f.vk, im->w, im->h, (im->d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (im->usage & VK_IMAGE_USAGE_STORAGE_BIT), x, VL_PER_IMAGE); ok = 0;
++        int any = vl_any_size(im->d.target);   // (#347: a 3D texture's pair for every size)
++        if (vl_learn(im->f.vk, v, any ? 0 : im->w, any ? 0 : im->h))
++            VLOG("image VkFormat %d (NVN %#x, %ux%u) asked for a sampled view as VkFormat %d, which its format list does not have: learned (images of this format and %s made from now on, and in the next runs, take it); this image is remade with it", im->f.vk, im->d.format, im->w, im->h, v, any ? "3D at any size" : "size");
++        VkFormat x[VKFL_MAX]; int n = vl_formats(im->f.vk, im->w, im->h, (im->d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || any, x, VL_PER_IMAGE); ok = 0;
+         for (int k = 0; k < n; k++) ok |= x[k] == v;
+     }
+     pthread_mutex_unlock(&g_vlmu);

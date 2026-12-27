@@ -86,6 +86,26 @@ def main():
         pj = json.loads((p / 'package.json').read_text(encoding='utf-8'))
         jobs[p.name] = (pj.get('version', '1.0.0'), bool(pj.get('requires_module') or pj.get('module')),
                         {'build_ids': (pj.get('module') or {}).get('build_ids') or build_ids(p), 'min_runtime': pj.get('min_runtime'), 'title_id': pj.get('title_id'), 'name': pj.get('name')})
+    # and those with neither (Breath of the Wild, Diablo III, Fire Emblem Engage ...): what is needed is in the manifest; the build IDs, when it names none, are the
+    # folders of its code patches (dualscreen/guest/<build ID>/). These were left out without a word before
+    for p in sorted((repo / 'packages').iterdir()):
+        mf = p / 'dualscreen' / 'manifest.json'
+        if p.name in jobs or not mf.is_file(): continue
+        m = json.loads(mf.read_text(encoding='utf-8'))
+        ids = [i.upper() for i in (m.get('module') or {}).get('build_ids') or []]
+        if not ids: ids = sorted({g.name.upper() for g in p.glob('dualscreen/guest/*') if re.fullmatch(r'[0-9A-Fa-f]{64}', g.name)})
+        v = m.get('version') if re.fullmatch(r'\d+\.\d+\.\d+', str(m.get('version') or '')) else None
+        readme = (p / 'README.md').read_text(encoding='utf-8') if (p / 'README.md').is_file() else ''
+        rv = re.search(r'\b[Cc]ompanion\s+(?:version\s+)?(\d+\.\d+\.\d+)', readme)
+        jobs[p.name] = (v or (rv.group(1) if rv else '1.0.0'), bool(m.get('requires_module') or m.get('module')),
+                        {'build_ids': ids, 'min_runtime': m.get('min_runtime'), 'title_id': m.get('title_id'), 'name': m.get('name')})
+    # a module whose build IDs only its own packaging script names (tools/so2r/make_package.sh: --build-id D214BA64D902AEDA)
+    for d, (version, has_module, args) in jobs.items():
+        if not has_module or args['build_ids']: continue
+        for sh in sorted((repo / 'tools').glob('*/*.sh')):
+            t = sh.read_text(encoding='utf-8')
+            if re.search(r'packages/' + re.escape(d) + r'\b', t): args['build_ids'] = sorted(set(re.findall(r'--build-id\s+([0-9A-Fa-f]{16,64})\b', t)))
+            if args['build_ids']: break
     mdirs = module_dirs(repo)
     # More than one package for a title (Tears of the Kingdom and its Purah Pad edition): the first in name order whose name the others extend is the
     # title's default (<out>/<title id>); each other goes to <out>/<title id>.variants/<package> and the launcher picks by the game's build ID

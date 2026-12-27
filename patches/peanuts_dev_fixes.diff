@@ -1,0 +1,874 @@
+diff --git a/dm/games/0100152000022000/game.tsv b/dm/games/0100152000022000/game.tsv
+index 6725725..3492d37 100644
+--- a/dm/games/0100152000022000/game.tsv
++++ b/dm/games/0100152000022000/game.tsv
+@@ -58,3 +58,6 @@ local_play	tested	Mario Kart|Wireless Play|race
+ # Online play on Nextendo Network (dev.peanuts.online.Nextendo): offered, not tested yet with Peanuts' own online host. The version
+ # Nextendo plays comes from its signed game catalog
+ online_play	nextendo
++
++# The game draws with near = -w (NVN depth mode GL): named here, as a first start prepares its shaders for near = 0 without it, all of them for nothing
++depth_mode	gl
+diff --git a/dm/games/01004D300C5AE000/game.tsv b/dm/games/01004D300C5AE000/game.tsv
+index 51d715b..2251af9 100644
+--- a/dm/games/01004D300C5AE000/game.tsv
++++ b/dm/games/01004D300C5AE000/game.tsv
+@@ -62,3 +62,6 @@ aspect_plan	a6ce40dc3aedb1becacd2f1ff4515307	width_movz	m0x747408	08f080d2
+ # ---- Shader split (shader_split.py; BNSH in HAL's .cmp containers, the loose shader/ files and main) ----
+ shader_groups	/gfx/=gfx /ptcl/=ptcl /lyt/=lyt /shader/=shader
+ shader_note	Kirby and the Forgotten Land shaders
++
++# The game draws with near = -w (NVN depth mode GL): named here, as a first start prepares its shaders for near = 0 without it, all of them for nothing
++depth_mode	gl
+diff --git a/dm/games/0100CAC01C2E4000/game.tsv b/dm/games/0100CAC01C2E4000/game.tsv
+index cdda0ea..2d76954 100644
+--- a/dm/games/0100CAC01C2E4000/game.tsv
++++ b/dm/games/0100CAC01C2E4000/game.tsv
+@@ -20,3 +20,6 @@ mem_used	0x5200000
+ sys_resource	0x0
+ shader_groups	/assets/=assets /glslc_capture/=runtime
+ shader_note	Rita’s Rewind NVN shaders compiled by GLSLC at runtime
++
++# The game draws with near = -w (NVN depth mode GL): named here, as a first start prepares its shaders for near = 0 without it, all of them for nothing
++depth_mode	gl
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index ec85834..a1d507b 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -575,6 +575,22 @@ static void shp_report(uint64_t presents) {
+         (unsigned long long)presents, n, all / M, over ? " (more not in the table: placed as before)" : "", naddr, nobj, ngpu, gpu / M,
+         g_shp_place ? "" : ": their ranges placed (DM_VK_PLACE_SHADER_POOLS=0; the rest stays guest memory)", o ? b : "none");
+ }
++// A descriptor names storage. After a pool is recreated, the same offset must still
++// address the registered bytes. Only inspect the pool object while it is in the live table.
++int nvn_pool_registration_live(const tex_t *t, uint64_t gen) {
++    pthread_mutex_lock(&g_pl_mu);
++    plive *e = pl_find(t->pool);
++    int live = e && e->gen == gen;
++    if (e && !live && t->mem && t->L.size && t->off >= 0) {
++        const pool_t *p = e->p;
++        uint64_t off = (uint64_t)t->off;
++        live = p->mem && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL)) &&
++            off <= p->size && t->L.size <= p->size - off &&
++            (uintptr_t)t->mem >= (uintptr_t)p->mem && (uintptr_t)t->mem - (uintptr_t)p->mem == off;
++    }
++    pthread_mutex_unlock(&g_pl_mu);
++    return live;
++}
+ // Pools whose GPU address is not on a 64 KB boundary: on hardware NVN maps every pool at a GPU address aligned to the GPU's big page, here the GPU address is the storage's
+ // CPU address. StandardAllocator blocks of 64 KB and more are 64 KB aligned for that (dm/host/sa_align.h); a pool counted here took its storage from elsewhere (another
+ // allocator, a static buffer, a part of a larger block), and an engine that cuts it at 64 KB relative to its GPU address loses the front (Vanillaware's ring heaps). Counted, the first 8 logged
+@@ -948,10 +964,14 @@ static void ft_add(const tex_t *t) {
+     vksx_insert(&g_ftix, (uint32_t)(g_nft - 1), ft_lo(g_nft - 1), ft_lo(g_nft - 1) + t->L.size);
+     pthread_mutex_unlock(&g_ft_mu);
+ }
+-static void ft_del(uint64_t serial) {
+-    if (!serial) return;   // (any mode: an entry registered before a live change of DM_VK_TEX_FOLLOW goes too)
++// t's entry leaves, once its serial has ended (mtl_tex_release: not when t is a copy of a texture object still in use). Found by its address: a game may give up many textures a frame
++static void ft_del(const tex_t *t) {
++    if (t->magic != MAGIC('T', 'E', 'X', 0) || !t->serial || !t->mem) return;   // (any mode: an entry registered before a live change of DM_VK_TEX_FOLLOW goes too)
+     pthread_mutex_lock(&g_ft_mu);
+-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { ft_remove(i); break; }
++    if (g_nft) {
++        vksx_query(&g_ftix, (uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + t->L.size, (uint32_t)g_nft, g_ftbits);
++        for (int i = vksx_prev(g_ftbits, (int)g_nft - 1); i >= 0; i = vksx_prev(g_ftbits, i - 1)) if (g_ft[i].t.serial == t->serial) { ft_remove((size_t)i); break; }
++    }
+     pthread_mutex_unlock(&g_ft_mu);
+ }
+ // Profile tex_dirty_upload: Tears of the Kingdom fills some textures from the CPU after creating them and publishes them with no NVN flush at all (os::FlushDataCache runs
+@@ -1140,7 +1160,9 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
+     const tex_builder_t *s = (const tex_builder_t *)b; tex_t *o = TX(t);
+     // Re-initializing a texture object that is still live (without a Finalize first): release the host texture of the old serial first. SMBW re-initializes its transient render targets on the same object every frame and never Finalizes them;
+     //   previously every init created a new private MTLTexture and the old one stayed in the serial table forever, so GPU memory grew about 13 MB per frame (killed by the memory watchdog at 24 GB)
+-    if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) { static uint64_t n; if (!n++) LOG("[nvn] TextureInitialize on a texture object that is still live (no Finalize): releasing the old host texture (first case ser=%llu)", (unsigned long long)o->serial); nvn_gl_tex_release(o->serial); mtl_tex_release(o); }   // PEANUTS: nvn_gl_tex_release (GL interop)
++    // Its entry in the list of registered textures (ft_add) goes with it: DRAGON BALL: Sparking! ZERO's list grew from 2,900 to 81,500 dead entries in a session, and every flush
++    //   walked the ones over its range (#2585)
++    if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) { static uint64_t n; if (!n++) LOG("[nvn] TextureInitialize on a texture object that is still live (no Finalize): releasing the old host texture (first case ser=%llu)", (unsigned long long)o->serial); nvn_gl_tex_release(o->serial); if (mtl_tex_release(o)) ft_del(o); }   // nvn_gl_tex_release (GL interop)
+     memset(o, 0, sizeof *o);
+     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
+     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
+@@ -1187,7 +1209,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
+     ft_add(o);
+     return 1;
+ }
+-NVN(nvnTextureFinalize, void, NVNtexture *t) { ft_del(TX(t)->serial); nvn_gl_tex_release(TX(t)->serial); mtl_tex_release(TX(t)); TX(t)->magic = 0; }   // PEANUTS: nvn_gl_tex_release (GL interop)
++NVN(nvnTextureFinalize, void, NVNtexture *t) { nvn_gl_tex_release(TX(t)->serial); if (mtl_tex_release(TX(t))) ft_del(TX(t)); TX(t)->magic = 0; }   // nvn_gl_tex_release (GL interop)
+ NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
+ NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
+ NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+index 498aea2..7f8dd6a 100644
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -244,7 +244,7 @@ int mtl_snap_on(void); uint64_t mtl_snap_acquire_wait(void);   // present snapsh
+    // Actual presentation time (seconds) of the n-th present (counted from 1); 0 = not ready, −1 = dropped
+ // Texture release (at Finalize)
+ void mtl_tex_init(const tex_t *t);      // TextureInitialize: the serial belongs to a live texture object until mtl_tex_release
+-void mtl_tex_release(tex_t *t);
++int mtl_tex_release(tex_t *t);         // 1: the serial has ended; 0: t is a copy of its texture object, which still holds it
+ void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
+ unsigned mtl_cpu_tex_count(void);   // live textures the CPU writes (retired snapshots are excluded)
+ uint64_t mtl_upload_ns_take(void);   // Take and zero: time spent uploading packaged textures on the submit thread since last time   // DM_NVN_DIRTYCHECK diagnostic: number of missed detections   // Packaged textures: number of first uploads, number of re-uploads due to pool content changes
+diff --git a/dm/gfx/vk_android/vka.h b/dm/gfx/vk_android/vka.h
+index 33b5c59..d862069 100644
+--- a/dm/gfx/vk_android/vka.h
++++ b/dm/gfx/vk_android/vka.h
+@@ -182,7 +182,7 @@ void vka_gate_cpu_wait(uint64_t fence);
+ int vka_gate_banned(const volatile uint32_t *w);
+ void vka_gate_host_stall(int on);   // 1 / 0 around the host's own long work on the present path (the game's thread waits behind it): the gates' time stands still
+ void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_t *wait_ns);   // cumulative: opened by their word, by a CPU wait, by their time; time armed
+-int vka_gate_pending(void); int vka_gate_drain(uint64_t timeout_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
++int vka_gate_pending(void); int vka_gate_drain_until(uint64_t deadline_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
+ void vka_device_lost(const char *what);   // a call returned VK_ERROR_DEVICE_LOST: the GPU hang is declared now (vka_dev.c)
+ VkResult vka_host_signal(VkSemaphore s, uint64_t v);   // the host's own signal of a timeline value (a failed submission's), in step with host-signalled timelines (vka_dev.c)
+ 
+@@ -660,8 +660,8 @@ VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long
+ VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
+ int vka_pso_last_pending(void);   // PEANUTS: the frame path's last lookup returned no pipeline because a background thread is to make it (DM_VK_PSO_ASYNC), not a refusal
+ int vka_pso_waiting(void);        // PEANUTS: pipelines the asynchronous threads have queued or are making
+-VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
+-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
++VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay, int may_skip);   // may_skip permits VK_NULL_HANDLE while a background thread builds the pipeline (DM_VK_CS_ASYNC)
++VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, int may_skip, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+ void vka_pso_save(int force);         // the VkPipelineCache and the prewarm list to the app's files (DM_TEMP): due DM_VK_PCACHE_SAVE_S after the last save, on the saver thread; force 1 = now, on the caller's; 2 = after a slow pipeline (due 3 s after the last save)
+ void vka_pso_waits(uint64_t *save_ns, uint64_t *pw_wait_ns);   // cumulative: time saving the cache (saver thread), the frame path's waits for a prewarm thread making the same pipeline
+ double vka_gpu_span_ms(uint64_t f);   // frame f's submissions from first part's start to last part's end (vka_exec.c); -1 = not in yet
+diff --git a/dm/gfx/vk_android/vka_dev.c b/dm/gfx/vk_android/vka_dev.c
+index 0cc9e39..4c23b30 100644
+--- a/dm/gfx/vk_android/vka_dev.c
++++ b/dm/gfx/vk_android/vka_dev.c
+@@ -866,7 +866,7 @@ static gate_t g_gate[NGATE]; static uint64_t g_gate_in, g_gate_out, g_gate_val;
+ static VkSemaphore g_gate_sem; static int g_gate_up;   // (g_gate_up: -1 no semaphore)
+ static const volatile uint32_t *g_gban[NGBAN]; static int g_ngban;
+ static pthread_mutex_t g_gmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_gcv = PTHREAD_COND_INITIALIZER;
+-static pthread_cond_t g_gidle = PTHREAD_COND_INITIALIZER; static _Atomic int g_gate_pend;   // signaled at each opening; gates added and not yet opened (vka_gate_drain)
++static pthread_cond_t g_gidle = PTHREAD_COND_INITIALIZER; static _Atomic int g_gate_pend;   // signaled at each opening; gates added and not yet opened (vka_gate_drain_until)
+ static _Atomic uint64_t g_gate_nw, g_gate_nc, g_gate_nt, g_gate_ns;
+ static _Atomic int g_gate_hold;   // the host's own stalls of the present path under way (vka_gate_host_stall, below)
+ static int gate_pred(uint32_t cur, uint32_t mode, uint32_t target) { return mode == 0 ? cur == target : (uint32_t)(cur - target) < 0x80000000u; }
+@@ -975,14 +975,13 @@ void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_
+ // not signaled yet, and every submission after it (Mesa vk_queue.c, VK_QUEUE_SUBMIT_MODE_DEFERRED), so the present's copy too when the replay has already handed over the
+ // next frame's gated work. vkQueuePresentKHR then takes the copy's fence before the copy reached the kernel and gets none (tu_knl_kgsl.cc kgsl_syncobj_export: a sync
+ // object not yet submitted exports -1, "done"), and Android shows the swapchain image before the frame is in it: an earlier frame, or a half-copied one (tearing and frames
+-// out of order on Turnip since the gates came; a screenshot does not show it). vka_gate_pending: gates added and not yet opened. vka_gate_drain: waits until none is
+-// pending, at most timeout_ns (a gate opens a millisecond or two after the frame before it ends: the game's CPU signals its event then); returns those still pending
++// out of order on Turnip since the gates came; a screenshot does not show it). vka_gate_pending: gates added and not yet opened. vka_gate_drain_until: waits until none
++// is pending or the present's deadline passes (a gate opens a millisecond or two after the frame before it ends). Returns those still pending.
+ int vka_gate_pending(void) { return g_gate_up > 0 ? atomic_load(&g_gate_pend) : 0; }
+-int vka_gate_drain(uint64_t timeout_ns) {
++int vka_gate_drain_until(uint64_t deadline_ns) {
+     if (g_gate_up <= 0) return 0;
+-    uint64_t t0 = now_ns();
+     pthread_mutex_lock(&g_gmu);
+-    while (g_gate_out < g_gate_in && now_ns() - t0 < timeout_ns) {   // (the gate thread looks every millisecond, nvnEventSignal at once)
++    while (g_gate_out < g_gate_in && now_ns() < deadline_ns) {   // (the gate thread looks every millisecond, nvnEventSignal at once)
+         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 500000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+         pthread_cond_timedwait(&g_gidle, &g_gmu, &dl);
+     }
+diff --git a/dm/gfx/vk_android/vka_draw.c b/dm/gfx/vk_android/vka_draw.c
+index e4a939a..9658bc0 100644
+--- a/dm/gfx/vk_android/vka_draw.c
++++ b/dm/gfx/vk_android/vka_draw.c
+@@ -1630,7 +1630,8 @@ VkImageView placeholder(uint8_t dim, int storage) {
+         tt->d.target = d == 2 ? NVN_TEXTURE_TARGET_3D : d == 0 ? NVN_TEXTURE_TARGET_1D_ARRAY : NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; tt->d.format = formats[cls];
+         tt->d.width = 1; tt->d.height = 1; tt->d.depth = d == 2 ? 1 : 6; tt->d.levels = 1; tt->d.flags = NVN_TEXTURE_FLAGS_IMAGE;
+         nvn_tex_layout(&tt->d, &tt->L); tt->serial = nvn_new_serial();
+-        *pim = vka_tex_get(tt, g_cb);
++        // a cache hit below never touches the image's age: held for the life of these static views, so pruning cannot destroy it under them (Banana Native 2e79029d)
++        *pim = vka_tex_ref(vka_tex_get(tt, g_cb));
+         if (!*pim) return VK_NULL_HANDLE;
+     }
+     // PEANUTS end
+@@ -4062,7 +4063,7 @@ int vka_is_ndve_key(uint64_t k) {
+ // translator types such an image float (its format is not in the shader facts), and a float view of the same size in its place (vka_tex.c class_twin) converts the bits as
+ // floats. So the dispatch uses a pipeline whose module has those images retyped to the texture's class (vka_shader_img_module), and their records ask for views of that class.
+ // From the walk (walk_all, just before); the base pipeline p when nothing is retyped or the module cannot be made. DM_VK_IMG_RETYPE=0: never (the class twin views, as before)
+-static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {
++static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p, int may_skip) {
+     if (!VKA_ENV("DM_VK_IMG_RETYPE", 1)) return p;
+     vka_res *r = g_wk.r[5]; uint64_t um = 0, sm = 0, fm = 0;
+     for (int i = 0; i < g_wk.n[5]; i++) {
+@@ -4091,12 +4092,12 @@ static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p
+             flm |= bit; if (k == VKID_F_H4) h4 |= bit; else if (k == VKID_F_H2) h2 |= bit;
+         }
+     if (!(um | sm | flm)) return p;
+-    VkPipeline q = vka_cs_pipeline_img(cs, lay, um, sm, flm, h4, h2);
++    VkPipeline q = vka_cs_pipeline_img(cs, lay, may_skip, um, sm, flm, h4, h2);
+     if (!q && vka_pso_last_pending()) return VK_NULL_HANDLE;   // PEANUTS: being made in the background (DM_VK_CS_ASYNC_RETYPE): no pipeline, the dispatch skipped
+     if (!q && flm) {   // a module the float images cannot be made in (an atomic, a narrower write...): the integer images, the integer retype kept
+         flm = h4 = h2 = 0;
+         if (!(um | sm)) return p;
+-        q = vka_cs_pipeline_img(cs, lay, um, sm, 0, 0, 0);
++        q = vka_cs_pipeline_img(cs, lay, may_skip, um, sm, 0, 0, 0);
+         if (!q) return vka_pso_last_pending() ? VK_NULL_HANDLE : p;
+     }
+     if (!q) return p;
+@@ -4439,7 +4440,8 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
+         return;
+     }
+     vka_layout lay; if (!vka_layout_of(sh, 1, &lay)) SKIP("dispatch skipped: no pipeline layout");
+-    VkPipeline p = vka_cs_pipeline_frame(sh[5], &lay);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
++    int may_skip = !vkps_single_buffer_writer(sh[5]->e, sh[5]->b, dp->x, dp->y, dp->z, dp->ind);
++    VkPipeline p = vka_cs_pipeline_frame(sh[5], &lay, may_skip);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
+     if (vka_nan_on()) vka_tex_watch_dispatch(sh[5]->key);
+     if (!p) { g_skipped++; if (vka_pso_last_pending()) g_skip_warm++; else g_skip_dev[VKS_PIPELINE]++; return; }   // PEANUTS: g_skip_warm
+     d->b.dispatch[0] = (uint32_t)dp->x; d->b.dispatch[1] = (uint32_t)dp->y; d->b.dispatch[2] = (uint32_t)dp->z; d->b.nvn2 = (uint32_t)vka_nvn2();
+@@ -4461,7 +4463,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
+     }
+     if (vka_rs_on()) rs_fetch_fix(sh, d);   // PEANUTS: DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
+     if (g_do_nk || g_do_all) dobj_note(sh[5]->key, g_wk.r[5], g_wk.n[5]);   // DM_VK_DISP_OBJ (g_do_nk -1: not read yet)
+-    p = img_retype(sh[5], &lay, p);
++    p = img_retype(sh[5], &lay, p, may_skip);
+     if (!p) { g_skipped++; g_skip_warm++; return; }   // PEANUTS: its retyped variant is being made in the background
+     {   // DM_VK_BIND_LOG=<hex key>[,…]: the binding records of those compute shaders' dispatches (the first 12 in all) (what each binding is bound to), to follow a pass's inputs and outputs
+         const char *bl = getenv("DM_VK_BIND_LOG"); static _Atomic int nb; int hit = 0;
+diff --git a/dm/gfx/vk_android/vka_exec.c b/dm/gfx/vk_android/vka_exec.c
+index 3f4e067..4d60fb1 100644
+--- a/dm/gfx/vk_android/vka_exec.c
++++ b/dm/gfx/vk_android/vka_exec.c
+@@ -428,15 +428,16 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
+         if (ops[i].kind == 2 && ops[i].v) {   // a segment timestamp: the completion time less the GPU time from this report to the last
+             uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * g_sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
+             uint64_t rec[2] = {DM_GAME_RENDER_COND ? 0 : tk, tk}; (void)tt;
+-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
++            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
+         }
+-        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
++        // every guest store below is announced first, as oq_done's is: unannounced, it faulted on a write-protected page and released the run of pages around it
++        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; dm_guest_write_prepare((void *)v, sizeof *v); if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
+                                 vka_qtrace(QT_LAND, 0, vka_done(), 0, ops[i].mode, ops[i].v, *v, 0, v); }
+         else {
+             // A timestamp report's counter: the time, or 0 under render_cond (as on the GPU, nvn_mtl.m rc_value). Samples passed not counted (oq_report: DM_VK_OCCLUSION=0, no query
+             // pool, no reset before it, no GPU): 1, so occlusion culling keeps everything visible
+             uint64_t t = ops[i].type, rec[2] = {t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? (DM_GAME_RENDER_COND ? 0 : ticks) : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1 : 0, ticks};
+-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
++            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
+         }
+     }
+     free(ops);
+@@ -832,9 +833,14 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
+         static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("submission %llu: %d (its effects run without the GPU)", (unsigned long long)fence, r);
+         vka_qtrace(QT_SUBMIT_ERR, S.serial, fence, 0, (uint32_t)r, 0, 0, 0, NULL);
+         VkResult sr = VK_SUCCESS;
+-        if (signal) {
+-            pthread_mutex_lock(&V.qmu);   // signalled by the host: later submissions may wait for it
+-            sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, signal);
++        // Later submissions and SyncWaits may wait for its value: an empty batch signals it once the GPU work queued before it is done. A host signal at once would pass
++        // that work (an early SyncWait, scratch and staging reused while read; VUID-VkSemaphoreSignalInfo-value-03259), so the host signals only after the queue is idle
++        if (signal) sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_submit(VK_NULL_HANDLE, signal, 0, NULL, NULL, NULL, VK_NULL_HANDLE);
++        if (signal && sr && !vka_hung()) {
++            VRED_ONCE("submission %llu: its timeline value %llu not queued either (%d): signalled by the host once the queue is idle", (unsigned long long)fence, (unsigned long long)signal, sr);
++            vka_queue_idle();
++            pthread_mutex_lock(&V.qmu);
++            sr = vka_host_signal(V.tl, signal);
+             if (!sr && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
+             pthread_mutex_unlock(&V.qmu);
+         }
+diff --git a/dm/gfx/vk_android/vka_perf.c b/dm/gfx/vk_android/vka_perf.c
+index da0de09..b22f151 100644
+--- a/dm/gfx/vk_android/vka_perf.c
++++ b/dm/gfx/vk_android/vka_perf.c
+@@ -41,18 +41,17 @@ enum { MAXT = 16 };
+ static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
+ static int64_t g_target = 16666667;
+ 
+-static int avail(void) {
+-    if (g_state) return g_state > 0;
++static void avail_init(void) {
+     g_state = -1;
+-    const char *e = getenv("DM_VK_ADPF"); if (e && !atoi(e)) { VLOG("DM_VK_ADPF=0: no performance hint session"); return 0; }
++    const char *e = getenv("DM_VK_ADPF"); if (e && !atoi(e)) { VLOG("DM_VK_ADPF=0: no performance hint session"); return; }
+     void *h = dlopen("libandroid.so", RTLD_NOW);
+-    if (!h) return 0;
++    if (!h) return;
+     H.get = dlsym(h, "APerformanceHint_getManager"); H.create = dlsym(h, "APerformanceHint_createSession"); H.target = dlsym(h, "APerformanceHint_updateTargetWorkDuration");
+     H.report = dlsym(h, "APerformanceHint_reportActualWorkDuration"); H.threads = dlsym(h, "APerformanceHint_setThreads"); H.close = dlsym(h, "APerformanceHint_closeSession");
+     H.wd_create = dlsym(h, "AWorkDuration_create"); H.wd_release = dlsym(h, "AWorkDuration_release"); H.wd_start = dlsym(h, "AWorkDuration_setWorkPeriodStartTimestampNanos");
+     H.wd_total = dlsym(h, "AWorkDuration_setActualTotalDurationNanos"); H.wd_cpu = dlsym(h, "AWorkDuration_setActualCpuDurationNanos");
+     H.wd_gpu = dlsym(h, "AWorkDuration_setActualGpuDurationNanos"); H.report2 = dlsym(h, "APerformanceHint_reportActualWorkDuration2");
+-    if (!H.get || !H.create || !H.target || !H.report || !H.get()) { VRED("no ADPF performance hint manager: the frame's threads run on the default governor"); return 0; }
++    if (!H.get || !H.create || !H.target || !H.report || !H.get()) { VRED("no ADPF performance hint manager: the frame's threads run on the default governor"); return; }
+     H.cfg_create = dlsym(h, "ASessionCreationConfig_create"); H.cfg_release = dlsym(h, "ASessionCreationConfig_release"); H.cfg_tids = dlsym(h, "ASessionCreationConfig_setTids");
+     H.cfg_target = dlsym(h, "ASessionCreationConfig_setTargetWorkDurationNanos"); H.cfg_pipeline = dlsym(h, "ASessionCreationConfig_setGraphicsPipeline");
+     H.create_cfg = dlsym(h, "APerformanceHint_createSessionUsingConfig"); H.feature = dlsym(h, "APerformanceHint_isFeatureSupported");
+@@ -62,8 +61,9 @@ static int avail(void) {
+         VLOG("ADPF features: %s; report with GPU time %s", b, H.report2 && H.wd_gpu ? "yes" : "no");
+     }
+     g_state = 1;
+-    return 1;
+ }
++// Looked up once: a thread that came while another was still looking returned with nothing and never joined the session; pthread_once also publishes H to every caller
++static int avail(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, avail_init); return g_state > 0; }
+ static void session_update(void) {   // g_mu held
+     if (!g_dirty || !g_nt) return;
+     g_dirty = 0;
+@@ -85,15 +85,16 @@ static void session_update(void) {   // g_mu held
+ }
+ // The calling thread takes part in frames: into the session (once)
+ void vka_perf_thread(int nice) {
+-    static __thread int in;
+-    if (in) return;
+-    in = 1;
+-    if (nice) setpriority(PRIO_PROCESS, 0, nice);
+-    if (!avail()) return;
++    static __thread int in;   // 1: in the session (or there is none), 2: priority set, the session was full
++    if (in == 1) return;
++    if (nice && !in) setpriority(PRIO_PROCESS, 0, nice);
++    in = avail() ? 2 : 1;
++    if (in == 1) return;
+     int32_t t = (int32_t)gettid();
+     pthread_mutex_lock(&g_mu);
+     int k = 0; while (k < g_nt && g_tid[k] != t) k++;
+     if (k == g_nt && g_nt < MAXT) { g_tid[g_nt++] = t; g_dirty = 1; }
++    if (k < g_nt) in = 1;
+     session_update();
+     pthread_mutex_unlock(&g_mu);
+ }
+diff --git a/dm/gfx/vk_android/vka_present.c b/dm/gfx/vk_android/vka_present.c
+index fc07855..1608996 100644
+--- a/dm/gfx/vk_android/vka_present.c
++++ b/dm/gfx/vk_android/vka_present.c
+@@ -98,7 +98,7 @@ void vka_guest_end_wsi(void) {
+ enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
+ static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
+ static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
+-static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
++static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int submitted; } g_fr[NFRAME];
+ static VkCommandPool g_ppool; static unsigned g_fi;
+ static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;
+ static uint64_t g_fg_acq_ns, g_fg_gpu_ns;   // PEANUTS(upstream-candidate): present-thread only: swapchain acquire and game GPU-fence waits over one game frame
+@@ -967,12 +967,15 @@ static int present_one(const pq_item *it) {
+     }
+     // The frame's last copy done, bounded: after a GPU hang (vka_dev.c) nothing more is presented
+     VkResult rb_fw = VK_SUCCESS;   // PEANUTS: the wait's result is kept for the texture readback below (it was a variable of the loop)
+-    for (; !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
++    for (; g_fr[k].submitted && !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
+     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
+     // PEANUTS: texture readback for the companion runtime (vka_readback.inc): rb is 0 unless a companion's request is queued or its copy in flight, and then this
+     // present hands over the copies that rode on frame k's fence (just waited for: rb_fw says how that ended), records the queued ones below and notes their fence
+     int rb = atomic_load_explicit(&vka_rb_on, memory_order_relaxed);
+-    if (rb) vka_rb_poll(g_fr[k].fence, rb_fw);
++    // A failed wait can leave the copy in flight. Keep the slot and its readback for the next wait unless the device is lost.
++    if (rb_fw == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a present");
++    if (rb && (rb_fw == VK_SUCCESS || rb_fw == VK_ERROR_DEVICE_LOST)) vka_rb_poll(g_fr[k].fence, rb_fw);
++    if (rb_fw != VK_SUCCESS) { vka_tex_drop(im); return 0; }
+     if (g_fr[k].held) { vka_tex_drop(g_fr[k].held); g_fr[k].held = NULL; }
+     if (g_fsr.mid[k] && !fsr_wanted()) fsr_free(k);   // FSR switched off live: frame k's fence is signalled, so its intermediate image is no longer read
+     uint32_t idx; uint64_t t0 = now_ns();
+@@ -980,6 +983,7 @@ static int present_one(const pq_item *it) {
+     uint64_t acq_dt = now_ns() - t0;
+     g_drawable_ns += acq_dt;
+     g_fg_acq_ns += acq_dt;   // PEANUTS(upstream-candidate): per-game-frame swapchain acquire wait
++    if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("vkAcquireNextImageKHR");
+     if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_recreate = 1; vka_tex_drop(im); return 0; }
+     if (r == VK_SUBOPTIMAL_KHR) suboptimal();   // presented this once; the next present recreates when the size or the rotation changed
+     if (vka_acq_timeout(&g_acq_to, r == VK_TIMEOUT)) {   // the presentation engine gives no image back: a new swapchain at the next present (vka_acqwait.h)
+@@ -1095,15 +1099,16 @@ static int present_one(const pq_item *it) {
+         VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns); vka_tl_wait(V.tl, it->fence, vka_hang_ns());   // a timeout: the submission below waits as before, and the hang handling sees it
+         g_fg_gpu_ns += now_ns() - gt0;   // PEANUTS(upstream-candidate): game's GPU wait (excludes present's copy fence)
+     }
+-    // No gate pending when the copy goes to the queue (vka_dev.c vka_gate_drain): on Turnip the driver would hold the copy back behind the gated work while Android
++    // No gate pending when the copy goes to the queue (vka_dev.c vka_gate_drain_until): on Turnip the driver would hold the copy back behind the gated work while Android
+     // already shows the image. DM_VK_PRESENT_GATE_WAIT=<ms> (live; 30 on Turnip, 0 = off elsewhere): the longest wait, after which the present goes on as before
+     uint64_t gw_ns = (uint64_t)(VKA_ENVF("DM_VK_PRESENT_GATE_WAIT", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 30.0 : 0.0) * 1e6), gw_t0 = now_ns(); int gw_had = 0, gw_left = 0;
++    uint64_t gw_until = gw_t0 + gw_ns;   // The deadline can pass while dropping the queue lock.
+     for (;;) {
+         pthread_mutex_lock(&V.qmu);
+         gw_left = vka_hung() ? 0 : vka_gate_pending();
+-        if (!gw_left || !gw_ns || now_ns() - gw_t0 >= gw_ns) break;
++        if (!gw_left || !gw_ns || now_ns() >= gw_until) break;
+         pthread_mutex_unlock(&V.qmu);   // (the replay's gated submission and its opening need no lock of ours, but its other submissions take this one)
+-        gw_had = 1; vka_gate_drain(gw_ns - (now_ns() - gw_t0));
++        gw_had = 1; vka_gate_drain_until(gw_until);
+     }
+     { static uint64_t n, nw, nl, sum, mx; uint64_t w = gw_had ? now_ns() - gw_t0 : 0;   // (under the queue lock)
+       n++; nw += gw_had; nl += gw_left > 0; sum += w; if (w > mx) mx = w;
+@@ -1168,10 +1173,20 @@ static int present_one(const pq_item *it) {
+     vka_qhold_add(0, th1 - th0); vka_qhold_add(1, now_ns() - th1);
+     pthread_mutex_unlock(&V.qmu);
+     g_fr[k].held = im;
++    g_fr[k].submitted = !r;   // a failed submission leaves the fence reset: nothing would ever signal it, and the wait for slot k would not end
+     if (!r) vka_ctl_shot_done(g_fr[k].fence);
+     if (rb) vka_rb_submitted(g_fr[k].fence, !r);   // PEANUTS: texture readback: the copies recorded above are done when this fence signals
+     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");
+-    if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r); return 0; }
++    if (r) {
++        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r);
++        if (r == VK_ERROR_DEVICE_LOST) return 0;
++        // The acquired image was not presented and nothing waited on the acquire semaphore: a new swapchain at the next present gives the image back, a new semaphore
++        // replaces the signalled one
++        swap_destroy(0);
++        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++        vk.vkDestroySemaphore(V.dev, g_fr[k].acq, NULL); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
++        return 0;
++    }
+     if (pr == VK_ERROR_OUT_OF_DATE_KHR) g_recreate = 1;
+     else if (pr == VK_SUBOPTIMAL_KHR) suboptimal();
+     else if (pr) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("vkQueuePresentKHR %d", pr); }
+diff --git a/dm/gfx/vk_android/vka_pso.c b/dm/gfx/vk_android/vka_pso.c
+index c6e0a8d..820032e 100644
+--- a/dm/gfx/vk_android/vka_pso.c
++++ b/dm/gfx/vk_android/vka_pso.c
+@@ -1444,7 +1444,7 @@ static void pw_explain(int kind, vka_shader *const sh[5], const vka_gkey *k, uin
+               ms, linked ? ", linked" : "", same_sh, d[0] ? d : "nothing: the same key (the prewarm threads had not reached it yet)");
+ }
+ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int prewarm, int *made);
+-static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, int *made, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask, int frame);   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
++static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, int *made, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask, int may_skip);   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+ // MemAvailable in MiB (/proc/meminfo; 0 = not known)
+ static uint64_t mem_avail_mb(void) {
+     FILE *f = fopen("/proc/meminfo", "r"); char line[128]; uint64_t kb = 0;
+@@ -2280,7 +2280,14 @@ static void pp_prepare(void) {
+         if (low > g_pp_total) low = g_pp_total;
+         for (int i = 0; i < nt; i++) { uint32_t c = atomic_load(&g_pp_cur[i]); if (c != UINT32_MAX) { live = 1; if (c < low) low = c; } }
+         if (!live) break;
+-        if (atomic_load(&g_pp_skip)) continue;   // (no more saves: the threads are ending)
++        if (atomic_load(&g_pp_skip) || atomic_load(&g_pg_lowmem)) continue;   // no more periodic saves: the threads are ending
++        // A large shader library can exhaust vm.max_map_count while GiBs of RAM are still free. Count once per progress poll, off the workers.
++        int mx = 0, maps = plat_maps_count(&mx);
++        if (vkpg_prep_maps_full(maps, mx)) {
++            if (!atomic_exchange(&g_pg_lowmem, 1))
++                VLOG("preparing shaders: memory maps %d of %d, reached the %d %% budget; stopping after the current programs", maps, mx, VKPG_MAPS_BUDGET_PCT);
++            continue;
++        }
+         if (now_ns() - last > 30000000000ull) {
+             last = now_ns(); pp_mark(low);
+             pthread_mutex_lock(&g_save_mu); pcl_save(1); pthread_mutex_unlock(&g_save_mu);
+@@ -2291,7 +2298,8 @@ static void pp_prepare(void) {
+     uint32_t made_to = atomic_load(&g_pp_left) < g_pp_total ? atomic_load(&g_pp_left) : g_pp_total;
+     pp_mark(made_to);
+     if (atomic_load(&g_pg_skipped)) VLOG("preparing shaders: %u program(s) left out (a run ended inside them)", (unsigned)atomic_load(&g_pg_skipped));
+-    if (made_to < g_pp_total) VLOG("preparing shaders: stopped at %u of %u programs (Play anyway): the rest is prepared at the next start", made_to, g_pp_total);
++    if (made_to < g_pp_total) VLOG("preparing shaders: stopped at %u of %u programs (%s): the rest is prepared at the next start", made_to, g_pp_total,
++                                 atomic_load(&g_pg_lowmem) ? "memory pressure" : "Play anyway");
+     pthread_mutex_lock(&g_save_mu); pcl_save(1); pthread_mutex_unlock(&g_save_mu);
+     // PEANUTS: pause detached vk-prewarm workers during pp_prepare and wait only for any already-in-flight build
+     // (at most one key on 1-slot Turnip, typically already 0), drop shader modules while quiesced, then resume prewarm
+@@ -2300,7 +2308,7 @@ static void pp_prepare(void) {
+     size_t dropped = (kept || !quiesced) ? 0 : vka_shader_drop_modules();
+     vka_pwq_resume(&g_pw_quiesce);
+     VLOG("preparing shaders: done, %u programs in %.1f s (%llu with their shader parts made, %llu of them in under 3 ms: found in the cache; %llu without: a shader the library lacks or the driver refused; %.0f ms of compiles over %d threads); "
+-         "%zu shader modules made for it dropped", g_pp_total, (now_ns() - t0) / 1e9, (unsigned long long)atomic_load(&g_pp_made), (unsigned long long)atomic_load(&g_pp_quick), (unsigned long long)atomic_load(&g_pp_none),
++         "%zu shader modules made for it dropped", made_to, (now_ns() - t0) / 1e9, (unsigned long long)atomic_load(&g_pp_made), (unsigned long long)atomic_load(&g_pp_quick), (unsigned long long)atomic_load(&g_pp_none),
+          atomic_load(&g_pp_ns) / 1e6, up, dropped);   // PEANUTS: g_pp_quick
+ }
+ // The programs the game sets (nvnProgramSetShaders): one the lists lack is added to the learned list and its shader parts are compiled here, while no draw waits for
+@@ -2676,8 +2684,9 @@ static kmap g_cs = {.klen = sizeof(ckey)};
+ // a pipeline an earlier run made costs no skip. Until 2026-11-15 compute pipelines were always made on the frame path: Ocarina of Time's effect shaders (3,587 compute
+ // programs in cs_effect.bin, too many to prewarm them all) took 3.5-4.4 s each on Qualcomm's driver the first time an effect appeared (9e52219432f52a98, the Deku Seed
+ // shot: a 3.7 s frame mid-play). A skipped dispatch leaves its outputs as they were: a particle effect is missing or frozen for those frames; work the game keeps (a
+-// buffer written once, indirect arguments) stays stale until dispatched again. Pipelines with retyped images (umask / smask) stay on the frame path (the base pipeline in
+-// their place would read the integer texels as floats)
++// buffer written once, indirect arguments) stays stale until dispatched again. DM_VK_CS_ASYNC_RETYPE controls background builds for retyped images.
++// A dispatch that can initialise a counter in one invocation must run even on a cold cache (#3098).
++// vka_dispatch passes may_skip=0 for both the base pipeline and image variants.
+ // PEANUTS begin: the compute lane (DM_VK_CS_LANE, default 2 threads). A dispatch's compute pipeline made in the background goes to a queue of its own, built by one thread outside the
+ // graphics gate, so one compute and the gate's graphics builds run at once. On Turnip the gate has one slot (vka_psogate.h): Hyrule Warriors: Age of Calamity's
+ // retyped compute variants (1.5-2.4 s each, asynchronous since DM_VK_CS_ASYNC_RETYPE) held it while the draws' graphics pipelines queued behind them, 88,553 draws skipped
+@@ -2737,7 +2746,7 @@ static void cs_note(vka_shader *cs, uint64_t um, uint64_t sm, uint64_t fm, uint6
+     vka_shader *s5[5] = {cs, NULL, NULL, NULL, NULL}; uint64_t m[5] = {um, sm, fm, h4, h2};
+     pw_note(VKA_PW_CS, s5, m, fm ? 40 : um | sm ? 16 : 0);
+ }
+-static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, int *made, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask, int frame) {   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
++static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, int *made, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask, int may_skip) {   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
+     *made = 0;
+     if (VKA_ENV("DM_VK_SKIP_NDVE", 1) && vka_is_ndve_key(cs->key)) return VK_NULL_HANDLE;
+     VkShaderModule csm = umask | smask | fmask ? vka_shader_img_module(cs, umask, smask, fmask, h4mask, h2mask) : vka_shader_cs_module(cs);   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
+@@ -2747,7 +2756,7 @@ static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm,
+     // PEANUTS: a retyped variant too (DM_VK_CS_ASYNC_RETYPE, default 1): its dispatch is skipped while it is made (vka_draw.c img_retype answers no pipeline then, not the
+     // base one, which would read the integer texels as floats). Before 2026-11-21 it was made on the frame path: Hyrule Warriors: Age of Calamity's seven heavy compute
+     // shaders froze its first battle for 1.3-2.4 s each on a first launch without a seed
+-    int async = frame && !prewarm && (!(umask | smask | fmask) || VKA_ENV("DM_VK_CS_ASYNC_RETYPE", 1)) && cs_async_on();   // (a variant with float images too: vka_spv_img_floatize, its job and prewarm record carry the five masks)
++    int async = may_skip && !prewarm && (!(umask | smask | fmask) || VKA_ENV("DM_VK_CS_ASYNC_RETYPE", 1)) && cs_async_on();   // (a variant with float images too: vka_spv_img_floatize, its job and prewarm record carry the five masks)
+     pthread_mutex_lock(&g_mu);
+     gval *g = km_get(&g_cs, &k, h);
+     if (g) {
+@@ -2828,15 +2837,15 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
+       if (!prewarm && !r && ms_ > 1000) vka_pso_save(2); }
+ }
+ VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay) { int made; return cs_obtain(cs, lay, 0, &made, 0, 0, 0, 0, 0, 0); }   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
+-VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay) {   // PEANUTS: g_last_pending, from the skips cs_obtain counted for this dispatch
++VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay, int may_skip) {   // g_last_pending, from the skips cs_obtain counted for this dispatch
+     int made; uint64_t s0 = atomic_load_explicit(&g_as_skips, memory_order_relaxed);
+-    VkPipeline p = cs_obtain(cs, lay, 0, &made, 0, 0, 0, 0, 0, 1);   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
++    VkPipeline p = cs_obtain(cs, lay, 0, &made, 0, 0, 0, 0, 0, may_skip);   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+     g_last_pending = !p && atomic_load_explicit(&g_as_skips, memory_order_relaxed) != s0;
+     return p;
+ }
+-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask) {   // PEANUTS: a dispatch's (frame 1): g_last_pending as vka_cs_pipeline_frame
++VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, int may_skip, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask) {   // same skip policy as the base pipeline
+     int made; uint64_t s0 = atomic_load_explicit(&g_as_skips, memory_order_relaxed);
+-    VkPipeline p = cs_obtain(cs, lay, 0, &made, umask, smask, fmask, h4mask, h2mask, 1);   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
++    VkPipeline p = cs_obtain(cs, lay, 0, &made, umask, smask, fmask, h4mask, h2mask, may_skip);   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+     g_last_pending = !p && atomic_load_explicit(&g_as_skips, memory_order_relaxed) != s0;
+     return p;
+ }
+diff --git a/dm/gfx/vk_android/vka_psogate.h b/dm/gfx/vk_android/vka_psogate.h
+index 45512a6..ab56287 100644
+--- a/dm/gfx/vk_android/vka_psogate.h
++++ b/dm/gfx/vk_android/vka_psogate.h
+@@ -21,6 +21,11 @@ enum { VKPG_HEAVY_MS = 1000,         // a build this long makes its shader a lon
+        VKPG_MAPS_BUDGET_PCT = 75,   // the memory maps' budget (vka_mapbudget.h VKMB_BUDGET_PCT, where compaction starts) ...
+        VKPG_MAPS_PER = 10000 };     // ... and the maps one more compile may take below it (three long Turnip compiles took ~14,000 each outside the guest block)
+ 
++// A draw needs at least one compile slot even past the budget. The preparing step can stop and resume on the next launch.
++static inline int vkpg_prep_maps_full(long maps, long maps_max) {
++    return maps_max > 0 && maps >= 0 && maps >= maps_max * VKPG_MAPS_BUDGET_PCT / 100;
++}
++
+ // Compiles that may run at once: at least 1 (the frame's pipelines must go on), at most cap; avail_mb 0 = MemAvailable not known, maps_max <= 0 or maps < 0 = the maps
+ // not known: that bound is not applied
+ static inline int vkpg_slots(uint64_t avail_mb, long maps, long maps_max, int cap) {
+diff --git a/dm/gfx/vk_android/vka_psosync.h b/dm/gfx/vk_android/vka_psosync.h
+index ed90319..bb05dcc 100644
+--- a/dm/gfx/vk_android/vka_psosync.h
++++ b/dm/gfx/vk_android/vka_psosync.h
+@@ -22,6 +22,19 @@
+ #ifndef VKA_PSOSYNC_H
+ #define VKA_PSOSYNC_H
+ #include <stdint.h>
++#include "../nvn/dmsh_abi_vk.h"
++
++// A single invocation can initialise counters for CPU readback (Unravel Two, #3098) or write the group counts
++// of a later indirect dispatch through a storage texel buffer (Princess Peach: Showtime!). Skipping it leaves stale data.
++static inline int vkps_single_buffer_writer(const dmsh_vk_entry *e, const dmsh_vk_bind *b, int x, int y, int z, uint64_t indirect) {
++    if (indirect || x != 1 || y != 1 || z != 1 || e->local[0] != 1 || e->local[1] != 1 || e->local[2] != 1) return 0;
++    enum { VKPS_STORAGE_TEXEL_BUFFER = 5 };   // VkDescriptorType, as stored in dmsh_vk_bind.desc
++    for (unsigned i = 0; i < e->bind_count; i++) {
++        if (!(b[i].flags & DMSH_VK_BF_RW)) continue;
++        if (b[i].kind == DMSH_VK_KIND_SBUF || b[i].kind == DMSH_VK_KIND_SBUF_UBO || b[i].desc == VKPS_STORAGE_TEXEL_BUFFER) return 1;
++    }
++    return 0;
++}
+ 
+ enum { VKPS_SMALL = 1, VKPS_WRITES = 2,   // the reason vkps_why returns
+        VKPS_SMALL_PX = 64,                // a small target's side at most
+diff --git a/dm/gfx/vk_android/vka_spvpatch.c b/dm/gfx/vk_android/vka_spvpatch.c
+index 60e7f64..e026347 100644
+--- a/dm/gfx/vk_android/vka_spvpatch.c
++++ b/dm/gfx/vk_android/vka_spvpatch.c
+@@ -205,11 +205,11 @@ int vka_spv_subgroup_rows(const uint32_t *w, size_t nw) {
+ uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
+ #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+     enum { CapOp = 17, CapGroupNonUniform = 61, CapGroupNonUniformQuad = 68, SGSubgroupMaxSize = 37, SGSubgroupId = 40 };   // PEANUTS
+-    uint8_t *bi = NULL, *bi_keep = NULL, *chain = NULL; int32_t *cval = NULL; vec_t o = {0}; *changed = 0;   // PEANUTS: bi_keep
++    uint8_t *bi = NULL, *bi_keep = NULL, *chain = NULL; int32_t *cval = NULL; uint32_t *pos = NULL; vec_t o = {0}; *changed = 0;   // bi_keep, pos
+     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+     uint32_t bound = w[3], nb = bound;
+-    bi = calloc(bound, 1); bi_keep = calloc(bound, 1); chain = calloc(bound, 1); cval = malloc((size_t)bound * 4);   // PEANUTS: bi_keep
+-    if (!bi || !bi_keep || !chain || !cval) FAIL("out of memory");   // PEANUTS
++    bi = calloc(bound, 1); bi_keep = calloc(bound, 1); chain = calloc(bound, 1); cval = malloc((size_t)bound * 4); pos = malloc(65536 * 4);   // bi_keep, pos
++    if (!bi || !bi_keep || !chain || !cval || !pos) FAIL("out of memory");
+     for (uint32_t i = 0; i < bound; i++) cval[i] = -1;
+     uint32_t t_u32 = 0, t_v4u = 0, t_bool = 0; size_t first_fn = nw; int any = 0, keep_sg = 0;   // PEANUTS: keep_sg
+     for (size_t i = 5; i < nw;) {
+@@ -229,14 +229,18 @@ uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw,
+         else if (op >= OpGNUElect && op <= OpGNUShuffleDown) any = 1;
+         // PEANUTS begin
+         else if ((op >= 340 && op <= 344) || (op >= 349 && op <= 366)) keep_sg = 1;
++        // A built-in another instruction names stays. Only the id operands count (vka_spv_ids, by the grammar): an index, an extended instruction's number or a
++        // switch literal that equals the variable's id is no use of it, and keeping the variable for one left its BuiltIn decoration without the capability it needs
+         if (i >= first_fn && op != OpLoad && op != OpAccessChain && op != OpInBoundsAccessChain) {
+-            for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound && bi[w[i + k]]) bi_keep[w[i + k]] = 1;
++            size_t np, res, rt; vka_spv_ids(w + i, len, pos, &np, &res, &rt);
++            for (size_t k = 0; k < np; k++) if (w[i + pos[k]] < bound && bi[w[i + pos[k]]]) bi_keep[w[i + pos[k]]] = 1;
+         }
+         // PEANUTS end
+         i += len;
+     }
+     for (uint32_t i = 0; i < bound && !any; i++) any = bi[i] != 0;
+-    if (!any) { free(bi); free(bi_keep); free(chain); free(cval); return NULL; }   // nothing to do // PEANUTS
++    for (uint32_t i = 0; i < bound && !keep_sg; i++) keep_sg = bi_keep[i];   // a built-in that stays keeps the capabilities its decoration needs
++    if (!any) { free(bi); free(bi_keep); free(chain); free(cval); free(pos); return NULL; }   // nothing to do //
+     if (!t_u32) FAIL("no 32-bit unsigned type");
+     uint32_t mk_v4 = t_v4u ? 0 : nb++, mk_bool = t_bool ? 0 : nb++; if (!t_v4u) t_v4u = mk_v4; if (!t_bool) t_bool = mk_bool;
+     uint32_t c0 = nb++, c1 = nb++, cv0 = nb++, cv1 = nb++, ctrue = nb++;   // uint 0, uint 1, uvec4(0), uvec4(1, 0, 0, 0), true
+@@ -300,10 +304,10 @@ uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw,
+         i += len;
+     }
+     o.w[3] = nb;
+-    free(bi); free(bi_keep); free(chain); free(cval);   // PEANUTS
++    free(bi); free(bi_keep); free(chain); free(cval); free(pos);
+     *out_nw = o.n; return o.w;
+ fail:
+-    free(bi); free(bi_keep); free(chain); free(cval); free(o.w);   // PEANUTS
++    free(bi); free(bi_keep); free(chain); free(cval); free(pos); free(o.w);
+     return NULL;
+ #undef FAIL
+ }
+diff --git a/dm/gfx/vk_android/vka_tex.c b/dm/gfx/vk_android/vka_tex.c
+index 388a4cd..8d19ca0 100644
+--- a/dm/gfx/vk_android/vka_tex.c
++++ b/dm/gfx/vk_android/vka_tex.c
+@@ -499,7 +499,7 @@ static VkImageViewType view_type(int target, uint32_t layers) {
+     }
+ }
+ 
+-uint64_t nvn_pool_live(const void *pool, unsigned *flags, int *sparse); void nvn_pool_use(int on);   // hle_nvn.c: the replay reads a texture's pool only through it (the game may have finalized it)
++int nvn_pool_registration_live(const tex_t *t, uint64_t gen); uint64_t nvn_pool_live(const void *pool, unsigned *flags, int *sparse); void nvn_pool_use(int on);   // hle_nvn.c: the replay reads a texture's pool only through it (the game may have finalized it)
+ uint64_t nvn_pool_fin(void);
+ static int pool_sparse(const void *pool) { int sp = 0; return pool && nvn_pool_live(pool, NULL, &sp) && sp; }
+ static unsigned pool_flags(const void *pool) { unsigned f = 0; nvn_pool_live(pool, &f, NULL); return f; }
+@@ -2549,7 +2549,7 @@ static void vka_tex_prune_locked(void) {
+     if (pool_keep)
+         for (int id = 0; id < g_ntreg; id++) {   // PEANUTS(upstream-candidate)
+             const treg_ent *te = treg_at(id);
+-            if (!te->t.serial || (te->t.pool && te->pgen && nvn_pool_live(te->t.pool, NULL, NULL) != te->pgen)) continue;   // (a finalized pool's slot has the null view: treg_dead)
++            if (!te->t.serial || (te->t.pool && te->pgen && !nvn_pool_registration_live(&te->t, te->pgen))) continue;   // (a finalized pool's slot has the null view: treg_dead)
+             smap_ent *se = map_get(te->t.serial);
+             if (se && se->im && se->im->pool_frame != cur_frame) { se->im->pool_frame = cur_frame; npool++; }
+         }
+@@ -3167,12 +3167,12 @@ void mtl_tex_init(const tex_t *t) {
+     }
+     pthread_mutex_unlock(&g_tmu);
+ }
+-void mtl_tex_release(tex_t *t) {
++int mtl_tex_release(tex_t *t) {
+     pthread_mutex_lock(&g_tmu);
+     if (!vto_release(&g_tex_own, t->serial, t, tex_obj_holds)) {
+         static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+         if (k <= 4 || !(k & (k - 1))) VLOG("texture serial %llu: Finalize of a copy of its texture object, the original still holds it: its image stays (%llu so far)", (unsigned long long)t->serial, (unsigned long long)k);
+-        pthread_mutex_unlock(&g_tmu); return;
++        pthread_mutex_unlock(&g_tmu); return 0;
+     }
+     if (g_ifam.n) vkif_del(&g_ifam, t->serial);   // image families: its description goes (its image keeps the allocation until it goes)
+     smap_ent *e = map_get(t->serial); vka_img *im = e ? e->im : NULL;
+@@ -3180,6 +3180,7 @@ void mtl_tex_release(tex_t *t) {
+     cpuw_take(t->serial, 0); vksm_del(&g_tfcpuw, t->serial);
+     if (im && !linger_keep(im, t)) unref_locked(im);   // PEANUTS: a GPU-drawn image lingers (linger_keep)
+     pthread_mutex_unlock(&g_tmu);
++    return 1;
+ }
+ // A texture pool entry still names the image (its serial, its memory pool live): shaders can read it by that ID, whatever became of the texture object it was made from
+ static int img_registered_locked(vka_img *im) {
+@@ -4061,7 +4062,7 @@ static void dirty(int **list, int *n, int *cap, uint8_t **flag, int nslots, int
+ static void pfb_hit(int id, uint64_t frame, uint64_t fence) {
+     if (id <= 0 || (uint32_t)id >= g_ntex_slots) return;   // PEANUTS(upstream-candidate)
+     const treg_ent *e = treg_lookup(id);
+-    if (!e->t.serial || e->img || (e->t.pool && e->pgen && nvn_pool_live(e->t.pool, NULL, NULL) != e->pgen)) return;   // (a storage image's ID is another table; a finalized pool's: null)
++    if (!e->t.serial || e->img || (e->t.pool && e->pgen && !nvn_pool_registration_live(&e->t, e->pgen))) return;   // (a storage image's ID is another table; a finalized pool's: null)
+     g_pfb_hits++;
+     smap_ent *se = map_get(e->t.serial); vka_img *im = se ? se->im : NULL;
+     if (im) { if (im->last_frame < frame) im->last_frame = frame; if (im->last_fence < fence) im->last_fence = fence; }
+@@ -4507,7 +4508,7 @@ static int relist_pending_locked(int id) {
+ // registered again is dirty again. pgen 0: its pool was not live at the registration (registered before the pool's Initialize, or after its Finalize): not dead by this
+ // test, but storage_mode makes it zero texels while the pool is not live. The caller holds nvn_pool_use from this check until the image is made and uploaded
+ static int treg_dead(int id, const treg_ent *e) {
+-    int dead = e->t.pool && e->pgen && nvn_pool_live(e->t.pool, NULL, NULL) != e->pgen;
++    int dead = e->t.pool && e->pgen && !nvn_pool_registration_live(&e->t, e->pgen);
+     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
+     return dead;
+ }
+diff --git a/dm/host/hle_audren.c b/dm/host/hle_audren.c
+index 8bb977d..29504e1 100644
+--- a/dm/host/hle_audren.c
++++ b/dm/host/hle_audren.c
+@@ -478,10 +478,10 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   //
+     }
+     if (!hist_logged && ncmd > 4) {   // first full command list: command ID histogram and the sink ID check
+         hist_logged = 1;
+-        int hist[64] = {0}, cand = -1, ncand = 0, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + hdr; char line[512] = {0}; size_t o = 0;
++        int hist[64] = {0}, shaped = 0, cand = -1, ncand = 0, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + hdr; char line[512] = {0}; size_t o = 0;
+         for (uint32_t i = 0; i < ncmd; i++) {
+             int sz = cmd_size(q); hist[cmd_id(q) & 63]++;
+-            if (sz == sink_sz && *(const uint32_t *)(q + 0x130 + sink_body()) - 1 < 6) { cand = cmd_id(q); ncand++; }
++            if (sz == sink_sz && *(const uint32_t *)(q + 0x130 + sink_body()) - 1 < 6) { cand = cmd_id(q); ncand++; shaped += cand == g_sink_id; }
+             if (g_hdr6 && (sz == 0x130 || sz == 0x138) && *(const uint32_t *)(q + 0x120) - 1 < 6) { cand4 = cmd_id(q); ncand4++; g_sink5 = sz == 0x138; }
+             q += sz;
+         }
+@@ -493,7 +493,8 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   //
+             o += (size_t)n;
+         }
+         LOG("audren: first-frame commands %u, by command ID: %s", ncmd, line);
+-        if (!hist[g_sink_id & 63] && ncand == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x148-byte command is ID %#x, taking it as DeviceSink", g_sink_id, cand); g_sink_id = cand; }
++        // The ID alone does not name the sink: SDK 7's DeviceSink is ID 0x10, and ID 0x13 is another command there (Disgaea 4 Complete+: two of them, read as the sink, crashed the game)
++        if (!shaped && ncand == 1) { LOG("audren: no DeviceSink with ID %#x in the command list; the only 0x148-byte command is ID %#x, taking it as DeviceSink", g_sink_id, cand); g_sink_id = cand; }
+         else if (!hist[g_sink_id & 63] && !ncand && ncand4 == 1) { LOG("audren: no command with ID %#x in the command list; the only %#x-byte command is ID %#x, taking it as the SDK %d DeviceSink", g_sink_id, g_sink5 ? 0x138 : 0x130, cand4, g_sink5 ? 5 : 4); g_sink_id = cand4; g_sink4 = 1; }
+         else if (!hist[g_sink_id & 63]) LOG("[RED] audren: no DeviceSink (ID %#x) in the command list, %d commands of %#x bytes: the game will have no sound", g_sink_id, ncand, sink_sz);
+     }
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 9400788..5bde35e 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -24,6 +24,7 @@
+ 
+ #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
+ #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
++#define RES_DIR_NOT_EMPTY  0x1002u     // fs module 2, description 8 (ResultDirectoryNotEmpty)
+ #define RES_MOUNT_NAME_EXISTS 0x7802u  // PEANUTS: fs module 2, description 60 (ResultMountNameAlreadyExists)
+ #define RES_TARGET_NOT_FOUND 0x7D402u   // fs module 2, description 1002
+ enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
+@@ -248,7 +249,7 @@ static int dm_fs_test_fail(const char *pt) {
+     return 0;
+ }
+ static int in_txn_dir(const char *hp) { return save_txn_from_path(hp); }
+-static int rm_tree(const char *p);
++static int rm_tree(const char *p), rm_guest_tree(const char *hp);
+ // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image. A NUP container package
+ // ("<file>.nup[:<selector>]", nup_image.h, peanuts-docs/development/android/NUP.md) opens as an image too
+ static romfs_img *img_open(const char *path) {
+@@ -952,7 +953,8 @@ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host
+     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount(name, b, 0);
+ }
+ HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
+-    char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); return RES_OK;
++    PATH_LOCK();
++    char b[1100]; rm_guest_tree(cache_dir(index, b, sizeof b)); return RES_OK;
+ }
+ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
+ // Save data size (Monster Hunter Rise, SDK 11): the save directory has no size of its own, so it reports 256 MB of data and journal, more than a game asks for; extending succeeds without doing anything
+@@ -1745,36 +1747,45 @@ static int rm_entry(const char *c) {
+     struct stat st; if (lstat(c, &st)) return -1;
+     return S_ISDIR(st.st_mode) ? rm_tree(c) : unlink(c);
+ }
+-static int rm_tree(const char *p) {
+-    struct stat st; if (lstat(p, &st)) return -1;
+-    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
++static int empty_dir(const char *p) {   // the folder itself stays; what cannot be deleted is left, the rest goes all the same, and errno is the first failure's
+     DIR *d = opendir(p); if (!d) return -1;
+-    struct dirent *e; char c[1024]; int rc = 0;
++    struct dirent *e; char c[1024]; int err = 0;
+     while ((e = readdir(d))) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         snprintf(c, sizeof c, "%s/%s", p, e->d_name);
+-        rc |= rm_entry(c);
++        if (rm_entry(c) && !err) err = errno;
+     }
+     closedir(d);
+-    return rc | rmdir(p);
++    if (err) errno = err;
++    return err ? -1 : 0;
++}
++static int rm_tree(const char *p) {
++    struct stat st; if (lstat(p, &st)) return -1;
++    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
++    return empty_dir(p) ? -1 : rmdir(p);
++}
++// The folder a mount stands on stays, whatever the game deletes ("save:/" and all in it): with a save's gone, nothing could be made in it and no Commit went through until the
++// game was started again, and the player lost what was played since. The SD card, cache and temporary storage were lost until the game mounted them again
++static int mount_root(const char *hp) {
++    for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].name[0] && !strcmp(g_mnt[i].dir, hp)) return 1;
++    return 0;
++}
++static int rm_guest_tree(const char *hp) {
++    if (!mount_root(hp)) return rm_tree(hp);
++    if (!empty_dir(hp)) return 0;
++    int e = errno;
++    LOG("[RED] fs: the root %s of a mount could not be emptied errno=%d: what is left in it stays", hp, e);
++    errno = e; return -1;
+ }
+ HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+-    HP(path); RW(); return rm_tree(hp) ? err_res("rmtree", hp) : RES_OK;
++    HP(path); RW(); return rm_guest_tree(hp) ? err_res("rmtree", hp) : RES_OK;
+ }
+ // empty a directory and keep the directory itself (13 Sentinels)
+ HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+     HP(path); RW();
+-    DIR *d = opendir(hp); if (!d) return err_res("cleandir", hp);
+-    struct dirent *e; char c[1024]; int rc = 0;
+-    while ((e = readdir(d))) {
+-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+-        snprintf(c, sizeof c, "%s/%s", hp, e->d_name);
+-        rc |= rm_entry(c);
+-    }
+-    closedir(d);
+-    return rc ? err_res("cleandir", hp) : RES_OK;
++    return empty_dir(hp) ? err_res("cleandir", hp) : RES_OK;
+ }
+ // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
+ HLE_FORCE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
+@@ -1787,10 +1798,19 @@ HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache;
+ // SDK 11 (Metroid Dread): delete an empty directory
+ HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+-    HP(path); RW(); return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
++    HP(path); RW();
++    if (mount_root(hp)) {   // stays (above): an empty one is as good as deleted
++        DIR *d = opendir(hp); if (!d) return err_res("rmdir", hp);
++        int n = 0; while (n < 3 && readdir(d)) n++;   // "." and ".."
++        closedir(d);
++        return n < 3 ? RES_OK : RES_DIR_NOT_EMPTY;
++    }
++    if (!rmdir(hp)) return RES_OK;
++    return errno == ENOTEMPTY || errno == EEXIST ? RES_DIR_NOT_EMPTY : err_res("rmdir", hp);   // POSIX allows either for a directory with entries
+ }
+ static Result rename_entry(const char *from, const char *to) {
+     HP(from); RW(); char hp2[1024];
++    if (mount_root(hp)) { errno = EBUSY; return err_res("rename a mount's root", hp); }
+     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return err_res("rename path", to);
+     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
+     if (rename(hp, hp2)) return err_res("rename", hp);
+diff --git a/dm/host/hle_movie.c b/dm/host/hle_movie.c
+index ed228a7..07bd009 100644
+--- a/dm/host/hle_movie.c
++++ b/dm/host/hle_movie.c
+@@ -23,6 +23,10 @@
+ #undef C
+ #undef R
+ 
++// Every take-over in this file runs on the big host stack (hle_bigstack.c), as in hle_fs.c: a player may call its decoder from a thread with a 4 KB stack (The Binding of Isaac's
++// ending movies), and one log line needs more than is left of it
++#undef HLE_FORCE
++#define HLE_FORCE HLE_FORCE_BIG
+ 
+ 
+ // ---------- Decoder ----------
+@@ -1056,7 +1060,8 @@ static int md_rel(mdec_t *d, int i) {
+     MD_TRACE(d, 13, "release output index %d%s (%d packets queued%s)", i, held ? "" : ": not held by the client, nothing to release", queued, drain ? ", H.264 pictures draining" : "");
+     // An H.264 drain waits for a free slot too: AI: THE SOMNIUM FILES (Unity 2017.4) held all 16 video slots when its logo movie's end-of-stream packet came, the drain stopped
+     // with no packet queued, the last pictures and the end-of-stream flag never came out, and the game waited for the movie's end for good
+-    if (held && (queued || drain)) md_pump_async(d); // PEANUTS: nxnative 75c1a8cf (video decoder on its own thread)
++    // a picture can become ready after the last packet without an end-of-stream flag. On release, let md_pump take it without flushing
++    if (held && (queued || drain || d->type == MD_TYPE_AVC)) md_pump_async(d); // PEANUTS: nxnative 75c1a8cf (video decoder on its own thread)
+     return held;
+ }
+ HLE_FORCE("_ZN5movie7Decoder24ReleaseOutputBufferIndexEi", "movie decoder: release an output index (decodes queued packets again)", int, h_movie_RelOut, void *self, int i) {
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+index bcb75bf..38d0e96 100644
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -1163,13 +1163,14 @@ static int sig_obj(uint32_t h, int *bad) {    // 1 = signaled (holding G)
+     default: *bad = 1; return 0;
+     }
+ }
+-// A synchronization object became signaled (an event, or a thread that exited): wake the WaitSynchronization waiters whose handle set holds it, so they re-check (holding G).
+-// It used to wake every such waiter on every signal; each then re-checked its handles and went back to sleep, a wake-up per waiting thread per signal
++// Complete the wait under G. A thread handle can close or an event can clear
++// before the woken pthread runs, so it must not look up the handle again.
+ static void wake_sync_waiters(const void *obj) {
+     for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
+-        if (w->wkind == 4) { int hit = !w->whs;
+-            for (int i = 0; i < w->whn && !hit; i++) { unsigned k = w->whs[i] - 0x1000; hit = k > 0 && k < MAX_H && g_h[k].obj == obj; }
+-            if (hit) wake(w, -1); }
++        if (w->wkind == 4) for (int i = 0; i < w->whn; i++) {
++            unsigned k = w->whs[i] - 0x1000;
++            if (k > 0 && k < MAX_H && g_h[k].obj == obj) { wake(w, i); break; }
++        }
+         w = n; }
+ }
+ 
+@@ -2014,6 +2015,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+             if (ns > 0 && left <= 0) { r = R_TIMEOUT; break; }
+             t->whs = hs; t->whn = n; int64_t br = block(t, 4, left); t->whs = NULL; t->whn = 0;
+             if (br == R_TIMEOUT) { r = R_TIMEOUT; break; }
++            if (br >= 0) { idx = (int)br; r = 0; break; }   // the signalled index; -1 rechecks cancellation
+         }
+         pthread_mutex_unlock(&G);
+         poll_wait_end((int64_t)regs[3], r);
+diff --git a/dm/host/hle_uemalloc.c b/dm/host/hle_uemalloc.c
+index 50e8d66..dee65b3 100644
+--- a/dm/host/hle_uemalloc.c
++++ b/dm/host/hle_uemalloc.c
+@@ -78,6 +78,10 @@ static void used(int64_t d) {
+ }
+ static bool ue4_page_allocations;   // PEANUTS: page alignment outside the small pools (UE 4.27, #236)
+ static uint32_t align_of(size_t n, uint32_t a) {
++    // A page-aligned block of 64 KB or more gets 64 KB, the Switch's large-page granularity that Unreal's OS allocations come in there. Wwise's rpmalloc maps its spans
++    // through FMemory::Malloc(size rounded up to 4 KB, 4096) and finds a span's header by masking a block to 64 KB, so 4 KB alignment read an unmapped page
++    // (LEGO Horizon Adventures: SIGSEGV at main+0x515d3d0 setting the aligned-blocks flag, 1 s into the boot)
++    if (a >= 4096 && a < 65536 && n >= 65536) return 65536;
+     // UE4 Binned3 uses virtual pages outside its small pools. SDK workspaces can depend on this stronger alignment.
+     if (ue4_page_allocations && (a > 16 || n > 128 * 1024) && a < 4096) return 4096;
+     return a > 16 ? a : 16;

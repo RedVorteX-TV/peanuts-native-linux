@@ -1,0 +1,857 @@
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -1729,6 +1729,12 @@
+                     dimensions++;
+                 }
+ 
++                // PNL (S2Arm): a 2D or cube image that is not an array has no third size: TXQ's depth is 1 (it was read past the end of a two-part vector)
++                if (texOp.Index >= dimensions)
++                {
++                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), 1));
++                }
++
+                 SpvInstruction resultType = dimensions == 1 ? context.TypeS32() : context.TypeVector(context.TypeS32(), dimensions);
+ 
+                 SpvInstruction result;
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
+@@ -208,34 +208,6 @@
+             context.TranslatorContext.GpuAccessor.Log("Shader instruction Pret is not implemented.");
+         }
+ 
+-        public static void PrmtR(EmitterContext context)
+-        {
+-            context.GetOp<InstPrmtR>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction PrmtR is not implemented.");
+-        }
+-
+-        public static void PrmtI(EmitterContext context)
+-        {
+-            context.GetOp<InstPrmtI>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction PrmtI is not implemented.");
+-        }
+-
+-        public static void PrmtC(EmitterContext context)
+-        {
+-            context.GetOp<InstPrmtC>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction PrmtC is not implemented.");
+-        }
+-
+-        public static void PrmtRc(EmitterContext context)
+-        {
+-            context.GetOp<InstPrmtRc>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction PrmtRc is not implemented.");
+-        }
+-
+         public static void R2b(EmitterContext context)
+         {
+             context.GetOp<InstR2b>();
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+@@ -71,6 +71,8 @@
+             alu(0x01a, InstName.Bfe, ASgxt);
+             alu(0x09a, InstName.Bfe, ASgxt, uniform: true);
+             alu(0x01b, InstName.Bfe, ABmsk);
++            alu(0x09b, InstName.Bfe, ABmsk, uniform: true);   // PNL (S2Arm): UBMSK
++            alu(0x148, InstName.Nop, ANop, writesRd: false);   // PNL (S2Arm): WARPSYNC mask only waits for the lanes named in the mask: nothing per thread, as BSSY / BSYNC
+ 
+             x(0x882, InstName.Mov, AUMov, N, uniform: true);
+             x(0x883, InstName.P2r, AUp2ur, N, uniform: true);
+@@ -372,15 +374,44 @@
+             AmpereOp x = new(context.CurrOp);
+             ASrc s = AOne(context, x);
+ 
+-            if (x.Bits(84, 86) != 2 || x.Bits(75, 77) != 3 || x.Bit(72) || x.Bits(78, 80) != 3)
++            bool signed = x.Bit(72);
++            int mode = x.Bits(78, 80);
++
++            if (x.Bits(84, 86) != 2 || x.Bits(75, 77) != 3)
+             {
+-                throw AFail(context, "F2I to 64 bits other than an unsigned truncation of an F32");
++                throw AFail(context, "F2I to 64 bits other than of an F32");
+             }
+ 
+             Operand f = AFloat(context, s);
++
++            // PNL (S2Arm): signed, and the other roundings (0 nearest even, 1 floor, 2 ceiling; 3 truncates, below): on the magnitude, then negated
++            Operand negative = null;
++
++            if (signed || mode != 3)
++            {
++                f = mode switch { 0 => context.FPRound(f), 1 => context.FPFloor(f), 2 => context.FPCeiling(f), _ => context.FPTruncate(f) };
++
++                if (signed)
++                {
++                    negative = context.FPCompareLess(f, ConstF(0f));
++                    f = context.FPAbsolute(f);
++                }
++                else
++                {
++                    f = context.FPMaximum(f, ConstF(0f));
++                }
++            }
++
+             Operand hi = context.FP32ConvertToU32(context.FPMultiply(f, ConstF(1.0f / 4294967296.0f)));
+             Operand lo = context.FP32ConvertToU32(context.FPSubtract(f, context.FPMultiply(context.IConvertU32ToFP32(hi), ConstF(4294967296.0f))));
+ 
++            if (negative != null)
++            {
++                Operand borrow = context.ConditionalSelect(context.ICompareEqual(lo, Const(0)), Const(1), Const(0));
++                hi = context.ConditionalSelect(negative, context.IAdd(context.BitwiseNot(hi), borrow), hi);
++                lo = context.ConditionalSelect(negative, context.INegate(lo), lo);
++            }
++
+             if (x.Rd < RegisterConsts.RegisterZeroIndex)
+             {
+                 context.Copy(Register(x.Rd, RegisterType.Gpr), lo);
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+@@ -488,6 +488,12 @@
+                 return;
+             }
+ 
++            if (Is64BitAtomic((AtomSize)x.Bits(73, 76)))
++            {
++                EmitAtomicOp64(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, AGpr(x.Rb), AGpr(x.Rb + 1));
++                return;
++            }
++
+             EmitAtomicOp(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
+         }
+ 
+@@ -499,6 +505,13 @@
+             AtomOp op = (AtomOp)x.Bits(87, 91);
+             Operand value = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
+ 
++            if (Is64BitAtomic((AtomSize)x.Bits(73, 76)))
++            {
++                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, AGpr(x.Rb), AGpr(x.Rb + 1));
++                ASetPair(context, x.Rd, resLow, resHigh);
++                return;
++            }
++
+             Operand res = op is AtomOp.Inc or AtomOp.Dec && x.Bits(73, 75) is 0 or 1
+                 ? AGlobalIncDec(context, op, lo, hi, value)
+                 : EmitAtomicOp(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, value);
+@@ -506,6 +519,20 @@
+             ASet(context, x, res);
+         }
+ 
++        // A 64-bit result in Rd and Rd + 1
++        private static void ASetPair(EmitterContext context, int rd, Operand lo, Operand hi)
++        {
++            if (rd < RegisterConsts.RegisterZeroIndex)
++            {
++                context.Copy(Register(rd, RegisterType.Gpr), lo);
++            }
++
++            if (rd + 1 < RegisterConsts.RegisterZeroIndex)
++            {
++                context.Copy(Register(rd + 1, RegisterType.Gpr), hi);
++            }
++        }
++
+         // INC (3) / DEC (4) on global memory, CUDA's atomicInc / atomicDec: EmitAtomicOp has no case for them (the operation vanished, its result 0). A compare-and-swap loop, as ATOMS's:
+         // INC: old >= b ? 0 : old + 1; DEC: old == 0 || old > b ? b : old - 1 (unsigned), retried until the word did not change meanwhile; the old value
+         private static Operand AGlobalIncDec(EmitterContext context, AtomOp op, Operand lo, Operand hi, Operand value)
+@@ -625,16 +652,33 @@
+ 
+             Operand offset = context.ShiftRightU32(context.IAdd(ALocalAddress(context, x, 64), Const((int)x.SignedField(40, 64))), Const(2));
+             Operand id = Const(context.ResourceManager.SharedMemoryId);
++            AtomSize size = (AtomSize)x.Bits(73, 76);
+ 
+             if (one)
+             {
+-                EmitAtomicOp(context, StorageKind.SharedMemory, AtomOp.Add, (AtomSize)x.Bits(73, 76), id, offset, Const(1));
++                if (Is64BitAtomic(size))
++                {
++                    EmitAtomicOp64(context, StorageKind.SharedMemory, AtomOp.Add, size, id, offset, Const(1), Const(0));
++                }
++                else
++                {
++                    EmitAtomicOp(context, StorageKind.SharedMemory, AtomOp.Add, size, id, offset, Const(1));
++                }
++
+                 return;
+             }
+ 
+-            Operand value = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
+             AtomOp op = (AtomOp)x.Bits(87, 91);
+ 
++            if (Is64BitAtomic(size))
++            {
++                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.SharedMemory, op, size, id, offset, AGpr(x.Rb), AGpr(x.Rb + 1));
++                ASetPair(context, x.Rd, resLow, resHigh);
++                return;
++            }
++
++            Operand value = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
++
+             // INC (3) and DEC (4), CUDA's atomicInc / atomicDec: EmitAtomicOp has no case for them and gave 0 with no access. A compare-and-swap loop: the new value from the old one,
+             // INC: old >= b ? 0 : old + 1; DEC: old == 0 || old > b ? b : old - 1 (unsigned), retried until the word did not change meanwhile; Rd the old value
+             if (op is AtomOp.Inc or AtomOp.Dec && x.Bits(73, 75) is 0 or 1)
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitBitfield.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitBitfield.cs
+@@ -125,6 +125,35 @@
+             EmitPopc(context, GetSrcCbuf(context, op.CbufSlot, op.CbufOffset), op.Dest, op.NegB);
+         }
+ 
++        public static void PrmtR(EmitterContext context)
++        {
++            InstPrmtR op = context.GetOp<InstPrmtR>();
++
++            EmitPrmt(context, GetSrcReg(context, op.SrcA), GetSrcReg(context, op.SrcB), GetSrcReg(context, op.SrcC), op.Dest, op.PMode);
++        }
++
++        public static void PrmtI(EmitterContext context)
++        {
++            InstPrmtI op = context.GetOp<InstPrmtI>();
++
++            EmitPrmt(context, GetSrcReg(context, op.SrcA), GetSrcImm(context, Imm20ToSInt(op.Imm20)), GetSrcReg(context, op.SrcC), op.Dest, op.PMode);
++        }
++
++        public static void PrmtC(EmitterContext context)
++        {
++            InstPrmtC op = context.GetOp<InstPrmtC>();
++
++            EmitPrmt(context, GetSrcReg(context, op.SrcA), GetSrcCbuf(context, op.CbufSlot, op.CbufOffset), GetSrcReg(context, op.SrcC), op.Dest, op.PMode);
++        }
++
++        public static void PrmtRc(EmitterContext context)
++        {
++            InstPrmtRc op = context.GetOp<InstPrmtRc>();
++
++            // RC form: the selector comes from register C, the high source word from the constant buffer.
++            EmitPrmt(context, GetSrcReg(context, op.SrcA), GetSrcReg(context, op.SrcC), GetSrcCbuf(context, op.CbufSlot, op.CbufOffset), op.Dest, op.PMode);
++        }
++
+         private static void EmitBfe(
+             EmitterContext context,
+             Operand srcA,
+@@ -180,6 +209,86 @@
+             }
+ 
+             context.Copy(GetDest(rd), res);
++        }
++
++        // Byte indices (nibble i = source byte for result byte i) of the fixed PRMT modes, indexed by selector bits 1:0
++        // (PTX ISA "prmt": f4e, b4e, rc8, ecl, ecr, rc16).
++        private static readonly int[][] _prmtModeTables =
++        {
++            null,
++            new[] { 0x3210, 0x4321, 0x5432, 0x6543 }, // F4e
++            new[] { 0x5670, 0x6701, 0x7012, 0x0123 }, // B4e
++            new[] { 0x0000, 0x1111, 0x2222, 0x3333 }, // Rc8
++            new[] { 0x3210, 0x3211, 0x3222, 0x3333 }, // Ecl
++            new[] { 0x0000, 0x1110, 0x2210, 0x3210 }, // Ecr
++            new[] { 0x1010, 0x3232, 0x1010, 0x3232 }, // Rc16
++        };
++
++        // PNL (S2Arm): PRMT, the byte permute, was not translated (its result register kept its old value).
++        // PRMT Rd, a, sel, c: result byte i is byte s & 7 of the pair {c:a} (a = bytes 0-3, c = bytes 4-7).
++        // Default (index) mode: s = nibble i of sel, and s & 8 replicates the picked byte's sign bit instead.
++        // Fixed modes: the four byte indices come from the mode's table row picked by sel & 3, without sign replication.
++        private static void EmitPrmt(EmitterContext context, Operand srcA, Operand sel, Operand srcC, int rd, PMode mode)
++        {
++            bool index = mode == 0;
++
++            if (!index && ((int)mode >= _prmtModeTables.Length))
++            {
++                context.TranslatorContext.GpuAccessor.Log($"Invalid PRMT mode {(int)mode}.");
++                return;
++            }
++
++            if (!index)
++            {
++                int[] table = _prmtModeTables[(int)mode];
++
++                if (sel.Type == OperandType.Constant)
++                {
++                    sel = Const(table[sel.Value & 3]);
++                }
++                else
++                {
++                    Operand row = context.BitwiseAnd(sel, Const(3));
++                    sel = context.ConditionalSelect(context.ICompareEqual(row, Const(0)), Const(table[0]),
++                          context.ConditionalSelect(context.ICompareEqual(row, Const(1)), Const(table[1]),
++                          context.ConditionalSelect(context.ICompareEqual(row, Const(2)), Const(table[2]), Const(table[3]))));
++                }
++            }
++
++            Operand res = Const(0);
++
++            for (int i = 0; i < 4; i++)
++            {
++                Operand byteValue;
++
++                if (sel.Type == OperandType.Constant)
++                {
++                    int s = (sel.Value >> (i * 4)) & 0xf;
++                    Operand src = (s & 4) != 0 ? srcC : srcA;
++                    byteValue = context.BitfieldExtractU32(src, Const((s & 3) * 8), Const(8));
++
++                    if (index && (s & 8) != 0)
++                    {
++                        byteValue = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
++                    }
++                }
++                else
++                {
++                    Operand s = context.BitfieldExtractU32(sel, Const(i * 4), Const(4));
++                    Operand src = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(4)), Const(0)), srcC, srcA);
++                    byteValue = context.BitfieldExtractU32(src, context.ShiftLeft(context.BitwiseAnd(s, Const(3)), Const(3)), Const(8));
++
++                    if (index)
++                    {
++                        Operand sign = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
++                        byteValue = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(8)), Const(0)), sign, byteValue);
++                    }
++                }
++
++                res = context.BitwiseOr(res, context.ShiftLeft(context.BitwiseAnd(byteValue, Const(0xff)), Const(i * 8)));
++            }
++
++            context.Copy(GetDest(rd), res);
+         }
+ 
+         private static void EmitPopc(EmitterContext context, Operand src, int rd, bool invert)
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitIntegerArithmetic.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitIntegerArithmetic.cs
+@@ -325,6 +325,7 @@
+         {
+             srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
+             srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
++            Operand poCarry = PlusOne(context, ref srcB, avgMode);
+ 
+             Operand res = context.IAdd(srcA, srcB);
+ 
+@@ -334,6 +335,7 @@
+             }
+ 
+             SetIaddFlags(context, res, srcA, srcB, writeCC, extended);
++            SetPlusOneCarry(context, poCarry, writeCC);
+ 
+             // TODO: SAT.
+ 
+@@ -470,10 +472,12 @@
+ 
+             srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
+             srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
++            Operand poCarry = PlusOne(context, ref srcB, avgMode);
+ 
+             Operand res = context.IAdd(srcA, srcB);
+ 
+             SetIaddFlags(context, res, srcA, srcB, writeCC, false);
++            SetPlusOneCarry(context, poCarry, writeCC);
+ 
+             context.Copy(GetDest(rd), res);
+         }
+@@ -662,6 +666,28 @@
+             context.Copy(GetDest(rd), res);
+         }
+ 
++        // PNL (S2Arm): AvgMode.PlusOne (.PO, both negate bits set) is A + B + 1 with neither operand negated; it was ignored, so the sum was 1 short.
++        // The 1 goes into B; when B + 1 wraps to 0 that carry is kept apart and joined into CF by SetPlusOneCarry
++        private static Operand PlusOne(EmitterContext context, ref Operand srcB, AvgMode avgMode)
++        {
++            if (avgMode != AvgMode.PlusOne)
++            {
++                return null;
++            }
++
++            srcB = context.IAdd(srcB, Const(1));
++
++            return context.ICompareEqual(srcB, Const(0));
++        }
++
++        private static void SetPlusOneCarry(EmitterContext context, Operand poCarry, bool setCC)
++        {
++            if (setCC && poCarry != null)
++            {
++                context.Copy(GetCF(), context.BitwiseOr(GetCF(), poCarry));
++            }
++        }
++
+         private static void SetIaddFlags(EmitterContext context, Operand res, Operand srcA, Operand srcB, bool setCC, bool extended)
+         {
+             if (!setCC)
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
+@@ -17,6 +17,14 @@
+ 
+             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset);
+ 
++            if (Is64BitAtomic(op.Size))
++            {
++                (Operand low, Operand high) = GetGprPair(op.SrcB);
++                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.GlobalMemory, op.Op, op.Size, addrLow, addrHigh, low, high);
++                SetGprPair(context, op.Dest, resLow, resHigh);
++                return;
++            }
++
+             Operand value = GetSrcReg(context, op.SrcB);
+ 
+             Operand res = EmitAtomicOp(context, StorageKind.GlobalMemory, op.Op, op.Size, addrLow, addrHigh, value);
+@@ -40,8 +48,6 @@
+ 
+             offset = context.IAdd(offset, Const(sOffset));
+ 
+-            Operand value = GetSrcReg(context, op.SrcB);
+-
+             AtomSize size = op.AtomsSize switch
+             {
+                 AtomsSize.S32 => AtomSize.S32,
+@@ -51,6 +57,16 @@
+             };
+ 
+             Operand id = Const(context.ResourceManager.SharedMemoryId);
++
++            if (Is64BitAtomic(size))
++            {
++                (Operand low, Operand high) = GetGprPair(op.SrcB);
++                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.SharedMemory, op.AtomOp, size, id, offset, low, high);
++                SetGprPair(context, op.Dest, resLow, resHigh);
++                return;
++            }
++
++            Operand value = GetSrcReg(context, op.SrcB);
+             Operand res = EmitAtomicOp(context, StorageKind.SharedMemory, op.AtomOp, size, id, offset, value);
+ 
+             context.Copy(GetDest(op.Dest), res);
+@@ -136,6 +152,13 @@
+ 
+             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, op.Imm20);
+ 
++            if (Is64BitAtomic(op.RedSize))
++            {
++                (Operand low, Operand high) = GetGprPair(op.SrcB);
++                EmitAtomicOp64(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, low, high);
++                return;
++            }
++
+             EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, GetDest(op.SrcB));
+         }
+ 
+@@ -217,6 +240,116 @@
+             return found;
+         }
+ 
++        private static bool Is64BitAtomic(AtomSize type)
++        {
++            return type is AtomSize.U64 or AtomSize.S64;
++        }
++
++        private static (Operand Low, Operand High) GetGprPair(int reg)
++        {
++            Operand low = reg >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(reg, RegisterType.Gpr);
++            int highIndex = reg | 1;
++            Operand high = highIndex >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(highIndex, RegisterType.Gpr);
++
++            return (low, high);
++        }
++
++        private static void SetGprPair(EmitterContext context, int rd, Operand low, Operand high)
++        {
++            if (rd < RegisterConsts.RegisterZeroIndex)
++            {
++                context.Copy(Register(rd, RegisterType.Gpr), low);
++            }
++
++            int highIndex = rd | 1;
++
++            if (highIndex < RegisterConsts.RegisterZeroIndex)
++            {
++                context.Copy(Register(highIndex, RegisterType.Gpr), high);
++            }
++        }
++
++        // PNL (S2Arm): a 64-bit atomic as two 32-bit ones: the second word is at address + 4 (with its carry) in global memory, at word index + 1 in shared memory
++        private static (Operand Low, Operand High) GetSecondWordAddress(
++            EmitterContext context,
++            StorageKind storageKind,
++            Operand e0,
++            Operand e1)
++        {
++            if (storageKind == StorageKind.GlobalMemory)
++            {
++                Operand low = context.IAdd(e0, Const(4));
++                Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(low, e0), Const(1), Const(0));
++                Operand high = context.IAdd(e1, carry);
++
++                return (low, high);
++            }
++
++            return (e0, context.IAdd(e1, Const(1)));
++        }
++
++        // PNL (S2Arm): the 64-bit RED / ATOM / ATOMS, which were dropped with a log line and the shader refused (Pokemon Scarlet: black after a cutscene). ADD carries from the low word into
++        // the high one: the carries of concurrent adds sum to the carry of the 64-bit sum, so the final value is exact; AND / OR / XOR are independent per word. The old value returned is exact
++        // when nothing else writes at that moment. MIN / MAX / EXCH cannot be split this way and are refused as before
++        private static (Operand Low, Operand High) EmitAtomicOp64(
++            EmitterContext context,
++            StorageKind storageKind,
++            AtomOp op,
++            AtomSize type,
++            Operand e0,
++            Operand e1,
++            Operand valueLow,
++            Operand valueHigh)
++        {
++            switch (op)
++            {
++                case AtomOp.Add:
++                    {
++                        Operand oldLow = context.AtomicAdd(storageKind, e0, e1, valueLow);
++                        Operand newLow = context.IAdd(oldLow, valueLow);
++                        Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(newLow, oldLow), Const(1), Const(0));
++                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
++                        Operand oldHigh = context.AtomicAdd(storageKind, highLow, highHigh, context.IAdd(valueHigh, carry));
++
++                        return (oldLow, oldHigh);
++                    }
++                case AtomOp.And:
++                    {
++                        Operand oldLow = context.AtomicAnd(storageKind, e0, e1, valueLow);
++                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
++                        Operand oldHigh = context.AtomicAnd(storageKind, highLow, highHigh, valueHigh);
++
++                        return (oldLow, oldHigh);
++                    }
++                case AtomOp.Or:
++                    {
++                        Operand oldLow = context.AtomicOr(storageKind, e0, e1, valueLow);
++                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
++                        Operand oldHigh = context.AtomicOr(storageKind, highLow, highHigh, valueHigh);
++
++                        return (oldLow, oldHigh);
++                    }
++                case AtomOp.Xor:
++                    {
++                        Operand oldLow = context.AtomicXor(storageKind, e0, e1, valueLow);
++                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
++                        Operand oldHigh = context.AtomicXor(storageKind, highLow, highHigh, valueHigh);
++
++                        return (oldLow, oldHigh);
++                    }
++                case AtomOp.Min:
++                case AtomOp.Max:
++                case AtomOp.Exch:
++                    context.TranslatorContext.GpuAccessor.Log($"Invalid reduction type: {type}.");
++                    break;
++                default:
++                    context.TranslatorContext.GpuAccessor.Log($"Invalid atomic operation: {op}.");
++                    break;
++            }
++
++            return (Const(0), Const(0));
++        }
++
+         private static Operand EmitAtomicOp(
+             EmitterContext context,
+             StorageKind storageKind,
+@@ -568,7 +701,10 @@
+             {
+                 Operand carry = context.ICompareLessUnsigned(addrLow, offs);
+ 
+-                addrHigh = context.IAdd(addrHigh, context.ConditionalSelect(carry, Const(1), Const(0)));
++                // PNL (S2Arm): the offset is signed: a negative one's high word is -1, so [R4:R5 - 8] does not land 4 GiB too high
++                addrHigh = context.IAdd(addrHigh, offset < 0
++                    ? context.ConditionalSelect(carry, Const(0), Const(-1))
++                    : context.ConditionalSelect(carry, Const(1), Const(0)));
+             }
+ 
+             return (addrLow, addrHigh);
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BranchElimination.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BranchElimination.cs
+@@ -7,7 +7,9 @@
+     {
+         public static bool RunPass(BasicBlock block)
+         {
+-            if (block.HasBranch && IsRedundantBranch((Operation)block.GetLastOp(), Next(block)))
++            BasicBlock nextBlock = Next(block);
++
++            if (block.HasBranch && IsRedundantBranch(block, (Operation)block.GetLastOp(), nextBlock))
+             {
+                 block.Branch = null;
+ 
+@@ -17,13 +19,14 @@
+             return false;
+         }
+ 
+-        private static bool IsRedundantBranch(Operation current, BasicBlock nextBlock)
++        private static bool IsRedundantBranch(BasicBlock block, Operation current, BasicBlock nextBlock)
+         {
+             // Here we check that:
+             // - The current block ends with a branch.
+             // - The next block only contains a branch.
+             // - The branch on the next block is unconditional.
+             // - Both branches are jumping to the same location.
++            // - Target block has no PhiNode distinguishing direct jump from block vs fallthrough via nextBlock.
+             // In this case, the branch on the current block can be removed,
+             // as the next block is going to jump to the same place anyway.
+ 
+@@ -37,7 +40,53 @@
+                 return false;
+             }
+ 
+-            return current.Dest == next.Dest;
++            return current.Dest == next.Dest && !HasPhiConflict(block, nextBlock, block.Branch);
++        }
++
++        private static bool HasPhiConflict(BasicBlock block, BasicBlock nextBlock, BasicBlock target)
++        {
++            if (target == null)
++            {
++                return false;
++            }
++
++            foreach (INode node in target.Operations)
++            {
++                if (node is not PhiNode phi)
++                {
++                    if (node is CommentNode)
++                    {
++                        continue;
++                    }
++
++                    break;
++                }
++
++                Operand blockSrc = null;
++                Operand nextSrc = null;
++
++                for (int i = 0; i < phi.SourcesCount; i++)
++                {
++                    BasicBlock pred = phi.GetBlock(i);
++
++                    if (pred == block)
++                    {
++                        blockSrc = phi.GetSource(i);
++                    }
++                    else if (pred == nextBlock)
++                    {
++                        nextSrc = phi.GetSource(i);
++                    }
++                }
++
++                if ((blockSrc != null || nextSrc != null) &&
++                    (blockSrc == null || nextSrc == null || !Utils.IsSameOperand(blockSrc, nextSrc)))
++                {
++                    return true;
++                }
++            }
++
++            return false;
+         }
+ 
+         private static BasicBlock Next(BasicBlock block)
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
+@@ -34,7 +34,7 @@
+             return elemIndexSrc.Type == OperandType.Constant && elemIndexSrc.Value == elemIndex;
+         }
+ 
+-        private static bool IsSameOperand(Operand x, Operand y)
++        public static bool IsSameOperand(Operand x, Operand y)
+         {
+             if (x.Type != y.Type || x.Value != y.Value)
+             {
+--- a/dm/tools/tests/test_maxwell_int_ops.py
++++ b/dm/tools/tests/test_maxwell_int_ops.py
+@@ -0,0 +1,88 @@
++"""PRMT, IADD.PO / ISCADD.PO, ATOMS on 64 bits and TXQ's depth of a 2D texture, on synthetic Maxwell shaders whose inputs are constants: the translator folds them, so the value the shader stores is the result.
++
++  DMSH_TEST_XLATE=<translator> python3 -m unittest discover -s dm/tools/tests -p test_maxwell_int_ops.py -v      (needs spirv-dis; no game inputs)
++"""
++import json, os, re, shutil, struct, subprocess, tempfile, unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[3]
++TABLE = (ROOT / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read_text(encoding='utf-8-sig')
++A, C, RZ, PT = 0x83828180, 0x07F60504, 255, 7
++MODES = {1: (0x3210, 0x4321, 0x5432, 0x6543), 2: (0x5670, 0x6701, 0x7012, 0x0123), 3: (0x0000, 0x1111, 0x2222, 0x3333),
++         4: (0x3210, 0x3211, 0x3222, 0x3333), 5: (0x0000, 0x1110, 0x2210, 0x3210), 6: (0x1010, 0x3232, 0x1010, 0x3232)}   # PTX ISA, prmt: f4e, b4e, rc8, ecl, ecr, rc16
++
++
++def base(name):
++    return int(re.search(r'Add\("([01x]{64})", InstName\.\w+,\s*InstEmit\.' + name + r',', TABLE)[1].replace('x', '0'), 2)
++
++
++def mov(rd, v): return base('Mov32i') | (v & 0xffffffff) << 20 | PT << 16 | 15 << 12 | rd
++def sts(rd): return base('Sts') | 4 << 48 | PT << 16 | RZ << 8 | rd
++
++
++def prmt(a, sel, c, mode=0):
++    """The byte permute as the PTX manual defines it"""
++    pair = struct.pack('<II', a, c); index = mode == 0
++    if not index: sel = MODES[mode][sel & 3]
++    out = 0
++    for i in range(4):
++        s = sel >> (4 * i) & 15; b = pair[s & 7]
++        if index and s & 8: b = 0xff if b & 0x80 else 0
++        out |= b << (8 * i)
++    return out
++
++
++@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and shutil.which('spirv-dis'), 'set DMSH_TEST_XLATE to the offline translator (and have spirv-dis)')
++class MaxwellIntOps(unittest.TestCase):
++    def dis(self, *insts, **job):
++        insts = [*insts, base('Exit') | PT << 16 | 15]; words = []
++        for i, x in enumerate(insts):
++            if i % 3 == 0: words.append(0)
++            words.append(x)
++        with tempfile.TemporaryDirectory(prefix='int_ops_') as d:
++            w = Path(d); (w / 'k.bin').write_bytes(struct.pack('<%dQ' % len(words), *words))
++            (w / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', code=str(w / 'k.bin'), local=[1, 1, 1], shared=64, ssbo_align=16, debug=False, **job)]))
++            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(w / 'jobs.json'), d], capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++            if shutil.which('spirv-val'):
++                v = subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(w / 'k.spv')], capture_output=True, text=True); self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
++            return subprocess.run(['spirv-dis', '--raw-id', str(w / 'k.spv')], capture_output=True, text=True, check=True).stdout
++
++    def stored(self, *insts, **job):
++        """The constant the shader's one STS writes"""
++        dis = self.dis(*insts, sts(0), **job)
++        consts = {m[1]: int(m[2]) & 0xffffffff for m in re.finditer(r'(%\d+) = OpConstant %\d+ (-?\d+)', dis)}
++        st = re.findall(r'OpStore %\d+ (%\d+)', dis); self.assertEqual(len(st), 1, dis)
++        cast = dict(re.findall(r'(%\d+) = OpBitcast %\d+ (%\d+)', dis)); st[0] = cast.get(st[0], st[0]); self.assertIn(st[0], consts, dis)
++        return consts[st[0]]
++
++    def test_prmt(self):
++        cases = [(0, s) for s in (0x3210, 0x7654, 0x0246, 0xba98, 0xfedc, 0x5d2a)] + [(m, s) for m in MODES for s in range(4)]
++        for mode, sel in cases:
++            with self.subTest(mode=mode, sel=hex(sel)):
++                op = base('PrmtR') | mode << 48 | 3 << 39 | 2 << 20 | PT << 16 | 1 << 8
++                self.assertEqual(self.stored(mov(1, A), mov(2, sel), mov(3, C), op), prmt(A, sel, C, mode))
++
++    def test_iadd(self):
++        for avg, want in ((0, 12), (1, 2), (2, 0xfffffffe), (3, 13)):
++            with self.subTest(avg=avg):
++                op = base('IaddR') | avg << 48 | 2 << 20 | PT << 16 | 1 << 8
++                self.assertEqual(self.stored(mov(1, 7), mov(2, 5), op), want)
++
++    def test_iadd_carry(self):   # IADD.PO.CC then IADD.X RZ, RZ: the carry of A + B + 1
++        for a, b in ((0xffffffff, 0), (5, 0xffffffff), (0xffffffff, 0xffffffff), (3, 4), (0x7fffffff, 0x80000000)):
++            with self.subTest(a=hex(a), b=hex(b)):
++                lo = base('IaddR') | 3 << 48 | 1 << 47 | 2 << 20 | PT << 16 | 1 << 8 | 4
++                hi = base('IaddR') | 1 << 43 | RZ << 20 | PT << 16 | RZ << 8
++                self.assertEqual(self.stored(mov(1, a), mov(2, b), lo, hi), (a + b + 1) >> 32)
++
++    def test_txq_depth(self):   # TXQ dimension, mask Z (R0 = the third size) of a 2D texture, bound (Tid 8): 1
++        op = base('Txq') | 8 << 36 | 4 << 31 | 1 << 22 | PT << 16 | 4 << 8
++        self.assertEqual(self.stored(mov(4, 0), op, tex={'8': 'Texture2D'}), 1)
++
++    def test_atoms_64(self):   # ATOMS.ADD.U64 R0, [RZ], R2: a carrying pair of 32-bit adds; it was dropped, with the shader's other work
++        dis = self.dis(mov(2, 5), mov(3, 1), base('Atoms') | 2 << 28 | 2 << 20 | PT << 16 | RZ << 8, sts(0))
++        self.assertEqual(dis.count('OpAtomicIAdd'), 2, dis)
++
++
++if __name__ == '__main__': unittest.main()
+--- a/dm/tools/tests/test_ampere_s2arm_ops.py
++++ b/dm/tools/tests/test_ampere_s2arm_ops.py
+@@ -0,0 +1,101 @@
++"""UBMSK, WARPSYNC, F2I to 64 bits (signed, every rounding) and 64-bit ATOMS on synthetic Ampere shaders with constant inputs: the value the shader stores is the result.
++
++  DMSH_TEST_XLATE=<translator> python3 -m unittest discover -s dm/tools/tests -p test_ampere_s2arm_ops.py -v      (needs spirv-dis; no game inputs)
++"""
++import json, math, os, re, shutil, struct, subprocess, tempfile, unittest
++from pathlib import Path
++
++RZ, PT = 255, 7
++
++
++def op(code, *fields):
++    v = code | PT << 12 | 0xfc6 << 108   # with the scheduling fields of a plain instruction: the translator reads them
++    for lo, value in fields: v |= value << lo
++    return v
++
++
++def mov(rd, v): return op(0x802, (16, rd), (32, v & 0xffffffff), (72, 15))
++def sts(rb, offset=0): return op(0x388, (24, RZ), (32, rb), (40, offset), (73, 4))
++
++
++@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and shutil.which('spirv-dis'), 'set DMSH_TEST_XLATE to the offline translator (and have spirv-dis)')
++class AmpereOps(unittest.TestCase):
++    def dis(self, *insts):
++        insts = [*insts, op(0x94d, (87, PT))]
++        with tempfile.TemporaryDirectory(prefix='ampere_ops_') as d:
++            w = Path(d); (w / 'k.bin').write_bytes(b''.join(struct.pack('<QQ', i & (2 ** 64 - 1), i >> 64) for i in insts))
++            (w / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', arch='sm86', code=str(w / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], shared=64, ssbo_align=16, subgroup_size=64,
++                                                     debug=False, nvn2_cs=[0, 0, 0, 0, 0])]))
++            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(w / 'jobs.json'), d], capture_output=True, text=True)
++            self.assertTrue((w / 'k.spv').is_file(), r.stdout + r.stderr); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++            if shutil.which('spirv-val'):
++                v = subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(w / 'k.spv')], capture_output=True, text=True); self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
++            return subprocess.run(['spirv-dis', '--raw-id', str(w / 'k.spv')], capture_output=True, text=True, check=True).stdout
++
++    def stored(self, *insts):
++        """The values the shader's STS write, in order: the SPIR-V run on its constants"""
++        dis = self.dis(*insts); ops = {m[1]: m[2].split() for m in re.finditer(r'(%\d+) = (.*)', dis)}
++        glsl = {'Floor': math.floor, 'Ceil': math.ceil, 'Trunc': math.trunc, 'RoundEven': round, 'FAbs': abs}
++        f32 = lambda v: struct.unpack('<f', struct.pack('<f', v))[0]
++        kind = lambda i: ops[ops[i][1]][0]   # the opcode of the type of a value
++        val, var, out, u = {}, {}, [], 0xffffffff
++
++        def run(i, o):
++            a = o[2:]
++            if o[0] == 'OpConstant': return f32(float.fromhex(a[0]) if 'x' in a[0] else float(a[0])) if kind(i) == 'OpTypeFloat' else int(a[0]) & u
++            if o[0] in ('OpConstantTrue', 'OpConstantFalse'): return o[0] == 'OpConstantTrue'
++            if o[0] == 'OpLoad': return var.get(a[0])
++            if o[0] == 'OpExtInst':
++                v = [val[x] for x in a[2:]]; n = a[1]
++                return float(glsl[n](v[0])) if n in glsl else {'FMax': max, 'NMax': max, 'FMin': min, 'NMin': min}[n](v)
++            v = [val.get(x) for x in a]
++            if o[0] == 'OpBitcast':
++                if kind(i) == 'OpTypeFloat' and not isinstance(v[0], float): return struct.unpack('<f', struct.pack('<I', v[0]))[0]
++                return struct.unpack('<I', struct.pack('<f', v[0]))[0] if kind(i) != 'OpTypeFloat' and isinstance(v[0], float) else v[0]
++            return {'OpFMul': lambda: f32(v[0] * v[1]), 'OpFSub': lambda: f32(v[0] - v[1]), 'OpFNegate': lambda: -v[0], 'OpConvertFToU': lambda: int(v[0]), 'OpConvertUToF': lambda: f32(float(v[0])),
++                    'OpIAdd': lambda: v[0] + v[1] & u, 'OpISub': lambda: v[0] - v[1] & u, 'OpSNegate': lambda: -v[0] & u, 'OpNot': lambda: ~v[0] & u, 'OpBitwiseAnd': lambda: v[0] & v[1], 'OpBitwiseOr': lambda: v[0] | v[1],
++                    'OpShiftLeftLogical': lambda: v[0] << v[1] & u, 'OpUGreaterThanEqual': lambda: v[0] >= v[1], 'OpLogicalOr': lambda: v[0] or v[1],
++                    'OpSelect': lambda: v[1] if v[0] else v[2], 'OpIEqual': lambda: v[0] == v[1], 'OpFOrdLessThan': lambda: v[0] < v[1], 'OpINotEqual': lambda: v[0] != v[1]}[o[0]]()
++
++        for line in dis.splitlines():   # one basic block: the shader run line by line
++            w = line.split()
++            if w and w[0] == 'OpStore':
++                if ops[w[1]][0] == 'OpAccessChain': out.append(val[w[2]])
++                else: var[w[1]] = val[w[2]]
++            elif len(w) > 2 and w[1] == '=' and re.match('OpConstant(True|False)?$|OpLoad|OpExtInst$|OpBit|OpF[MSNO]|OpConvert|OpI[ASEN]|OpSNeg|OpNot|OpShift|OpUG|OpLogical|OpSelect$', w[2]): val[w[0]] = run(w[0], w[2:])
++        return out
++
++    def test_ubmsk(self):   # UBMSK UR1, UR2, width; MOV R0, UR1
++        for pos, width in ((0, 8), (4, 12), (31, 1), (0, 32), (8, 0), (20, 20)):
++            with self.subTest(pos=pos, width=width):
++                got = self.stored(op(0x882, (16, 2), (32, pos)), op(0x89b, (16, 1), (24, 2), (32, width)), op(0xc02, (32, 1), (72, 15)), sts(0))
++                self.assertEqual(got, [((1 << width) - 1) << pos & 0xffffffff])
++
++    def test_warpsync(self):   # WARPSYNC R1 does nothing for one thread
++        self.assertEqual(self.stored(mov(0, 7), mov(1, 0xffffffff), op(0x348, (32, 1)), sts(0)), [7])
++
++    def test_f2i64(self):
++        round_ = (round, math.floor, math.ceil, math.trunc)
++        for value in (1.5, 2.5, -1.5, -7.0, 0.0, 3000000000.0, -6000000000.0, 1099511627776.0):
++            for mode in range(4):
++                for signed in (0, 1):
++                    with self.subTest(value=value, mode=mode, signed=signed):
++                        bits = struct.unpack('<I', struct.pack('<f', value))[0]
++                        lo, hi = self.stored(op(0x911, (32, bits), (72, signed), (75, 3), (78, mode), (84, 2)), sts(0), sts(1, 4))
++                        if value < 0 and not signed and mode == 3: continue   # the unsigned truncation as it was: undefined below 0
++                        want = round_[mode](struct.unpack('<f', struct.pack('<I', bits))[0]); want = want if signed else max(want, 0)
++                        self.assertEqual(hi << 32 | lo, want & (2 ** 64 - 1))
++
++    def test_atoms_64(self):   # ATOMS.ADD.U64 R0, [RZ], R2
++        dis = self.dis(mov(2, 5), mov(3, 1), op(0x38c, (24, RZ), (32, 2), (73, 2)), sts(0), sts(1, 8))
++        self.assertEqual(dis.count('OpAtomicIAdd'), 2, dis)
++
++    def test_global_64(self):   # RED.ADD.U64 and ATOMG.ADD.U64 on [R4.64], a buffer address of c0
++        for code, wide in ((0x98e, 90), (0x3a8, 70)):
++            for size, n in ((0, 1), (2, 2)):
++                with self.subTest(code=hex(code), size=size):
++                    dis = self.dis(op(0xa02, (16, 4), (40, 0x58), (72, 15)), op(0xa02, (16, 5), (40, 0x59), (72, 15)), mov(2, 5), mov(3, 1), op(code, (16, 0), (24, 4), (32, 2), (wide, 1), (73, size)), sts(0), sts(1, 4))
++                    self.assertEqual(dis.count('OpAtomicIAdd'), n, dis)
++
++
++if __name__ == '__main__': unittest.main()

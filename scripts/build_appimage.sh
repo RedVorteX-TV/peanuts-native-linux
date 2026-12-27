@@ -25,6 +25,7 @@ cp "$B/rt/libpnl_bionic.so" "$A/usr/lib/"; $STRIP "$A/usr/lib/libpnl_bionic.so" 
 for f in "$B"/rt/libpn_mod_*.so; do cp "$f" "$A/usr/lib/"; $STRIP "$A/usr/lib/$(basename "$f")"; done   # mod libraries (dm/mods: Mario Kart 8 Deluxe's CTGP gates, DBFZ), opened by name by hle_mod.c
 ls "$A"/usr/lib/libpn_mod_ctgp.so >/dev/null   # Mario Kart 8 Deluxe crashes without it (issue #11)
 cp "$B/pn/android/app/src/peanuts/res/raw/amiibo_db.tsv" "$A/usr/share/peanuts-native/"   # AmiiboAPI (MIT): the amiibo list and what each does in which game
+cp "$HERE/launcher/data/best.tsv" "$A/usr/share/peanuts-native/"   # Best settings per game
 # spirv-val and its library (conda-forge spirv-tools; RPATH $ORIGIN/../lib)
 SP=${SPIRV_DIR:-$CONDA/spirv-tools-2026.4-hde6636f_2}
 cp "$SP/bin/spirv-val" "$A/usr/bin/"; cp "$SP/lib/libSPIRV-Tools.so" "$A/usr/lib/"
@@ -45,6 +46,11 @@ cp "$A/usr/bin/nximport_cli" "$E/peanuts/.build/nximport/nximport_cli"
 cp "$B/prebuilt/unoodle" "$E/peanuts/.build/ooz/unoodle"
 cp "$B/prebuilt/"_nx*.so "$E/peanuts/.build/pymod/"
 cp "$HERE/builder/pnl_tool.py" "$E/pnl_tool.py"
+cp "$HERE/builder/pnl_fps.py" "$E/pnl_fps.py"   # Game settings > 60 fps patch
+cp "$HERE/builder/pnl_split.py" "$E/pnl_split.py"   # Try it anyway: one shader search a build
+cp "$HERE/builder/pnl_kits.py" "$E/pnl_kits.py"   # Settings > Build kits
+cp "$HERE/builder/pnl_mods.py" "$E/pnl_mods.py"   # a game's page > Get mods
+cp "$B/7z/7zzs" "$A/usr/bin/7zz"; chmod 755 "$A/usr/bin/7zz"; mkdir -p "$A/usr/share/doc/7zip"; cp "$B/7z/License.txt" "$A/usr/share/doc/7zip/"   # opens mods packed as .7z and .rar (pnl_tool.py unpack)
 # The build engine's identity: builds made by another identity are offered a rebuild. A release whose build tools did not change keeps the
 # previous identity (ENGINE_VERSION=<that release's PNL_ENGINE_VERSION>), so games built with it stay ready to play.
 # Without ENGINE_VERSION: ci/engine-compat.tsv's identity for this Peanuts Native version (a release of upstream), else "pn-<version>"
@@ -65,6 +71,25 @@ fi
 n=0; mkdir -p "$E/pnl-cherry-s1"
 for i in $IDS; do if [ ! -d "$E/dm/games/$i" ] && [ -f "$CNS/s1/dm/games/$i/game.tsv" ]; then cp -a "$CNS/s1/dm/games/$i" "$E/pnl-cherry-s1/"; n=$((n + 1)); fi; done
 echo "Cherry Native's Switch 1 profiles: $n starting profiles for Try it anyway"
+# 3decker-NX's Switch 1 profiles (ci/s1_3decker.txt), the same way; each compressed, as their shader tables are 400 MB together
+DKS=$B/3decker-s1; DKURL=$(grep -v '^#' "$HERE/ci/s1_3decker.txt" | head -1 | cut -d' ' -f1); DKREF=$(grep -v '^#' "$HERE/ci/s1_3decker.txt" | head -1 | cut -d' ' -f2)
+IDS=$(grep -o '^01[0-9A-Fa-f]\{14\}' "$HERE/ci/s1_3decker.txt")
+if [ "$(git -C "$DKS" rev-parse HEAD 2>/dev/null)" != "$DKREF" ]; then
+  rm -rf "$DKS"; mkdir -p "$DKS"
+  { git -C "$DKS" init -q && git -C "$DKS" remote add origin "$DKURL" && git -C "$DKS" sparse-checkout set --no-cone $(for i in $IDS; do echo "/dm/games/$i/"; done) &&
+    git -C "$DKS" fetch -q --depth 1 --filter=blob:none origin "$DKREF" && git -C "$DKS" checkout -q FETCH_HEAD; } || { echo "(3decker-NX's Switch 1 profiles could not be fetched)"; rm -rf "$DKS"; }
+fi
+# the 32-bit games' profiles, as this engine takes them: its newest set of default switches is 3, and Luigi's Mansion 2 HD's two shaders that only its own compiler makes
+# while it runs (saved on a phone by a scripted run) are left to "Make missing shaders while playing"
+L2=$DKS/dm/games/010048701995E000
+# Super Mario Maker 2: this engine's core lock is "lock"; the launcher keeps it on for the whole session and sets the command memory rule (core.cpp)
+[ ! -f "$DKS/dm/games/01009B90006DC000/game.tsv" ] || sed -i 's/^core_preempt\tlock_always$/core_preempt\tlock/; /^cmd_reclaim\t/d' "$DKS/dm/games/01009B90006DC000/game.tsv"
+for i in 0100EA80032EA000 0100F4C009322000 010048701995E000; do [ ! -f "$DKS/dm/games/$i/game.tsv" ] || sed -i 's/^baseline\t4$/baseline\t3/' "$DKS/dm/games/$i/game.tsv"; done
+[ ! -d "$L2" ] || { sed -i '/glslc_capture/d; /^capture_keys\t/d' "$L2/game.tsv" "$L2/shader_map.tsv"; sed -i '/d3ff93e32f2f20dc/d; /5295c34e7179442e/d' "$L2"/*.tsv; }
+n=0; mkdir -p "$E/pnl-3decker-s1"
+for i in $IDS; do if [ ! -d "$E/dm/games/$i" ] && [ ! -d "$E/pnl-cherry-s1/$i" ] && [ -f "$DKS/dm/games/$i/game.tsv" ]; then
+  tar -C "$DKS/dm/games" --sort=name --owner=0 --group=0 --mtime=@0 -cf - "$i" | xz -T0 -6 > "$E/pnl-3decker-s1/$i.tar.xz"; n=$((n + 1)); fi; done
+echo "3decker-NX's Switch 1 profiles: $n starting profiles for Try it anyway"
 printf '%s\n' dm/games/0100606026F12000/patches.py > "$E/PNL_ENGINE_SYNC"
 (cd "$E" && find pnl-game-patches -type f | sort) >> "$E/PNL_ENGINE_SYNC"
 echo "${UPSTREAM_COMMIT:-unknown}" | cut -c1-12 > "$E/PNL_UPSTREAM_COMMIT"
@@ -92,7 +117,15 @@ echo "$VER" > "$S/VERSION"
 cp "$INTER/Inter-Regular.ttf" "$INTER/Inter-SemiBold.ttf" "$INTER/InterDisplay-Bold.ttf" "$S/fonts/"
 cp "$INTER/LICENSE.txt" "$S/fonts/Inter-LICENSE.txt"
 cp "$B/fonts/standard.ttf" "$B/fonts/nintendo_ext.ttf" "$S/fonts/"
+mkdir -p "$S/fonts/starfox"; cp "$HERE/assets/starfox-fonts/"* "$S/fonts/starfox/"   # Star Fox's companion page (ci/aw/pnl_starfox.c)
 python3 "$HERE/builder/pnl_tool.py" catalog "$B/pn/peanuts/games.json" "$S/catalog.tsv"
+# the kit versions the profiles in here are as new as (ci/build.sh), of the games that have one: a game without is offered its kit
+if [ -f "$B/dlc-names.tsv" ]; then cp "$B/dlc-names.tsv" "$S/dlc-names.tsv"; echo "dlc names: $(wc -l < "$S/dlc-names.tsv") in the AppImage"; fi
+if [ -f "$B/kit-versions.tsv" ]; then   # (this script runs under plain sh: no $'\t')
+  while IFS="$(printf '\t')" read -r i v; do [ ! -f "$E/dm/games/$i/game.tsv" ] || printf '%s\t%s\n' "$i" "$v"; done < "$B/kit-versions.tsv" > "$S/kit-versions.tsv"
+  echo "build kits: $(wc -l < "$S/kit-versions.tsv") profiles with a kit version"
+  [ -s "$S/kit-versions.tsv" ] || { echo "no profile got its kit version" >&2; exit 1; }
+fi
 cp "$HERE/appimage/install-max-clocks.sh" "$S/"
 # the bottom screen's companion packages, one folder per title id
 [ -d "$B/companions" ] && cp -a "$B/companions" "$S/companions"

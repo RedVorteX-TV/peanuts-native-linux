@@ -33,7 +33,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          up=$(git ls-remote https://github.com/igawa6/peanuts-native.git HEAD | cut -f1)
+          up=$(grep -v '^#' ci/upstream.txt | head -1)   # pinned: the file says why
           edc=$(git ls-remote https://github.com/igawa6/eden-duo-companions.git HEAD | cut -f1)
           port=$(git rev-parse HEAD)
           echo "upstream=$up" >> "$GITHUB_OUTPUT"; echo "companions=$edc" >> "$GITHUB_OUTPUT"

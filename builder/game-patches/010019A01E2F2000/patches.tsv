@@ -1,0 +1,12 @@
+format	1
+# Metroid Prime 4: Beyond (010019A01E2F2000): the rewriter's patches of this game's own build. dm/tools/patch_nso.py loads this file and applies the rows of a module's NSO build ID;
+# CUTS as described there ("Registered patches"). From Peanuts Native's pull request #1959 (beep124214eaw, GPL-3.0-or-later), its row for 1.1.0 only: this profile has no other build
+# main of 1.1.0 (v131072, SDK 19.3.15): the free pool of the GPU frame timers. The graphics thread keeps three timer slots (count at [x19+0x48], 16-byte shared pointers from
+# [x19+0x50]). A frame's start gives finished slots back after one nvnSyncWait without a wait; when the GPU is behind, all three stay in use and the timer's start (main+0x1159f8) takes
+# free_pool[count - 1] with a count of 0: it reads and writes the 16 bytes before the pool, the count among them, and the game closes at main+0x115a2c or main+0x115a34 (SIGSEGV).
+# Two alignment nops follow the four instructions of that take. They move down over the nops, which makes room for cmp w8, #0; b.le main+0x115b2c (the function's end): with no free slot
+# the frame starts no GPU timer; with one (w8 > 0) the same instructions run as before
+cut	8275fbe1ec5191c279f3a943ad8524f4	0x1159f8	694201912a11088b48017fa95f513fa91f2003d51f2003d5	1f0100718d090054694201912a11088b48017fa95f513fa9	GPU frame timer start: return when no slot is free (cmp w8, #0; b.le main+0x115b2c) before free_pool[count - 1] is taken
+# How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in peanuts-docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
+# purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
+binding	what=GPU frame timer start: no slot is taken from an empty free pool	now=build	goal=game	purpose=race	why=the game takes free_pool[count - 1] without a check for a count of 0, which it reaches when the GPU is more than three frames behind; a function fingerprint could carry the check over the game's updates

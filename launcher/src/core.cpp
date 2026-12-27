@@ -108,7 +108,7 @@ static std::vector<std::string> merged_env(const std::vector<std::string> &extra
     for (auto &s : extra) { size_t k = s.find('='); if (k == std::string::npos) continue; std::string key = s.substr(0, k); if (!m.count(key)) order.push_back(key); m[key] = s; }
     std::vector<std::string> out; for (auto &k : order) out.push_back(m[k]); return out;
 }
-pid_t spawn(const std::vector<std::string> &argv, const std::vector<std::string> &env, int out_fd, bool own_group) {
+pid_t spawn(const std::vector<std::string> &argv, const std::vector<std::string> &env, int out_fd, bool own_group, bool errors) {
     std::vector<std::string> envs = merged_env(env);
     std::vector<char *> a, e; for (auto &s : argv) a.push_back((char *)s.c_str()); a.push_back(nullptr);
     for (auto &s : envs) e.push_back((char *)s.c_str()); e.push_back(nullptr);
@@ -117,7 +117,7 @@ pid_t spawn(const std::vector<std::string> &argv, const std::vector<std::string>
     if (pid == 0) {
         if (own_group) setpgid(0, 0);
         int dn = open("/dev/null", O_RDWR); dup2(dn, 0);
-        int o = out_fd >= 0 ? out_fd : dn; dup2(o, 1); dup2(o, 2);
+        int o = out_fd >= 0 ? out_fd : dn; dup2(o, 1); dup2(errors ? o : dn, 2);
         for (int fd = 3; fd < 1024; fd++) close(fd);
         signal(SIGPIPE, SIG_DFL); signal(SIGCHLD, SIG_DFL);
         if (argv[0].find('/') != std::string::npos) execve(a[0], a.data(), e.data());
@@ -126,9 +126,9 @@ pid_t spawn(const std::vector<std::string> &argv, const std::vector<std::string>
     }
     return pid;
 }
-int run_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env, std::string &out) {
+int run_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env, std::string &out, bool errors) {
     int p[2]; if (pipe2(p, O_CLOEXEC)) return -1;
-    pid_t pid = spawn(argv, env, p[1], false); close(p[1]);
+    pid_t pid = spawn(argv, env, p[1], false, errors); close(p[1]);
     out.clear(); char b[8192]; ssize_t n; while ((n = read(p[0], b, sizeof b)) > 0) out.append(b, (size_t)n); close(p[0]);
     if (pid < 0) return -1;
     int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
@@ -145,8 +145,10 @@ void Job::cancel() {
     cancelled = true; pid_t p = pid;
     if (p > 0) { kill(-p, SIGTERM); kill(p, SIGTERM); std::thread([p] { sleep(4); kill(-p, SIGKILL); kill(p, SIGKILL); }).detach(); }
 }
+static std::weak_ptr<Job> g_mem_job; static std::mutex g_mem_job_mu;   // the last game build started (mem_guard)
 std::shared_ptr<Job> start_job(const std::string &title, const std::string &log_path, std::vector<Step> steps) {
-    auto j = std::make_shared<Job>(); j->title = title; j->log_path = log_path; j->running = true; j->started = now_s();
+    auto j = std::make_shared<Job>(); if (title.rfind("Building ", 0) == 0 || title.rfind("Trying ", 0) == 0) { std::lock_guard<std::mutex> l(g_mem_job_mu); g_mem_job = j; }
+    j->title = title; j->log_path = log_path; j->running = true; j->started = now_s();
     std::thread([j, steps] {
         int rc = 0;
         for (auto &s : steps) { if (j->cancelled) { rc = 130; break; } rc = s(*j); if (rc) break; }
@@ -155,6 +157,163 @@ std::shared_ptr<Job> start_job(const std::string &title, const std::string &log_
     }).detach();
     return j;
 }
+// ---------- memory ----------
+// Kirby's Return to Dream Land Deluxe, log fc37f958 (2026-12-23): the game started with about 1 GB less memory free than the runs before, all of it and all of the swap
+// went, and the whole handheld froze. So the log now says at the start what memory is free and which programs hold the most, and a game that is about to take the last
+// of it is ended while the system still answers
+#ifndef MEMINFO
+#define MEMINFO "/proc/meminfo"   // (a test gives its own)
+#endif
+static bool mem_free(long &avail, long &swap) {   // MiB
+    char b[8192]; int fd = open(MEMINFO, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return false; b[n] = 0;
+    const char *a = strstr(b, "MemAvailable:"), *s = strstr(b, "SwapFree:"); if (!a) return false;
+    avail = strtol(a + 13, nullptr, 10) >> 10; swap = s ? strtol(s + 9, nullptr, 10) >> 10 : 0; return true;
+}
+static std::string mem_users(size_t most) {   // the programs that hold the most memory, copies of one together: "steamwebhelper 1.2 GB (9), ..."
+    std::map<std::string, std::pair<long, int>> by; DIR *d = opendir("/proc"); if (!d) return "";
+    while (dirent *e = readdir(d)) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        FILE *f = fopen((std::string("/proc/") + e->d_name + "/status").c_str(), "re"); if (!f) continue;
+        char l[256]; std::string name; long kb = 0;   // anonymous and shared memory and what is swapped out; not RssFile, which the system takes back by itself
+        while (fgets(l, sizeof l, f)) {
+            if (!strncmp(l, "Name:", 5)) name = trim(l + 5);
+            else if (!strncmp(l, "RssAnon:", 8) || !strncmp(l, "RssShmem:", 9) || !strncmp(l, "VmSwap:", 7)) kb += strtol(strchr(l, ':') + 1, nullptr, 10);
+        }
+        fclose(f); if (kb > 0) { auto &v = by[name]; v.first += kb; v.second++; }
+    }
+    closedir(d);
+    std::vector<std::pair<std::string, std::pair<long, int>>> v(by.begin(), by.end()); std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second.first > b.second.first; });
+    std::string o; char t[64];
+    for (size_t i = 0; i < v.size() && i < most; i++) {
+        if (v[i].second.first < 50 << 10) break;
+        snprintf(t, sizeof t, " %.1f GB", v[i].second.first / 1048576.0); o += (i ? ", " : "") + v[i].first + t; if (v[i].second.second > 1) o += " (" + std::to_string(v[i].second.second) + ")"; }
+    return o;
+}
+// Programs beside a game that can hold a lot of memory and that lose nothing much by closing (a browser opens its tabs again), by their names as /proc cuts them (15 letters);
+// first the program itself, after the first nullptr the names of its helpers
+struct Prog { const char *title; const char *names[16]; int own; };   // own: how many of the names are the program itself
+static const Prog PROGS[] = {
+    {"the web browser", {"firefox", "firefox-bin", "librewolf", "chrome", "chromium", "brave", "vivaldi-bin", "msedge", "opera", "zen", "Isolated Web Co", "Web Content", "WebExtensions", "Privileged Cont", nullptr}, 10},
+    {"Discord", {"vesktop.bin", "vesktop", "Discord", "discord", "legcord", nullptr}, 5},
+    {"Spotify", {"spotify", nullptr}, 1},
+    {"the performance overlay (MangoHud)", {"mangoapp", nullptr}, 1},
+};
+// Before a game starts: "" when there is memory enough, else which programs the player can close hold a lot of it. Splatoon Raiders, log db1d337b (2026-12-23): 3.8 GB free at the
+// start with a browser and Discord open beside it: a frame rate that swapping held down, and six minutes later nothing was left
+static std::string mem_warning(long avail_mb, bool s2, const std::function<long(const char *const *)> &held_kb) {
+    if (avail_mb <= 0 || avail_mb >= (s2 ? 5500 : 3000)) return "";
+    std::string o; long sum = 0; bool overlay = false; char t[32];
+    for (auto &p : PROGS) {
+        long kb = held_kb(p.names); if (kb < 300 << 10) continue;
+        snprintf(t, sizeof t, ": %.1f GB", kb / 1048576.0); o += "    " + std::string(p.title) + t + "\n"; sum += kb; overlay |= !strcmp(p.names[0], "mangoapp");
+    }
+    if (sum < 600 << 10) return "";
+    snprintf(t, sizeof t, "%.1f GB", avail_mb / 1024.0);
+    return "Only " + std::string(t) + " of memory is free, and these hold a lot of it:\n\n" + o + "\nClose them first: with too little memory a game runs slowly, can show broken text and pictures, and may be closed after a while." +
+           (overlay ? " The performance overlay gives its memory back when the handheld is restarted." : "");
+}
+static long held_kb(const char *const *names) {
+    long sum = 0; DIR *d = opendir("/proc"); if (!d) return 0;
+    while (dirent *e = readdir(d)) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        FILE *f = fopen((std::string("/proc/") + e->d_name + "/status").c_str(), "re"); if (!f) continue;
+        char l[256]; bool ours = false;
+        while (fgets(l, sizeof l, f)) {
+            if (!strncmp(l, "Name:", 5)) { std::string n = trim(l + 5); for (auto p = names; *p; p++) if (n == *p) ours = true; if (!ours) break; }
+            else if (!strncmp(l, "RssAnon:", 8) || !strncmp(l, "RssShmem:", 9) || !strncmp(l, "VmSwap:", 7)) sum += strtol(strchr(l, ':') + 1, nullptr, 10);
+        }
+        fclose(f);
+    }
+    closedir(d); return sum;
+}
+std::string play_memory_warning(const Game &g) { long a = 0, s = 0; return mem_free(a, s) ? mem_warning(a, g.cat && g.cat->s2, held_kb) : ""; }
+static std::atomic<pid_t> g_mem_pid{-1}; static std::mutex g_mem_mu; static std::string g_mem_note;
+std::string play_memory_note() { std::lock_guard<std::mutex> l(g_mem_mu); return g_mem_note; }
+static void mem_log(const std::string &path, const std::string &line) {
+    int fd = open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC); if (fd < 0) return; std::string t = "[launcher] " + line + "\n"; if (write(fd, t.data(), t.size()) < 0) {} close(fd); }
+// The last of the memory: under 250 MB left and under 350 with the swap. A run of the same game that went well had 513 and 1274
+bool mem_gone(long avail, long swap) { return avail < 250 && avail + swap < 350; }
+// Whether the system may move the GPU's own memory out to swap (the msm driver's enable_eviction): Asterwake's notes suspect it of pictures that come back broken once memory is short
+static std::string gpu_memory_status();   // (below)
+static std::string log_env_line(const std::string &e);
+static std::string gpu_swap() { std::string v = gpu_memory_status(); return "; the GPU's memory can go to swap: " + (!v.empty() ? v : !is_file("/etc/peanuts-native/pn-gpu-memory") ? "not known, the setup for it was not done" : gpu_memory_helper_installed() ? "this driver does not say" : "not known, its helper may not be run without a password"); }
+std::string notice_path() { return P.cache + "/game-notice"; }   // PNL_NOTICE: a line written here shows over the game (runtime/src/pnl_menu.c)
+static std::string mem_start() { long a = 0, s = 0; if (!mem_free(a, s)) return ""; return "memory at the start: " + std::to_string(a) + " MiB available, " + std::to_string(s) + " MiB of swap free; the most is held by " + mem_users(8) + gpu_swap(); }
+// ---- when memory runs short in a game ----
+// First what runs beside the game gives way, so that the player's progress is not lost: the programs of PROGS are asked to close (SIGTERM, as their own Quit; never killed), then a
+// build this launcher runs is stopped, then the GPU's memory may go to swap after all, then the player is told to save. Should the last of the memory go at once, the game stands
+// still while that is done and goes on after. Only when nothing helps is it ended, before the whole system freezes. Settings › Free memory for the game (mem_rescue): off, nothing is closed
+static std::atomic<bool> g_mem_tight{false};   // no new shader builds beside the game just now
+static std::string proc_name(int pid, int *parent = nullptr) {
+    FILE *f = fopen(("/proc/" + std::to_string(pid) + "/status").c_str(), "re"); if (!f) return ""; char l[256]; std::string n;
+    while (fgets(l, sizeof l, f)) { if (!strncmp(l, "Name:", 5)) n = trim(l + 5); else if (!strncmp(l, "PPid:", 5)) { if (parent) *parent = atoi(l + 5); break; } }
+    fclose(f); return n;
+}
+static void set_oom(int pid, const char *v) { int fd = open(("/proc/" + std::to_string(pid) + "/oom_score_adj").c_str(), O_WRONLY | O_CLOEXEC); if (fd >= 0) { if (write(fd, v, strlen(v)) < 0) {} close(fd); } }
+static void each_of(const Prog &p, bool own_only, const std::function<void(int)> &f) {   // the player's processes of a program; own_only: the first of each, not those it started
+    auto has = [&](const std::string &n, int most) { for (int i = 0; i < most && p.names[i]; i++) if (n == p.names[i]) return true; return false; };
+    std::vector<int> v; DIR *d = opendir("/proc"); if (!d) return;
+    while (dirent *e = readdir(d)) {
+        int pid = atoi(e->d_name), up = 0; struct stat st; if (pid <= 1 || stat((std::string("/proc/") + e->d_name).c_str(), &st) || st.st_uid != getuid()) continue;
+        std::string n = proc_name(pid, &up); if (!has(n, own_only ? p.own : 16) || (own_only && up > 1 && has(proc_name(up), p.own))) continue;
+        v.push_back(pid);
+    }
+    closedir(d); for (int pid : v) f(pid);
+}
+static std::string close_beside() {   // asks them to close; which: "the web browser and Discord"
+    std::vector<std::string> t; if (C.get("mem_rescue", "1") != "1") return "";
+    for (auto &p : PROGS) { if (held_kb(p.names) < 200 << 10) continue; int n = 0; each_of(p, true, [&](int pid) { if (!kill(pid, SIGTERM)) n++; }); if (n) t.push_back(p.title); }
+    std::string o; for (size_t i = 0; i < t.size(); i++) o += (i ? i + 1 == t.size() ? " and " : ", " : "") + t[i]; return o;
+}
+static bool stop_build() {
+    if (C.get("mem_rescue", "1") != "1") return false; std::shared_ptr<Job> j; { std::lock_guard<std::mutex> l(g_mem_job_mu); j = g_mem_job.lock(); }
+    if (!j || !j->running || j->cancelled) return false; j->cancel(); return true;
+}
+static void notice(const std::string &t) { std::string p = notice_path(); write_file(p + ".new", t + "\n"); rename((p + ".new").c_str(), p.c_str()); }
+static void gpu_memory_give();   // (below)
+static void mem_guard(pid_t pid, const std::string &log) {
+    { std::lock_guard<std::mutex> l(g_mem_mu); g_mem_note.clear(); }
+    g_mem_pid = pid; g_mem_tight = false;
+    // should the kernel have to end a program: those beside the game first, then the game, not the desktop
+    set_oom(pid, "300"); if (C.get("mem_rescue", "1") == "1") for (auto &p : PROGS) each_of(p, false, [](int q) { set_oom(q, "1000"); });
+    std::thread([pid, log] {
+        int low = 0, tight = 0, step = 0; long a = 0, s = 0; double said = 0, next = 0, paused = -1000, warned = -1000; const char *off = getenv("PNL_MEMORY_GUARD"); const bool on = !(off && !strcmp(off, "0"));
+        auto left = [&] { return std::to_string(a) + " MiB available, " + std::to_string(s) + " MiB of swap free"; };
+        while (g_mem_pid == pid) {
+            usleep(300000); if (!mem_free(a, s)) continue; const double now = now_s();
+            if (a + s < 900 && now - said > 60) { said = now; mem_log(log, "memory is low: " + left()); }
+            if (!on || g_mem_pid != pid) continue;
+            tight = a + s < 1400 || a < 300 ? tight + 1 : 0; g_mem_tight = tight > 0;
+            if (a + s > 2200 && a > 700) step = 0;
+            if (tight >= 3 && now >= next && step < 3) {   // one thing at a time, and time for it to show
+                next = now + 6; std::string had = left();
+                if (step == 0) { step = 1; std::string who = close_beside(); if (!who.empty()) { mem_log(log, "memory is short (" + had + "): asked " + who + " to close"); notice("Memory ran low: closed " + who + " to keep the game running"); continue; } }
+                if (step == 1) { step = 2; if (stop_build()) { mem_log(log, "memory is short (" + had + "): stopped the build beside the game"); notice("Memory ran low: stopped the build to keep the game running"); continue; } }
+                if (step == 2) { step = 3; if (s > 200) { mem_log(log, "memory is short (" + had + "): the GPU's memory may go to swap from here on"); gpu_memory_give(); continue; } }
+            }
+            if (step == 3 && tight >= 3 && a + s < 900 && now >= next && now - warned > 120) { warned = now; mem_log(log, "told the player to save"); notice("Memory is almost full: save your game now"); }
+            low = mem_gone(a, s) ? low + 1 : 0;
+            if (low < 2 || g_mem_pid != pid) continue;
+            if (now - paused > 60) {   // gone all at once: the game stands still while room is made
+                paused = now; kill(-pid, SIGSTOP); std::string who = close_beside(); const bool b = stop_build();
+                if (!who.empty() || b) {
+                    mem_log(log, "the memory is nearly gone (" + left() + "): the game waits while " + (who.empty() ? "" : who + (b ? " and " : "")) + (b ? "the build" : "") + " closes");
+                    while (g_mem_pid == pid && now_s() - now < 8 && (!mem_free(a, s) || a + s < 900 || a < 350)) usleep(200000);
+                }
+                kill(-pid, SIGCONT);
+                if (!mem_gone(a, s)) { char t[16]; snprintf(t, sizeof t, "%.1f", now_s() - now); mem_log(log, std::string("the game goes on after ") + t + " s: " + left()); notice("Memory ran out for a moment: closed " + (who.empty() ? "the build" : who) + ". Save your game soon"); low = 0; continue; }
+            }
+            if (g_mem_pid != pid) continue;
+            std::string who = mem_users(6);   // read before the game ends, which is quick: a few hundred small files that are not on the disk
+            { std::lock_guard<std::mutex> l(g_mem_mu); g_mem_note = who.empty() ? "?" : who; }
+            kill(-pid, SIGKILL); kill(pid, SIGKILL);   // still this game: only play_poll, on another thread, reaps it, after which g_mem_pid is -1
+            mem_log(log, "[RED] the game was ended before the system froze: " + std::to_string(a) + " MiB of memory available, " + std::to_string(s) + " MiB of swap free; the most was held by " + who + " (PNL_MEMORY_GUARD=0: off)");
+            return;
+        }
+    }).detach();
+}
+
 int job_run(Job &j, const std::vector<std::string> &argv, const std::vector<std::string> &env, std::function<void(Job &, const std::string &)> on_line) {
     int p[2]; if (pipe2(p, O_CLOEXEC)) return -1;
     FILE *log = j.log_path.empty() ? nullptr : fopen(j.log_path.c_str(), "ab");
@@ -187,7 +346,7 @@ void Catalog::load(const std::string &path) {
     for (auto &l : split(read_file(path), '\n')) {
         if (l.empty() || l[0] == '#') continue;
         auto c = split(l, '\t'); if (c.size() < 4) continue;
-        CatalogEntry e; e.tid = c[0]; e.name = c[1]; e.companion = c[3] == "1";
+        CatalogEntry e; e.tid = c[0]; e.name = c[1]; e.companion = c[3] == "1"; e.unlisted = c.size() > 4 && trim(c[4]) == "1";
         for (auto &b : split(c[2], ',')) { size_t k = b.find('='); if (k == std::string::npos) continue; e.builds.push_back({b.substr(0, k), (uint32_t)strtoul(b.c_str() + k + 1, nullptr, 10)}); }
         by_tid[e.tid] = e;
     }
@@ -239,7 +398,7 @@ std::string Game::supported_versions() const {
 }
 
 // ---------- tools ----------
-static std::vector<std::string> tool_env() {
+std::vector<std::string> tool_env() {
     std::string path = P.bin + ":" + P.dotnet + ":" + (getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin");
     return {"PATH=" + path, "NX_IMPORTER=" + P.bin + "/nximport_cli", "NX_KEYS=" + C.get("keys"), "DOTNET_ROOT=" + P.dotnet,
             "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_gcServer=0",
@@ -247,6 +406,24 @@ static std::vector<std::string> tool_env() {
             "DM_PACKER_COMMIT=" + trim(read_file(P.engine + "/PNL_UPSTREAM_COMMIT")),
             "DM_GAMES_DIR=" + provisional_dir(),   // experimental profiles (Try it anyway), searched after the engine's dm/games   // pack.tsv's packer row (no git in the engine copy)
             "PNL_JAVA=" + dirname_of(P.bin) + "/lib/jre/bin/java", "PNL_MODPORT_JAR=" + P.share + "/modport.jar"};   // mod ports (pnl_tool.py import-mod)   // pack.tsv's packer row (no git in the engine copy)
+}
+// Game settings > Frame rate limit, for any game on either engine: the host's frame limit, in the profile's place. The later line wins
+static void fps_cap_env(const Game &g, std::vector<std::string> &env) { int r = atoi(C.game(g.tid, "fps_cap", "0").c_str()); if (r >= 20 && r <= 60) env.push_back("DM_FPS_LIMIT=" + std::to_string(r)); }
+bool fps_limit_of(const Game &g) {   // (its game.tsv's "fps_limit <rate>", as pnl_tool.py launch reads it; asked on every frame of the page, so kept)
+    static std::string tid, pack; static bool yes = false; static std::mutex mu; std::lock_guard<std::mutex> l(mu);
+    if (tid == g.tid && pack == g.pack_dir) return yes;
+    std::string t = read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"); if (t.empty()) t = read_file(g.pack_dir + "/game.tsv");
+    t = "\n" + t; size_t p = t.find("\nfps_limit\t"); tid = g.tid; pack = g.pack_dir;
+    return yes = p != std::string::npos && atoi(t.c_str() + p + 11) > 0;
+}
+// Game settings > 60 fps patch, turned on: the patch of FPSLocker's collection for this build, fetched. "ok"; "own": the game's profile has a 60 fps unlock already;
+// "none": no patch for this version; "error" (why)
+std::string fps_patch_get(const Game &g, std::string &why) {
+    if (g.pack_dir.empty()) { why = "Build the game first."; return "error"; }
+    std::string out, st; run_capture({P.python, P.engine + "/pnl_tool.py", "fps-patch", g.pack_dir, g.tid, P.data}, tool_env(), out);
+    for (auto &l : split(out, '\n')) { if (l.rfind("state=", 0) == 0) st = trim(l.substr(6)); if (l.rfind("why=", 0) == 0) why = trim(l.substr(4)); }
+    if (st.empty()) { st = "error"; why = trim(out).substr(0, 300); }
+    return st;
 }
 bool keys_ok() { std::string k = C.get("keys"); return is_file(k) && read_file(k, 1 << 16).find("header_key") != std::string::npos; }
 bool tools_ok(std::string *why) {
@@ -283,7 +460,7 @@ bool engine_ok() {
     // The launcher's helper is not part of the build engine's identity: a newer release brings a newer one without a rebuild of the games
     // and so are the files PNL_ENGINE_SYNC lists (fixes that need no rebuild of games already built, e.g. a game's patches for an update it gained)
     if (ok) {
-        std::vector<std::string> files = {"pnl_tool.py"};
+        std::vector<std::string> files = {"pnl_tool.py", "pnl_fps.py", "pnl_kits.py", "pnl_mods.py"};
         for (auto &l : split(read_file(P.engine_src + "/PNL_ENGINE_SYNC"), '\n')) { std::string f = trim(l); if (!f.empty() && f[0] != '#' && f.find("..") == std::string::npos) files.push_back(f); }
         for (auto &f : files) { std::string mine = read_file(P.engine_src + "/" + f, 16 << 20); if (!mine.empty() && read_file(P.engine + "/" + f, 16 << 20) != mine) write_file(P.engine + "/" + f, mine); }
     }
@@ -320,11 +497,12 @@ std::vector<std::string> detect_keys() {
 }
 
 // ---------- the library ----------
+std::string ui_theme() { std::string t = C.get("theme", "galaxy"); return t == "peanuts" || t == "steam" ? t : "galaxy"; }
 int ui_accent() {
     static std::string mode; static int rgb = -1;
-    std::string m = C.get("colours", "peanuts");
+    std::string m = ui_theme();
     if (m == mode) return rgb;
-    mode = m; rgb = -1;
+    mode = m; rgb = m == "galaxy" ? 0xa78bfa : -1;
     if (m == "steam") {
         std::string out; run_capture({P.python, P.engine_src + "/pnl_tool.py", "steam-accent"}, tool_env(), out);
         // The helper's stderr shares the pipe: started from Steam, its LD_PRELOAD (the overlay) makes ld.so print errors before the colour, so read the last line
@@ -340,6 +518,19 @@ std::string builds_root() { std::string b = C.get("builds_dir"); return b.empty(
 std::string aw_host(const std::string &tid) {
     std::string own = P.cherry_bin + "/nxhost_" + tid, gen = P.cherry_bin + "/nxhost_generic";
     return is_file(own) ? own : is_file(gen) ? gen : "";
+}
+// The render sizes a game's Asterwake profile names (game.tsv graphics_scale rows: <size> <scale> <console|handheld>), as its Android launcher's Game resolution offers them.
+// One size for each scale and mode, the largest: a smaller one needs a size gate that only its Android host has
+std::vector<AwRes> aw_resolutions(const std::string &tid) {
+    std::vector<AwRes> v; if (basename_of(aw_host(tid)) == "nxhost_generic") return v;
+    for (auto &l : split(read_file(P.cherry_src + "/dm/games/" + tid + "/game.tsv"), '\n')) {
+        auto c = split(l, '\t'); if (c.size() < 4 || c[0] != "graphics_scale") continue;
+        unsigned w = 0, h = 0; int sc = atoi(c[2].c_str()); bool hh = trim(c[3]) == "handheld";
+        if (sscanf(c[1].c_str(), "%ux%u", &w, &h) != 2 || !w || !h || sc < 0 || sc > 2) continue;
+        bool dup = false; for (auto &r : v) if (r.scale == sc && r.handheld == hh) { dup = true; if (w > r.w) { r.w = w; r.size = trim(c[1]); } }
+        if (!dup) v.push_back({trim(c[1]), w, sc, hh});
+    }
+    return v;
 }
 static bool aw_generic(const std::string &tid) { return basename_of(aw_host(tid)) == "nxhost_generic"; }
 // Played with Asterwake: a Switch 2 game always, any other game when its Game settings' engine is Asterwake
@@ -398,7 +589,7 @@ static std::map<std::string, std::vector<ProbeLine>> load_probe_cache() {
 static std::string cache_key(const std::string &p) { struct stat st; if (stat(p.c_str(), &st)) return p; return p + "|" + std::to_string(st.st_size) + "|" + std::to_string(st.st_mtime); }
 
 void refresh_build(Game &g) {
-    g.build_dir = builds_root() + "/" + g.tid;
+    g.build_dir = build_root_of(g.tid) + "/" + g.tid; g.new_dlc = 0;
     g.pack_dir.clear(); g.nup.clear(); g.direct_manifest.clear(); g.built_version.clear();
     std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
     std::string tsv = read_file(pack + "/pack.tsv");
@@ -429,8 +620,8 @@ void refresh_build(Game &g) {
     else if (g.pack_dir.empty()) g.state = GameState::NeedsBuild;
     else {
         std::string stamp = trim(read_file(g.build_dir + "/.pnl-built"));   // "<engine version> <game version>"
-        std::string mk = code_mods_key(g.tid);
-        bool same = stamp == P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk);
+        std::string mk = code_mods_key(g.tid), kit = kit_in_use(g.tid);
+        bool same = stamp == P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk) + (kit.empty() ? "" : " kit:" + kit);
         g.state = same ? GameState::Ready : GameState::NeedsRebuild;
     }
     if (aw_mode(g)) {   // Asterwake's build of a Switch 1 game: its own pack (aw_dir), made from the game's .nup (the Peanuts build's, or one imported for it)
@@ -439,6 +630,7 @@ void refresh_build(Game &g) {
         g.built_version.clear(); for (auto &l : split(read_file(pack + "/pack.tsv"), '\n')) { auto c = split(l, '\t'); if (c.size() >= 2 && c[0] == "version") g.built_version = c[1]; }
         g.state = g.pack_dir.empty() ? GameState::NeedsBuild : stamp == aw_stamp(g) ? GameState::Ready : GameState::NeedsRebuild;
     }
+    dlc_count(g);
     std::string icon = P.cache + "/icons/" + g.tid + ".png";
     g.icon_path = is_file(icon) ? icon : "";
 }
@@ -457,6 +649,8 @@ void Library::rescan() {
             std::set<std::string> have; for (auto &f : files) have.insert(f.first);
             for (auto &f : more) if (!have.count(f.first)) { files.push_back(f); extra.insert(f.first); }
         }
+        for (auto &r : build_roots()) if (r != builds_root())   // the builds moved to a place inside the games folder are not game files
+            files.erase(std::remove_if(files.begin(), files.end(), [&](auto &f) { return f.first.rfind(r + "/0", 0) == 0 && f.first.size() > r.size() + 17 && f.first[r.size() + 17] == '/'; }), files.end());
         std::sort(files.begin(), files.end());
         scan_total = (int)files.size(); scan_done = 0;
         auto cache = load_probe_cache(); std::map<std::string, std::vector<ProbeLine>> found;
@@ -504,14 +698,15 @@ void Library::rescan() {
             if (!extra.count(f.first)) g.in_games_dir = true;
             if (pl.kind == "base") { g.base = f.first; if (!pl.name.empty()) g.name = pl.name; }
             else if (pl.kind == "update") { GameFile u; u.path = f.first; u.version = pl.version; u.kind = "update"; u.size = f.second; g.updates.push_back(u); if (g.name.empty() && !pl.name.empty()) g.name = pl.name; }
-            else if (pl.kind == "dlc") g.dlcs.push_back(f.first);
+            else if (pl.kind == "dlc") { if (std::find(g.dlcs.begin(), g.dlcs.end(), f.first) == g.dlcs.end()) g.dlcs.push_back(f.first); GameFile d; d.path = f.first; d.title = pl.title; for (auto &c : d.title) c = (char)toupper((unsigned char)c); d.version = pl.version; d.kind = "dlc"; d.size = f.second; g.dlc_files.push_back(d); }
             else if (pl.kind == "nup") { if (g.base.empty() || !g.is_nup) { g.base = f.first; g.is_nup = true; g.version = pl.version; } if (g.name.empty()) g.name = pl.name; }
             else if (pl.kind == "dump") { g.base = f.first.substr(0, f.first.size() - 1); g.is_nup = true; g.is_dump = true; g.version = pl.version; if (g.name.empty()) g.name = pl.name; }
         }
+        // files that could not be read, beside the game their names say they belong to
+        for (auto &f : files) if (found[f.first].empty()) { auto it = by.find(app_of_title(title_in_name(f.first))); if (it != by.end()) it->second.broken.push_back(f.first); }
         // Installed packages survive removal of the original dump. Only read the
         // package named by a completed build, never loose files in a work tree.
-        const std::string root = builds_root();
-        if (DIR *d = opendir(root.c_str())) {
+        for (const std::string &root : build_roots()) if (DIR *d = opendir(root.c_str())) {
             while (auto *entry = readdir(d)) {
                 std::string id = entry->d_name;
                 if (id.size() != 16 || id.find_first_not_of("0123456789ABCDEF") != std::string::npos) continue;
@@ -615,9 +810,14 @@ static std::string live_lib_dir(const std::string &tid) { return P.data + "/live
 std::shared_ptr<Job> build_job(const Game &g0, bool force) {
     Game g = g0;
     std::string log = P.logs + "/build-" + g.tid + "-" + now_stamp() + ".log";
-    bool experimental = !g.cat || g.cat->provisional;   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
+    bool experimental = (!g.cat || g.cat->provisional) && !is_file(P.engine + "/dm/games/" + g.tid + "/game.tsv") && !is_file(P.engine_src + "/dm/games/" + g.tid + "/game.tsv") && kit_in_use(g.tid).empty();   // Try it anyway: no profile yet, or an experimental one (its shader split made again while it is empty)
+    if (force && !aw_mode(g)) {   // only the build kit is another one: the game's files are imported already
+        std::string st = trim(read_file(g.build_dir + "/.pnl-built")), mk = code_mods_key(g.tid); if (size_t k = st.find(" kit:"); k != std::string::npos) st.resize(k);
+        if (st == P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk)) force = false;
+    }
+    const bool drop_old = C.on("drop_old_nups", true);
     return start_job((experimental ? "Trying " : "Building ") + g.name, log, {
-        [g, force, experimental](Job &j) {
+        [g, force, experimental, drop_old](Job &j) {
             if (aw_mode(g)) {   // Asterwake's packer (scripts/pack_android.py, as its Linux linux-pack.sh runs it) from the game's .nup or dump folder
                 bool s2 = g.cat && g.cat->s2;
                 std::string why;
@@ -754,10 +954,16 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
                 if (surveyed) write_file(dstamp, std::to_string(ndump) + "\n");   // the saved shaders this build read
                 if (own_tables && is_file(pdir + "/shader_map.tsv")) { mkdirs(tabs); for (auto *t : TABLES) if (is_file(pdir + "/" + t)) write_file(tabs + "/" + t, read_file(pdir + "/" + t, 1u << 30)); }
                 write_file(d + "/.pnl-built", aw_stamp(g) + "\n");
+                // A Switch 2 game built for the shared host before this release had its own program (Splatoon Raiders): that build, in asterwake/, is not played any more
+                if (std::string old = d + "/asterwake"; s2 && is_file(old + "/.aw-src") && !is_file(old + "/game.nup") && src.rfind(old + "/", 0) != 0) {
+                    run_capture({"rm", "-rf", old}, {}, ro); j.add_line("Removed the earlier build made for Asterwake's shared program"); }
                 j.set_phase("Ready to play"); j.progress = 1.f;
                 return 0;
             }
             if (!engine_ok()) { j.add_line("[RED] the build engine is not ready: restart Peanuts Native"); return 1; }
+            const std::string kit = kit_in_use(g.tid);
+            if (std::string kw = kit_place(g.tid); !kw.empty()) { j.add_line("[RED] " + kw); return 1; }
+            if (!kit.empty()) j.add_line("Build kit " + kit + " (peanuts-kits, downloaded)");
             mkdirs(g.build_dir);
             if (experimental) j.add_line("Experimental: Peanuts Native has no profile for this game, so one is guessed from its files on this handheld. It may not start or may not draw right: send the build log and the game's log.");
             std::vector<std::string> argv = {P.python, P.engine + "/peanuts/scripts/peanuts_build.py"};
@@ -896,10 +1102,18 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
             std::string pack = g.build_dir + "/" + g.tid + "-work/android-pack";
             if (!is_file(pack + "/pack.tsv")) { j.add_line("[RED] the builder finished without making " + pack + "/pack.tsv"); return 1; }
             { std::string o; run_capture({"rm", "-rf", live_lib_dir(g.tid)}, {}, o); }   // the shaders made while playing: the new library is made again (an experimental profile's takes them in)
-            { std::string mk = code_mods_key(g.tid); write_file(g.build_dir + "/.pnl-built", P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk) + "\n"); }
+            { std::string mk = code_mods_key(g.tid); write_file(g.build_dir + "/.pnl-built", P.engine_version + " " + std::to_string(g.version) + (mk.empty() ? "" : " " + mk) + (kit.empty() ? "" : " kit:" + kit) + "\n"); }
             // the title's icon the builder writes beside the .nup
             std::string icon = P.cache + "/icons/" + g.tid + ".png";
             if (!is_file(icon)) { std::string o; run_capture({"sh", "-c", "for f in \"$1\"/*.png; do [ -f \"$f\" ] && cp \"$f\" \"$2\" && break; done", "sh", g.build_dir, icon}, {}, o); }
+            if (drop_old) {   // the game files of older builds (another update's, a cut-off import's), now that this one is whole
+                refresh_build(t); std::vector<std::string> used = {g.base, trim(read_file(g.build_dir + "/asterwake/.aw-src"))}, gone;
+                for (auto &u : g.updates) used.push_back(u.path); for (auto &d : g.dlcs) used.push_back(d);
+                if (uint64_t n = t.nup.empty() ? 0 : storage_drop_old_nups(g.build_dir, g.tid, t.nup, used, gone); !gone.empty()) {
+                    for (auto &f : gone) j.add_line("Deleted the old game file " + f);
+                    j.add_line(human_size(n) + " free again");
+                }
+            }
             j.set_phase("Ready to play"); j.progress = 1.f;
             return 0;
         }});
@@ -907,7 +1121,15 @@ std::shared_ptr<Job> build_job(const Game &g0, bool force) {
 
 // ---------- clocks ----------
 static const char *CLOCKS_HELPER = "/etc/peanuts-native/pn-clocks";
-bool clocks_helper_installed() { return is_file(CLOCKS_HELPER) && is_file("/etc/sudoers.d/peanuts-native-clocks"); }
+// Whether a helper is there and may be run without a password: asked of the helper itself. (Its rule in /etc/sudoers.d cannot be looked for: on Fedora's kin, ArmadaOS too, only
+// root may look into that folder, so both helpers always counted as missing.) A yes stays; a no is asked again after 5 seconds, as the pages ask on every frame
+static bool helper_ok(const char *helper, std::atomic<int> &known, std::atomic<double> &at) {
+    if (known == 1) return true; if (!is_file(helper)) return false; const double now = now_s(); if (known == 2 && now - at < 5) return false;
+    std::string out; const bool ok = run_capture({"sudo", "-n", helper, "status"}, {}, out) == 0; at = now; known = ok ? 1 : 2; return ok;
+}
+static std::atomic<int> g_clocks_known{0}, g_gpumem_known{0}; static std::atomic<double> g_clocks_at{0}, g_gpumem_at{0};
+void helpers_ask_again() { g_clocks_known = 0; g_gpumem_known = 0; }
+bool clocks_helper_installed() { return helper_ok(CLOCKS_HELPER, g_clocks_known, g_clocks_at); }
 std::string clocks_installer_path() {
     std::string src = read_file(P.share + "/install-max-clocks.sh");
     std::string dst = P.data + "/install-max-clocks.sh";
@@ -917,6 +1139,18 @@ void clocks(bool on) {
     if (!clocks_helper_installed()) return;
     std::string out; run_capture({"sudo", "-n", CLOCKS_HELPER, on ? "on" : "off"}, {}, out);
 }
+
+// The GPU's memory kept in RAM while a game runs, not moved out to swap: Xenoverse 2's models burst for good in long runs, with stalls in the driver; the first long run without it moved was clean (not proven yet)
+static const char *GPU_HELPER = "/etc/peanuts-native/pn-gpu-memory";
+bool gpu_memory_helper_installed() { return helper_ok(GPU_HELPER, g_gpumem_known, g_gpumem_at); }
+bool gpu_memory_unset() { return C.get("gpu_keep", "1") == "1" && is_dir("/sys/module/msm") && !gpu_memory_helper_installed(); }
+static std::string gpu_memory(const char *what) { std::string out; if (gpu_memory_helper_installed()) run_capture({"sudo", "-n", GPU_HELPER, what}, {}, out); return trim(out); }
+static std::string gpu_memory_status() {
+    std::string v = trim(read_file("/sys/module/msm/parameters/enable_eviction")); if (!v.empty()) return v;   // (root's alone on ArmadaOS: the helper reads it)
+    v = gpu_memory("status"); return !v.empty() && (v.back() == 'Y' || v.back() == 'N') ? v.substr(v.size() - 1) : "";
+}
+static void gpu_memory_give() { std::thread([] { gpu_memory("free"); }).detach(); }
+static void gpu_memory_hold() { if (C.get("gpu_keep", "1") == "1") gpu_memory("hold"); }
 
 // ---------- play ----------
 // The frame rate cap (as the Android app's Game settings › Frame rate cap and its in-game panel): one file a game, <data>/fps/<title id>, holding the stored cap
@@ -953,6 +1187,11 @@ std::string guest_uncached_default(const std::string &tid) {
 }
 
 // Games whose own Unreal allocator the build keeps (scripts/patch_upstream.py, patch_nso.py PNL_UE_OWN_MALLOC): part of the build's stamp, so a game built before asks for a build
+bool pso_async_on(const std::string &tid) {
+    if (!C.kv.count(tid + ".pso_async")) { std::string v = best_fix(tid, "pso_async"); if (!v.empty()) return v == "1"; }   // a game that draws wrong with them (data/best.tsv)
+    if (tid == "0100C9C00E25C000" && !C.kv.count(tid + ".pso_async")) return false;   // see play_start
+    return C.game(tid, "pso_async", "1") == "1";
+}
 static bool ue_own_malloc(const std::string &tid) { return tid == "0100606026F12000"; }
 std::string latest_capture(const std::string &tid) {
     std::string dir = P.data + "/captures", best; time_t bt = 0;
@@ -961,7 +1200,6 @@ std::string latest_capture(const std::string &tid) {
         struct stat st; std::string f = dir + "/" + n; if (stat(f.c_str(), &st) == 0 && st.st_mtime >= bt) { bt = st.st_mtime; best = f; } } closedir(d); }
     return best;
 }
-static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs);   // (below)
 // Asterwake's run-time shader layer while the game runs (the Linux side of its Android LayerService): every 3 s the requests in <layer>/req; when there are ones
 // not built and none came in the last check, shader_layer.py builds them (at the lowest priority, two workers) into the layer the host maps once a second. A run
 // builds a batch: it runs again until every request is settled, or a run settles no more than the last. One worker at a time; it ends with the game
@@ -979,7 +1217,7 @@ static void aw_layer_start(pid_t pid, const Game &g) {
         size_t last = (size_t)-1, ran_at = (size_t)-1; long todo_last = -1; bool more = false;
         while (kill(pid, 0) == 0) {
             size_t n = shader_files(root + "/req", ".ctl");
-            if (n && n == last && (n != ran_at || more)) {
+            if (n && n == last && (n != ran_at || more) && !g_mem_tight) {
                 std::string out; auto t0 = std::chrono::steady_clock::now();
                 int rc = run_capture(argv, env, out);
                 long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -995,6 +1233,106 @@ static void aw_layer_start(pid_t pid, const Game &g) {
     }).detach();
 }
 // A Switch 2 game: Cherry Native's engine for it (P.cherry_bin/nxhost_<title id>), started in its pack folder with the paths its Linux README names
+// ---------- players (core.hpp) ----------
+static std::string g_player_forced; static bool g_player_is_forced = false;
+std::vector<Player> players() {
+    std::vector<Player> r = {{"", "", 0, ""}};
+    for (auto &l : split(read_file(P.data + "/profiles.tsv"), '\n')) {
+        auto f = split(l, '\t'); if (f.size() < 2) continue;   // id, name, colour, picture
+        std::string pic = f.size() > 3 && f[3].find('/') == std::string::npos && f[3][0] != '.' ? f[3] : "";
+        std::string id = f[0], name = player_clean(f[1]); int col = f.size() > 2 ? (atoi(f[2].c_str()) % PLAYERS_MAX + PLAYERS_MAX) % PLAYERS_MAX : (int)r.size() % PLAYERS_MAX;
+        if (id.empty()) { r[0].name = name; r[0].colour = f.size() > 2 ? col : 0; r[0].picture = pic; continue; }
+        if (id.find('/') != std::string::npos || id[0] == '.' || name.empty()) continue;
+        bool dup = false; for (auto &p : r) dup |= p.id == id;
+        if (!dup && (int)r.size() < PLAYERS_MAX) r.push_back({id, name, col, pic});
+    }
+    return r;
+}
+static bool players_write(const std::vector<Player> &v) {
+    std::string s; for (auto &p : v) s += p.id + "\t" + p.name + "\t" + std::to_string(p.colour) + "\t" + p.picture + "\n";
+    std::string f = P.data + "/profiles.tsv";   // whole or not at all: a cut list would hide someone's saves
+    return write_file(f + ".new", s) && read_file(f + ".new") == s && rename((f + ".new").c_str(), f.c_str()) == 0;
+}
+Player player_now() {
+    auto v = players(); std::string id = g_player_is_forced ? g_player_forced : C.get("player", "");
+    for (auto &p : v) if (p.id == id) return p;
+    return v[0];
+}
+bool player_pick(const std::string &id) { for (auto &p : players()) if (p.id == id) { if (C.get("player", "") != id) C.set("player", id); return true; } return false; }
+bool player_force(const std::string &name) {
+    auto v = players();
+    for (auto &p : v) if (lower(p.label()) == lower(trim(name))) { g_player_forced = p.id; g_player_is_forced = true; return true; }
+    for (auto &p : v) if (!p.id.empty() && p.id == name) { g_player_forced = p.id; g_player_is_forced = true; return true; }
+    return false;
+}
+std::string player_clean(const std::string &name) {
+    std::string s; for (char c : name) s += (unsigned char)c < 32 || c == 127 ? ' ' : c;
+    s = trim(s);
+    if (s.size() > 32) { size_t n = 32; while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--; s = trim(s.substr(0, n)); }   // cut between characters
+    return s;
+}
+static bool player_name_ok(const std::vector<Player> &v, const std::string &id, const std::string &name, std::string &why) {
+    if (name.empty()) { why = "Give the player a name."; return false; }
+    for (auto &p : v) if (p.id != id && lower(p.label()) == lower(name)) { why = "There is already a player called " + p.label() + "."; return false; }
+    return true;
+}
+int player_free_colour() {
+    auto v = players();
+    for (int c = 0; c < PLAYERS_MAX; c++) { bool used = false; for (auto &p : v) used |= p.colour == c; if (!used) return c; }
+    return 0;
+}
+bool player_add(const std::string &name, std::string &why, int colour) {
+    auto v = players(); std::string n = player_clean(name);
+    if ((int)v.size() >= PLAYERS_MAX) { why = "There can be " + std::to_string(PLAYERS_MAX) + " players, as on a Switch."; return false; }
+    if (!player_name_ok(v, "\n", n, why)) return false;
+    std::string base; for (char c : lower(n)) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) base += c; else if (!base.empty() && base.back() != '-') base += '-';
+    while (!base.empty() && base.back() == '-') base.pop_back();
+    if (base.empty() || base == "removed" || base == "pictures" || base == "image") base = "player";
+    std::string id = base;   // a folder nobody has, whatever is in there already
+    auto taken = [&](const std::string &x) { for (auto &p : v) if (p.id == x) return true; return is_dir(P.data + "/profiles/" + x); };
+    for (int i = 2; taken(id); i++) id = base + "-" + std::to_string(i);
+    v.push_back({id, n, colour < 0 ? player_free_colour() : colour % PLAYERS_MAX, ""});
+    if (!mkdirs(P.data + "/profiles/" + id + "/saves") || !players_write(v)) { why = "The player could not be written to " + P.data + "."; return false; }
+    return true;
+}
+bool player_edit(const std::string &id, const std::string &name, int colour, std::string &why) {
+    auto v = players(); std::string n = player_clean(name);
+    if (!player_name_ok(v, id, n, why)) return false;
+    for (auto &p : v) if (p.id == id) { p.name = n; p.colour = colour % PLAYERS_MAX; }
+    if (!players_write(v)) { why = "The change could not be written to " + P.data + "."; return false; }
+    return true;
+}
+bool player_picture(const std::string &id, const std::string &file) {
+    auto v = players(); std::string old; bool any = false;
+    for (auto &p : v) if (p.id == id) { old = p.picture; p.picture = file; any = true; }
+    if (!any || !players_write(v)) return false;
+    if (old != file) picture_drop(old);
+    return true;
+}
+bool player_remove(const std::string &id, std::string &kept) {
+    if (id.empty()) return false;
+    auto v = players(), w = v; w.erase(std::remove_if(w.begin(), w.end(), [&](const Player &p) { return p.id == id; }), w.end());
+    if (w.size() == v.size()) return false;
+    std::string from = P.data + "/profiles/" + id; kept = P.data + "/profiles/removed/" + id + "-" + now_stamp();
+    if (is_dir(from)) { mkdirs(P.data + "/profiles/removed"); if (rename(from.c_str(), kept.c_str())) return false; } else kept.clear();
+    if (!players_write(w)) { if (!kept.empty()) rename(kept.c_str(), from.c_str()); return false; }
+    for (auto &p : v) if (p.id == id) picture_drop(p.picture);
+    if (C.get("player", "") == id) C.set("player", "");
+    return true;
+}
+std::string player_data() { Player p = player_now(); if (p.id.empty()) return P.data; std::string d = P.data + "/profiles/" + p.id; mkdirs(d + "/saves"); return d; }
+bool player_ask() { return !g_player_is_forced && C.get("player_ask", "1") == "1" && players().size() > 1; }
+// The name games show for the player (nn::account's nickname). One user only, the host's fixed one, whoever plays: each player's save folder is a console of its own to the
+// game, so what a game keeps for the whole console (Animal Crossing's island, Mario Kart 8's common save) is each player's own too. Nobody named: "Player", as before
+static void player_env(std::vector<std::string> &env) {
+    static const char *const UID = "78626c000000000153574e4154495645";   // the host's fixed user (hle_account.c k_uid)
+    Player p = player_now();
+    if (std::string d = player_image_dir(p, UID); !d.empty()) env.push_back("DM_USER_IMAGES=" + d);
+    if (p.name.empty() && p.id.empty()) return;
+    std::string n; char b[4]; for (unsigned char c : p.name) if (isalnum(c)) n += (char)c; else { snprintf(b, sizeof b, "%%%02X", c); n += b; }
+    env.push_back(std::string("DM_USERS=") + UID + ":" + n);
+}
+
 static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &error) {
     std::string host = aw_host(g.tid);
     if (host.empty()) { error = "This release has no Asterwake engine for " + g.tid + "."; return -1; }
@@ -1011,10 +1349,11 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
         if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
     }
     if (rc) { error = "The game could not be prepared (" + std::to_string(rc) + "): " + trim(out); return -1; }
-    std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
+    std::string save = player_data() + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp", hm = P.data + "/s2-home";
     mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp); mkdirs(hm);
     env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "HOME=" + hm,
                            "DM_BUILD_COMMIT=peanuts-native-linux " + P.version + " asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12)});
+    player_env(env);
     std::string fw = P.data + "/firmware/fonts";
     if (is_file(fw + "/standard.ttf")) { env.push_back("DM_SHARED_FONT=" + fw + "/standard.ttf"); if (is_file(fw + "/nintendo_ext.ttf")) env.push_back("DM_SHARED_FONT_EXT=" + fw + "/nintendo_ext.ttf"); }
     { std::string drv = C.game(g.tid, "gpu_driver", C.get("gpu_driver", "system"));
@@ -1025,12 +1364,25 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
       if (pages > 0 && psz > 0 && (double)pages * psz < 14.0 * 1073741824.0) env.push_back("DM_VK_IMG_LIMIT_MB=2300"); }
     env.push_back("DM_VK_PRUNE_MS=3");
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
-    if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
+    // Game resolution: a Switch 2 game that sizes its scenes by the console's graphics scale; its size sets the scale and the mode together (over Console mode)
+    { std::string want = C.game(g.tid, "graphics_scale", "");
+      if (!want.empty()) for (auto &r : aw_resolutions(g.tid)) if (r.size == want) {
+          env.erase(std::remove_if(env.begin(), env.end(), [](const std::string &e) { return e.rfind("DM_OPMODE=", 0) == 0; }), env.end());
+          env.push_back("DM_GRAPHICS_SCALE=" + std::to_string(r.scale)); env.push_back(std::string("DM_OPMODE=") + (r.handheld ? "0" : "1")); break; } }
+    // RAM saver: big pools in a file is this engine's default already on a handheld with 12 GB, so here it also leaves the finest level out of large textures (a quarter of
+    // their memory each) and holds the texture cache lower
+    if (C.game(g.tid, "ram_saver", "0") == "1") {
+        for (auto &e : env) if (e.rfind("DM_VK_IMG_LIMIT_MB=", 0) == 0) e = "DM_VK_IMG_LIMIT_MB=1600";
+        env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); env.push_back("DM_VK_TEX_SOFT=1"); }
     { std::string l = C.game(g.tid, "language", ""); if (l.empty()) l = system_lang_code(); if (!l.empty()) env.push_back("DM_LANG=" + l); }
     // The bottom screen: the same companion package Peanuts uses (Game settings › Companion package; converted Android modules run on libpnl_bionic.so, which
     // LD_LIBRARY_PATH below finds), put in place as for Peanuts and shown by Asterwake on the Thor's lower panel (linux/host/companion_panel.c: Gamescope's lease)
     { bool on = C.game(g.tid, "bottom_screen", "1") == "1"; std::string why;
-      if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); }
+      if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); 
+          if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }   // (the stats page when it does not load)
+      else if (on && own_companion(g.tid)) {   // the port's own page (ci/aw/pnl_starfox.c); the stats page should it not start
+          mkdirs(P.data + "/companion-data"); env.push_back("PNL_COMPANION=starfox"); env.push_back("PNL_STARFOX_SAVE=" + P.data + "/companion-data/starfox.txt"); env.push_back("NX_COMPANION_PANEL=auto");
+          if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }
       else if (on && C.get("bottom_stats", "1") == "1") { env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("NX_COMPANION_PANEL=auto"); }   // no companion: the stats page there, as on Peanuts (ci/aw/pnl_aw_stats.c)
       else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
     // Shaders while it plays: the run-time layer (aw_layer_start builds what the host asks for), and the shaders it lacked saved for the next build (aw_dump_dir)
@@ -1043,18 +1395,24 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     // the in-game menu (ci/aw/pnl_aw_menu.c): its title, its A / B by the layout, its highlight colour, as peanuts-run gets them
     env.push_back("PNL_TITLE=" + g.name); env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
     if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
+    env.push_back("PNL_THEME=" + ui_theme()); unlink(notice_path().c_str()); env.push_back("PNL_NOTICE=" + notice_path());
+    fps_cap_env(g, env);
+    shelf_play_env(g, env);   // power, screenshots, the button map, cheats
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     log_path = P.logs + "/" + g.tid + "-" + now_stamp() + ".log";
-    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);   // append: mem_guard writes to it too
     if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
     std::string head = "Peanuts Native " + P.version + " (Switch 2: Asterwake " + trim(read_file(P.cherry_src + "/CHERRY_COMMIT")).substr(0, 12) + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
-    for (auto &e : env) head += "  " + e + "\n";
+    for (auto &e : env) head += "  " + log_env_line(e) + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
-    if (C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    gpu_memory_hold(); if (power_of(g.tid) == "full") clocks(true);
     std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
+    { std::string m = mem_start() + "\n"; if (write(fd, m.data(), m.size()) < 0) {} }
     pid_t pid = spawn({"sh", "-c", "cd \"$1\" && exec \"$2\" \"$1\"", "sh", g.pack_dir, host}, e2, fd, true);
     close(fd);
-    if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); return -1; }
+    if (pid < 0) { error = "The Switch 2 engine did not start."; clocks(false); gpu_memory("free"); return -1; }
+    mem_guard(pid, log_path);
+    shelf_play_begin(g);
     aw_layer_start(pid, g);
     return pid;
 }
@@ -1080,7 +1438,7 @@ static void live_shaders_start(pid_t pid, const Game &g, const std::string &dump
             if (DIR *d = opendir(dump.c_str())) { while (dirent *e = readdir(d)) { std::string n = e->d_name;
                 if (n.size() > 5 && n.compare(n.size() - 5, 5, ".code") == 0 && is_file(dump + "/" + n.substr(0, n.size() - 5) + ".ctl")) have.insert(n); } closedir(d); }
             bool fresh = false; for (auto &n : have) if (!done.count(n)) { fresh = true; break; }
-            if (fresh && have.size() == last) {   // new shaders, and none came since the last check: the game is past the place that wanted them
+            if (fresh && have.size() == last && !g_mem_tight) {   // new shaders, and none came since the last check: the game is past the place that wanted them
                 std::string out; auto t0 = std::chrono::steady_clock::now();
                 int rc = run_capture({"nice", "-n", "19", P.python, P.engine + "/pnl_tool.py", "live-shaders", dump, lib, live}, env, out);
                 long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1094,19 +1452,29 @@ static void live_shaders_start(pid_t pid, const Game &g, const std::string &dump
         g_live_busy = false;
     }).detach();
 }
+// A start line as the log shows it: logs get shared, so an online room's code, its key, the host's internet address and the Rustendo player stay out
+static std::string log_env_line(const std::string &e) {
+    for (const char *k : {"DM_COOP_ROOM=", "PNL_ONLINE_CODE=", "PN_NEXTENDO_PID=", "PN_NEXTENDO_COUNTRY=", "PN_NEXTENDO_TOKEN="}) if (e.rfind(k, 0) == 0 && e.size() > strlen(k)) return std::string(k) + "(hidden)";
+    if (e.rfind("DM_COOP=join:", 0) == 0) return "DM_COOP=join:(hidden)";
+    return e;
+}
 pid_t play_start(const Game &g, std::string &log_path, std::string &error, const std::string &replay) {
     if (aw_mode(g)) return play_start_s2(g, log_path, error);
     const auto &source = g.direct_manifest.empty() ? g.nup : g.direct_manifest;
     if (g.pack_dir.empty() || source.empty()) { error = "This game is not built yet."; return -1; }
+    // a build made with a downloaded kit is played with that kit's settings, also after the build engine was copied again (kits.cpp)
+    if (std::string k = kit_in_use(g.tid); !k.empty() && (trim(read_file(g.build_dir + "/.pnl-built")) + " ").find(" kit:" + k + " ") != std::string::npos) if (std::string kw = kit_place(g.tid); !kw.empty()) fprintf(stderr, "[launcher] %s: %s\n", g.tid.c_str(), kw.c_str());
     std::string out;
     // the frame rate: the game's stored cap (Game settings or the in-game menu), and the screen's refresh rate (caps above 60, display-paced games)
     mkdirs(P.data + "/fps");
-    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, source, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tool_env(), out);
+    std::vector<std::string> tenv = tool_env();
+    if (C.game(g.tid, "fps_patch", "0") == "1" && C.game(g.tid, "profile_fps", "1") == "1") tenv.push_back("PNL_FPS_PATCH=1");
+    int rc = run_capture({P.python, P.engine + "/pnl_tool.py", "launch", g.pack_dir, source, P.data, "--fps", fps_choice(g.tid), "--hz", std::to_string(g_display_hz)}, tenv, out);
     std::vector<std::string> env; std::string save_id = g.tid;
     // Game settings › Profile frame rate off: none of the frame rate lines pnl_tool.py makes from the profile (profile_env), the game's own rate as before
     const bool pfps = C.game(g.tid, "profile_fps", "1") == "1";
     static const char *const FPS_KEYS[] = {"DM_FPS_TARGET=", "DM_FPS_LIMIT=", "DM_FPSLOCKER", "DM_PRESENT_INTERVAL=", "DM_PRESENT_HZ=", "DM_VSYNC_HZ=",
-                                           "DM_FPS_DECOUPLE=", "DM_FPS_ELAPSED_STEP=", "DM_MAIN_HANDOFF_NOTIFY="};
+                                           "DM_FPS_DECOUPLE=", "DM_FPS_ELAPSED_STEP=", "DM_MAIN_HANDOFF_NOTIFY=", "PNL_FPS_LIST=", "PNL_FPS_CHOICES="};
     for (auto &l : split(out, '\n')) {
         if (l.rfind("error: ", 0) == 0) { error = l.substr(7); return -1; }
         if (!pfps) { bool f = false; for (auto *k : FPS_KEYS) if (l.rfind(k, 0) == 0) f = true; if (f) continue; }
@@ -1114,16 +1482,23 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         if (l.find('=') != std::string::npos && (l.rfind("DM_", 0) == 0 || l.rfind("PNL_", 0) == 0)) env.push_back(l);
     }
     if (rc) { error = "The game could not be prepared (" + std::to_string(rc) + "): " + trim(out); return -1; }
-    std::string save = P.data + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp";
+    // off: said to the host too, which takes the profile's own rows where no line says otherwise (The Witcher 3 stayed at 60)
+    if (!pfps) { env.push_back("DM_PRESENT_INTERVAL=game"); env.push_back("DM_FPS_LIMIT=0"); }
+    // Frame rate limit: not for a game on the frame limit list, whose Frame rate cap (above, --fps) is the same limiter with its FPSLocker rows and Game owned
+    if (!pfps || fps_caps(g.tid).list != "limit") fps_cap_env(g, env);
+    std::string save = player_data() + "/saves/" + save_id, temp = P.data + "/temp/" + g.tid, root = P.data + "/root", tmp = P.cache + "/tmp";
     mkdirs(save); mkdirs(temp); mkdirs(root); mkdirs(tmp);
     env.insert(env.end(), {"DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "TMPDIR=" + tmp, "DM_FONT_DIR=" + P.data + "/fonts",
                            "DM_BUILD_COMMIT=peanuts-native-linux " + P.version, "PNL_TITLE=" + g.name});
+    player_env(env);
     // mods: the romfs folders of the mods that are on, first one wins (the host's DM_ROMFS_OVERLAY; the companion reads the same files)
     { std::string ov; for (auto &m : mods_of(g.tid)) if (m.enabled && m.romfs && m.dir.find(':') == std::string::npos) ov += (ov.empty() ? "" : ":") + m.dir + "/romfs";
       if (!ov.empty()) env.push_back("DM_ROMFS_OVERLAY=" + ov); }
     // the bottom screen: the game's companion package in place, or off
-    if (C.game(g.tid, "bottom_screen", "1") == "1" && companion_install(g)) env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
-    else {
+    if (C.game(g.tid, "bottom_screen", "1") == "1" && companion_install(g)) {
+        env.push_back("PNL_BOTTOM_LOG=" + P.logs + "/" + g.tid + "-bottom.log");
+        if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1");   // a companion that does not load: the stats page in its place, not an empty screen
+    } else {
         env.push_back("PN_COMPANION=off");
         // no companion: the stats page there instead (Settings > Bottom screen stats; the game's own Bottom screen switch off leaves the screen alone)
         if (C.game(g.tid, "bottom_screen", "1") == "1" && C.get("bottom_stats", "1") == "1") {
@@ -1163,7 +1538,21 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // wrote over memory that game had moved on to using (its shader code changed under it, models broke and the render thread crashed). It was off for every game
     // for a while, and three games then lost what the copies make: The Legend of Zelda: Echoes of Wisdom (letters of its glyph cache, some models), DRAGON BALL
     // Xenoverse 2 (garbled text, no character models) and Rhythm Heaven Groove (the Yum Bot game drew nothing). "DM_VK_B2T_MIRROR=0" / "=1" in a game's extra environment
-    if (!aw) env.push_back(g.tid == "0100606026F12000" ? "DM_VK_B2T_MIRROR=0" : "DM_VK_B2T_MIRROR=1");
+    // Pokémon Mystery Dungeon: Rescue Team DX the same as RESONANCE: it played clean for 12 minutes while the mirror was off (its fixes below were found then), and its
+    // textures and models broke again once the mirror was back on for every game
+    if (!aw) env.push_back(g.tid == "0100606026F12000" || g.tid == "01003D200BAA2000" ? "DM_VK_B2T_MIRROR=0" : "DM_VK_B2T_MIRROR=1");
+    // Every game: a memory pool of up to 1.25 GB is placed whole. By parts (upstream's way from 1 GB on), the parts are joined into new memory when a buffer lies across
+    // two of them, and that is what burst Xenoverse 2's models. Larger pools stay in parts: whole, a 3.4 GB pool (Pokopia) does not fit a handheld with 12 GB
+    if (!aw) env.push_back("DM_VK_PLACE_PART_MB=1280");
+    // Every game: an acquired window image means the frame presented after it is done on the GPU, as on the Switch (scripts/patch_upstream.py PNL_ACQUIRE_STRICT). Without it
+    // Xenoverse 2 and Mystery Dungeon DX wrote over command lists still being read, and their models burst. With three window images the frame waited for is two back, done by
+    // then as a rule; with two it is the last one, which can cost a heavy 60 fps game speed: Game settings › Finish each frame first turns it off for a game
+    // (strict_default: off for the games it slowed that never burst without it)
+    if (!aw && C.game(g.tid, "acquire_strict", strict_default(g.tid)) == "1") env.push_back("PNL_ACQUIRE_STRICT=1");
+    // New Super Mario Bros. U Deluxe and Pikmin 3 Deluxe (32-bit games): what 3decker-NX's profiles recommend. Turnip tore the corners of buttons and dialogs without the
+    // first; New Super Mario Bros. U Deluxe closed on less than its full memory without the second (it does nothing where the memory is there)
+    if (g.tid == "0100EA80032EA000" || g.tid == "0100F4C009322000") env.push_back("IR3_SHADER_DEBUG=noearlypreamble");
+    if (g.tid == "0100EA80032EA000") env.push_back("DM_A32_HEAP_FIT=on");
     // FINAL FANTASY RESONANCE: the game profile recommends DM_VK_IMG_FLOAT on every driver (its lighting volumes wrote NaN on Turnip: the picture and the HUD strobed,
     // upstream issue #489). The profile's "recommend" rows are not read by this launcher, so it is set here; "DM_VK_IMG_FLOAT=0" in the game's extra environment turns it off
     if (g.tid == "0100606026F12000") env.push_back("DM_VK_IMG_FLOAT=1");
@@ -1210,7 +1599,33 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         // pool placed whole there is nothing to join (about 450 MiB more memory): 70 minutes without one. "DM_VK_PLACE_PART_MB=1024" in the extra environment: by parts
         "DM_VK_PLACE_PART_MB=0",
         // Its heap broke into pieces with large blocks on 64 KB boundaries, and a load never ended (a 98 MB block refused with 505 MB free). "DM_ALLOC_BIG_ALIGN=1": aligned
-        "DM_ALLOC_BIG_ALIGN=0"}) env.push_back(e);
+        "DM_ALLOC_BIG_ALIGN=0",
+        // They came back after 1 h 55 min (v1.3.241), a list of draw commands recorded over before the replay thread had read it: the game's thread replays it itself, at once
+        // (the same 30 fps in v1.3.188); and PNL_ACQUIRE_STRICT above
+        "DM_VK_WORKER=0"}) env.push_back(e);
+    // Game settings › Fix broken models: every remedy found so far for models that burst and scrambled textures, for a game that has no fix of its own yet: pools of up to
+    // 2 GB placed whole, shader-code pools placed at once, the replay on the game's own thread, the last frame done before the next one starts, and copies into textures not mirrored into their storage (or, in the games
+    // that lose text or models without the mirror, only repeated ones not). It costs speed and memory, so it is off by default
+    if (!aw && C.game(g.tid, "safe_gfx", "0") == "1") {
+        bool needs_mirror = g.tid == "01008CF01BAAC000" || g.tid == "010078D000F88000" || g.tid == "0100D9F01D474000" || g.tid == "010085500130A000";
+        for (const char *e : {"DM_VK_SB_GW=1", "DM_VK_WORKER=0", "PNL_ACQUIRE_STRICT=1", "DM_VK_PLACE_SHADER_POOLS=1"}) env.push_back(e);
+        if (g.tid != "010078D000F88000") env.push_back("DM_VK_PLACE_PART_MB=2048");
+        env.push_back(needs_mirror ? "PNL_B2T_REPEAT_FRAMES=60" : "DM_VK_B2T_MIRROR=0");
+    }
+    // Xenoverse 2 with its 60 fps patch reached 30 to 49 frames a second (log e9ff5424): the GPU needs 8 ms a frame, but the replay on the game's thread (6 ms) and the wait for the
+    // GPU at each acquire (6 ms) come on top of the game's own work. With the patch on, the replay runs beside the game again and only command memory it may still read is waited for
+    // (patch_upstream.py PNL_GRANT_GUARD), and the busy threads keep to the fast cores. Fix broken models, or the patch off: the careful way above
+    else if (!aw && g.tid == "010078D000F88000" && C.game(g.tid, "fps_patch", "0") == "1" && C.game(g.tid, "profile_fps", "1") == "1")
+        for (const char *e : {"DM_VK_WORKER=1", "PNL_ACQUIRE_STRICT=0", "PNL_GRANT_GUARD=1", "PNL_FAST_CORES=1", "PNL_HOTSPOTS=1"}) env.push_back(e);
+    // Luigi's Mansion 3 froze at its first loading screen with nothing in the log: when no frame comes for 4 seconds, what each of the game's threads waits for is
+    // written to the log (four times a freeze; the game goes on), and every 2 s how much of its files it has read. "DM_STALL_DUMP=0" in the extra environment: off
+    if (g.tid == "0100DCA0064A6000") env.push_back("DM_STALL_DUMP=4");
+    // Kirby's Return to Dream Land Deluxe dropped to 44-55 frames a second in stages with the GPU at 6 ms a frame: every frame waits for the game's own worker threads. They
+    // keep to the fast cores (runtime/src/pnl_cores.c), and the log says where they ran and which code took the time. "PNL_FAST_CORES=0" in the extra environment: off
+    if (!aw && g.tid == "01006B601380E000") { env.push_back("PNL_FAST_CORES=1"); env.push_back("PNL_HOTSPOTS=1"); }
+    // Its archives are unpacked straight into a texture pool, memory the CPU does not cache here (DM_VK_GUEST_UNCACHED), read back a byte at a time: 35 s of a still
+    // picture at the start. Update 1.4.0's inflate goes through ordinary memory (patch_upstream.py PNL_INFLATE). "PNL_INFLATE=0" in the extra environment: off
+    if (g.tid == "0100DCA0064A6000") env.push_back("PNL_INFLATE=79e5950ffa85acf63e28c9aec051eac2,0x1bd80,0x103cd08");
     // A build that kept Unreal's own allocator (its main's fixups table names no UE_MALLOC_VT: the constructor was not cut) gets a Switch-sized alias region, 65 GB of address space
     // (only address space: nothing is used until the game maps it), so the engine's 62 GB region, and the allocator's 38 GB inside it, are whole as on the Switch
     if (ue_own_malloc(g.tid)) {
@@ -1223,7 +1638,14 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
       std::string icd = P.share + "/turnip/" + drv + "/freedreno_icd.json";
       if (drv != "system" && is_file(icd)) { env.push_back("VK_DRIVER_FILES=" + icd); env.push_back("VK_ICD_FILENAMES=" + icd); } }
     // Per game, found on the Thor (ArmadaOS, Mesa 26.3 Turnip); a game's extra environment comes later and wins
-    env.push_back("DM_VK_PSO_ASYNC=" + std::string(C.game(g.tid, "pso_async", "1") == "1" ? "2" : "0"));
+    // Mario Golf: Super Rush draws parts of a course once, while it loads, and only reads them from then on: with the background builds 6,000 draws of a load were skipped and
+    // what they held stayed missing for the round. Its pipelines are made at once unless the game's own setting says otherwise (1.5 s in all at a load).
+    // PNL_LENT_KEEP: command memory lent to a list the game still calls stays with it (patch_upstream.py)
+    env.push_back("DM_VK_PSO_ASYNC=" + std::string(pso_async_on(g.tid) ? "2" : "0"));
+    if (!aw && g.tid == "0100C9C00E25C000") env.push_back("PNL_LENT_KEEP=1");
+    // Super Mario Maker 2 (3decker-NX's profile): its workers count on one core's threads never running at the same moment, all session long (the profile's core lock ends after
+    // 20 s otherwise), and its small command lists lie closer together than the memory it hands out for them
+    if (!aw && g.tid == "01009B90006DC000") { env.push_back("DM_CORE_LOCK_SECS=0"); env.push_back("PNL_CMD_RECLAIM=write"); }
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     if (C.game(g.tid, "ram_saver", "0") == "1") { env.push_back("DM_MEM_FILEBACK=1"); env.push_back("DM_MEM_FILEBACK_KINDS=shader,texture"); }
     // the Upscaler (as the Android app's GameUpscaler): what runs in place of a game's own neural upscaler and how a smaller picture is scaled to the screen.
@@ -1233,13 +1655,16 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
       env.push_back("DM_VK_NDSR=" + std::to_string(nd)); env.push_back("DM_VK_NDSR_SHARP=" + sh);
       env.push_back(std::string("DM_VK_FSR=") + (nd == 2 ? "1" : "0")); env.push_back("DM_VK_FSR_SHARP=" + sh);
       env.push_back(std::string("DM_VK_PRESENT_NEAREST=") + (nd == 3 ? "1" : "0")); env.push_back(std::string("DM_VK_PRESENT_SGSR=") + (nd == 4 ? "1" : "0")); }
+    // Smooth motion: ZeroFG makes frames between the game's own (off, 2, 3 or 4 times as many; also live in the in-game menu)
+    if (!aw) { std::string sm = C.game(g.tid, "smooth", "off"); bool on = sm == "2" || sm == "3" || sm == "4"; env.push_back("DM_FG_BACKEND=zerofg"); env.push_back(std::string("DM_LSFG=") + (on ? "1" : "0")); env.push_back("DM_LSFG_MULT=" + (on ? sm : std::string("2"))); }
     // the player's Miis (Settings › Miis): the games list them as the console's own
     if (is_file(mii_database_path())) env.push_back("DM_MII_DB=" + mii_database_path());
     // amiibo (the game's settings): Peanuts' stand takes the game's nfc and nfp; the in-game menu places one of the player's own
     if (amiibo_on(g.tid)) { env.push_back("PN_AMIIBO=1"); env.push_back("PNL_AMIIBO_DIR=" + amiibo_dir()); env.push_back("PNL_AMIIBO_DB=" + P.share + "/amiibo_db.tsv"); }
     env.push_back("PNL_BOTTOM_VIDEO=" + C.get("bottom_video", "wayland"));   // the bottom screen window: X11 or Wayland (Settings)
     env.push_back("PNL_LAYOUT=" + C.game(g.tid, "layout", "switch"));
-    if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }   // the in-game menu's highlight (Settings › Colours)
+    if (int a = ui_accent(); a >= 0) { char t[24]; snprintf(t, sizeof t, "PNL_ACCENT=%06x", a); env.push_back(t); }
+    env.push_back("PNL_THEME=" + ui_theme()); unlink(notice_path().c_str()); env.push_back("PNL_NOTICE=" + notice_path());   // the in-game menu's highlight (Settings › Theme)
     env.push_back("PNL_DISPLAY=" + C.game(g.tid, "display", "0"));
     env.push_back("PNL_WINDOWED=" + C.game(g.tid, "windowed", "0"));
     { std::string l = C.game(g.tid, "language", ""); if (l == "system" || l == "default") l = "";   // values this fork's 1.3.x launcher stored
@@ -1265,12 +1690,20 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // Peanuts Local (Game settings › Local play): the start lines upstream's app writes (android dev.peanuts.local.ArmedStart.lines). Host: the game's own
     // local play makes the room; join: the host's room, by its room code or address. A DM_COOP line in the extra environment wins ("DM_COOP=off": none)
     { std::string lm = C.game(g.tid, "local_play", "off"), jh; int jp = 0;
-      bool ok = lm == "host" || (lm == "join" && local_join_parse(C.game(g.tid, "local_join", ""), jh, jp));
-      if (ok) {
-          env.push_back(lm == "host" ? std::string("DM_COOP=auto") : "DM_COOP=join:" + jh + ":" + std::to_string(jp));
+      std::string key; bool join = lm == "join" && local_join_parse(C.game(g.tid, "local_join", ""), jh, jp), net = join && online_join_parse(C.game(g.tid, "local_join", ""), jh, jp, key);
+      if (lm == "host" && C.game(g.tid, "local_reach", "wifi") == "online") {   // an online room (online.cpp): the port is opened on the router now and closed when the game ends (play_poll)
+          key = online_secret(); net = !key.empty();
+          bool off = false; for (auto &l : split(C.get(g.tid + ".env"), '\n')) if (trim(l).rfind("DM_COOP=", 0) == 0) off = true;   // the extra environment's own DM_COOP
+          if (net && !off) { OnlineRoom o = online_host_begin(key, C.get("online_address")); jp = o.port; env.push_back("PNL_ONLINE_CODE=" + o.code); env.push_back("PNL_ONLINE_NOTE=" + o.note); }
+      }
+      if (lm == "host" || join) {
+          env.push_back(lm == "host" ? "DM_COOP=auto" + (jp && jp != 47600 ? ":" + std::to_string(jp) : std::string()) : "DM_COOP=join:" + jh + ":" + std::to_string(jp));
           env.push_back("DM_COOP_DISCOVERY=0"); env.push_back("DM_UID=" + local_player_id()); env.push_back("DM_COOP_MODS=" + local_mods_value(g.tid));
-          env.push_back("DM_COOP_INTERNET=0"); env.push_back("DM_COOP_ROOM=");
+          env.push_back(net ? "DM_COOP_INTERNET=1" : "DM_COOP_INTERNET=0"); env.push_back("DM_COOP_ROOM=" + key);
+          if (net) env.push_back("DM_COOP_ACCESS=code");
       } }
+    // Online play on Rustendo (rustendo.cpp), for a game its servers run, with an account signed in: the engine's online code gets its token, addresses and keys
+    std::string online_off; if (replay.empty()) online_off = rustendo_play_begin(g, env);
     // Shaders made while the game runs (Game settings › Make missing shaders while playing, on by default): the host saves each shader its library lacks
     // (DM_NVN_SHDUMP: an experimental profile's .shdump folder, which Build again also reads, else data/shdump/<title ID>), the live shader worker translates them
     // (live_shaders_start, pnl_tool.py live-shaders) and the host opens what it makes from PNL_LIVE_SHLIB_DIR within a few seconds (scripts/patch_upstream.py)
@@ -1280,28 +1713,79 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
         if (!have_dump) { mkdirs(live_dump_dir(g)); env.push_back("DM_NVN_SHDUMP=" + live_dump_dir(g)); }
         mkdirs(live_lib_dir(g.tid)); env.push_back("PNL_LIVE_SHLIB_DIR=" + live_lib_dir(g.tid));
     }
+    for (auto &e : best_env(g.tid)) env.push_back(e);   // Game settings › Best settings
+    if (replay.empty()) shelf_play_env(g, env);   // power, screenshots, the button map, cheats
     for (auto &l : split(C.get(g.tid + ".env"), '\n')) { std::string t = trim(l); if (!t.empty() && t[0] != '#' && t.find('=') != std::string::npos) env.push_back(t); }   // extra lines win
     if (!replay.empty()) env.push_back("PNL_REPLAY=" + replay);   // peanuts-run replays the capture instead of playing (pnl_run.c)
     log_path = P.logs + "/" + g.tid + (replay.empty() ? "-" : "-replay-") + now_stamp() + ".log";
-    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) { error = "Cannot write the log " + log_path; return -1; }
+    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);   // append: mem_guard writes to it too
+    if (fd < 0) { error = "Cannot write the log " + log_path; online_host_end(); rustendo_play_end(); return -1; }
     std::string head = "Peanuts Native " + P.version + " (engine " + P.engine_version + ") — " + g.name + " [" + g.tid + "] " + version_display(g.version) + "\n";
-    for (auto &e : env) head += "  " + e + "\n";
+    for (auto &e : env) head += "  " + log_env_line(e) + "\n";
+    if (!online_off.empty()) head += "[RED] Rustendo: this game plays offline this time. " + online_off + "\n";
     if (write(fd, head.data(), head.size()) < 0) {}
-    if (replay.empty() && C.game(g.tid, "max_clocks", "1") == "1") clocks(true);
+    if (replay.empty()) gpu_memory_hold();
+    if (replay.empty() && power_of(g.tid) == "full") clocks(true);
     std::vector<std::string> e2 = env; e2.push_back("LD_LIBRARY_PATH=" + dirname_of(P.bin) + "/lib" + (getenv("LD_LIBRARY_PATH") ? std::string(":") + getenv("LD_LIBRARY_PATH") : ""));
+    { std::string m = mem_start() + "\n"; if (write(fd, m.data(), m.size()) < 0) {} }
     pid_t pid = spawn({P.bin + "/peanuts-run", g.pack_dir}, e2, fd, true);
     close(fd);
-    if (pid < 0) { error = "The game player did not start."; clocks(false); return -1; }
+    if (pid < 0) { error = "The game player did not start."; clocks(false); gpu_memory("free"); online_host_end(); rustendo_play_end(); return -1; }
+    mem_guard(pid, log_path);
+    if (replay.empty()) shelf_play_begin(g);
     if (live_sh) { std::string dump = live_dump_dir(g); for (auto &e : env) if (e.rfind("DM_NVN_SHDUMP=", 0) == 0) dump = e.substr(14); live_shaders_start(pid, g, dump); }
     return pid;
 }
 bool play_poll(pid_t pid, int &rc) {
     int st = 0; pid_t r = waitpid(pid, &st, WNOHANG);
-    if (r == 0) return false;
+    if (r == 0) { rustendo_play_tick(); shelf_play_tick(); return false; }
     rc = r < 0 ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
-    clocks(false);
+    g_mem_pid = -1;
+    shelf_play_end();
+    clocks(false); gpu_memory("free");
+    online_host_end();   // the router's port, when this game was an online host
+    rustendo_play_end();
     return true;
+}
+
+// ---------- logs too large to send ----------
+// A game's log of over 64 MB (one line at every draw made one of over 1 GB before runtime/src/pnl_log.c held such lines back) becomes its first 6 MB, its last 6 MB and,
+// between them, the kinds of line that filled it, with how often each came. Logs of other names, and one written to in the last two minutes, are left alone
+static std::string log_kind(const char *p, size_t n) {
+    std::string o; for (size_t i = 0; i < n && o.size() < 110;) { unsigned char c = (unsigned char)p[i];
+        if (c >= '0' && c <= '9') { while (i < n && (isdigit((unsigned char)p[i]) || (p[i] >= 'a' && p[i] <= 'f') || p[i] == 'x')) i++; o += '#'; } else { o += (char)c; i++; } }
+    return o;
+}
+static bool log_shrink(const std::string &path) {
+    const long long KEEP = 6 << 20; struct stat st; if (stat(path.c_str(), &st) || st.st_size < (64ll << 20) || time(nullptr) - st.st_mtime < 120) return false;
+    FILE *in = fopen(path.c_str(), "rbe"); if (!in) return false;
+    std::string tmp = path + ".short"; FILE *out = fopen(tmp.c_str(), "wbe"); if (!out) { fclose(in); return false; }
+    struct Kind { unsigned long long n = 0, bytes = 0; std::string first; }; std::map<std::string, Kind> kinds;
+    char *l = nullptr; size_t cap = 0; ssize_t n; long long at = 0; bool said = false;
+    auto summary = [&] {
+        std::vector<std::pair<std::string, Kind>> v(kinds.begin(), kinds.end()); std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second.bytes > b.second.bytes; });
+        fprintf(out, "\n[log] shortened by the launcher: it was %lld MB. The middle is left out; what filled it, most first:\n", (long long)st.st_size >> 20);
+        for (size_t i = 0; i < v.size() && i < 60; i++) fprintf(out, "[log] %llu times, %llu KB: %s\n", v[i].second.n, v[i].second.bytes >> 10, v[i].second.first.c_str());
+        fprintf(out, "[log] and the end:\n"); said = true; };
+    while ((n = getline(&l, &cap, in)) > 0) {
+        if (at < KEEP) fwrite(l, 1, (size_t)n, out);
+        else if (at < st.st_size - KEEP) { std::string key = log_kind(l, (size_t)n); auto it = kinds.find(key);
+            if (it == kinds.end()) { if (kinds.size() >= 4000) key = "(other lines)"; it = kinds.emplace(key, Kind()).first; it->second.first = trim(std::string(l, std::min<size_t>((size_t)n, 700))); }
+            it->second.n++; it->second.bytes += (unsigned long long)n; }
+        else { if (!said) summary(); fwrite(l, 1, (size_t)n, out); }
+        at += n;
+    }
+    free(l); fclose(in); if (!said) summary();
+    bool ok = !ferror(out); ok = fclose(out) == 0 && ok;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) return true;
+    unlink(tmp.c_str()); return false;
+}
+void logs_shrink_async() {   // when the launcher opens
+    std::thread([] {
+        DIR *d = opendir(P.logs.c_str()); if (!d) return; std::vector<std::string> v;
+        while (dirent *e = readdir(d)) { std::string n = e->d_name; if (n.size() > 21 && n.rfind("01", 0) == 0 && n[16] == '-' && n.compare(n.size() - 4, 4, ".log") == 0) v.push_back(P.logs + "/" + n); }
+        closedir(d); for (auto &p : v) log_shrink(p);
+    }).detach();
 }
 
 // ---------- the bottom screen ----------
@@ -1328,6 +1812,7 @@ std::vector<CompanionChoice> companion_choices(const Game &g) {
         if (!ok(dir)) return;
         CompanionChoice c; c.key = key; c.dir = dir;
         std::string pj = read_file(dir + "/package.json"), man = read_file(dir + "/dualscreen/manifest.json");
+        c.pkg = json_str(pj, "name");
         c.name = json_str(pj, "display_name"); if (c.name.empty()) c.name = json_str(pj, "name"); if (c.name.empty()) c.name = "Companion";
         c.version = json_str(pj, "version");
         c.converted = man.find("\"converted_from\"") != std::string::npos;
@@ -1347,12 +1832,13 @@ std::vector<CompanionChoice> companion_choices(const Game &g) {
         closedir(d); std::sort(names.begin(), names.end());
         for (auto &n : names) add("variant:" + n, bun + ".variants/" + n);
     }
+    add("got", P.data + "/companions-got/" + g.tid);
     return r;
 }
 // The one the next start uses: the player's pick (Game settings › Companion package), else automatic: the imported one when it fits the game's build (an import is the
 // player's choice; issue #4: the bundled Purah Pad edition was used over an imported Tears of the Kingdom companion), unless it is an Android module converted here and a
 // bundled package of the same name, with a real Linux module, fits too; then the bundled one, then a bundled variant that fits; then anything there is
-static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs) {
+int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs) {
     std::string want = C.game(g.tid, "companion_pick", "");
     for (size_t i = 0; i < cs.size(); i++) if (!want.empty() && cs[i].key == want) return (int)i;
     int imp = -1; for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "imported") imp = (int)i;
@@ -1360,6 +1846,10 @@ static int companion_pick(const Game &g, const std::vector<CompanionChoice> &cs)
         if (cs[imp].converted) for (size_t i = 0; i < cs.size(); i++) if ((int)i != imp && cs[i].fits && cs[i].name == cs[imp].name) return (int)i;
         return imp;
     }
+    // a downloaded one (companions.cpp) while it is newer than the AppImage's own package of that name
+    int got = -1; for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "got" && cs[i].fits) got = (int)i;
+    if (got >= 0) { for (auto &c : cs) if (c.key != "got" && c.key != "imported" && c.fits && c.pkg == cs[got].pkg && companion_version_cmp(c.version, cs[got].version) >= 0) { got = -1; break; } }
+    if (got >= 0) return got;
     for (size_t i = 0; i < cs.size(); i++) if (cs[i].key != "imported" && cs[i].fits) return (int)i;
     for (size_t i = 0; i < cs.size(); i++) if (cs[i].key == "bundled") return (int)i;
     return cs.empty() ? -1 : 0;
@@ -1372,10 +1862,11 @@ std::string companion_label(const Game &g) {
     auto cs = companion_choices(g); int i = companion_pick(g, cs);
     if (i < 0) return "";
     std::string l = cs[i].name; if (!cs[i].version.empty()) l += " " + cs[i].version;
-    if (cs[i].key == "imported") l += " (imported)";
+    if (cs[i].key == "imported") l += " (imported)"; if (cs[i].key == "got") l += " (downloaded)";
     if (!cs[i].fits) l += " (made for another update of the game)";
     return l;
 }
+bool own_companion(const std::string &tid) { return tid == "0400E88025B1A000"; }   // Star Fox
 bool companion_install(const Game &g, std::string *why) {
     std::string src = companion_source(g);
     if (src.empty()) { if (why) *why = "no companion package for this game"; return false; }
@@ -1413,18 +1904,18 @@ static bool save_tool(const std::vector<std::string> &args, std::string &msg) {
     return true;
 }
 bool save_import(const std::string &tid, const std::string &src, const std::string &dev, std::string &msg) {
-    std::vector<std::string> a = {"save-import", tid, P.data, src}; if (!dev.empty()) a.push_back(dev);
+    std::vector<std::string> a = {"save-import", tid, player_data(), src}; if (!dev.empty()) a.push_back(dev);
     return save_tool(a, msg);
 }
-bool save_export(const std::string &tid, const std::string &out, std::string &msg) { return save_tool({"save-export", tid, P.data, out}, msg); }
+bool save_export(const std::string &tid, const std::string &out, std::string &msg) { return save_tool({"save-export", tid, player_data(), out}, msg); }
 std::vector<std::pair<std::string, std::string>> save_backups(const std::string &tid) {
     std::string out; std::vector<std::pair<std::string, std::string>> r;
-    run_capture({P.python, P.engine + "/pnl_tool.py", "save-backups", tid, P.data}, tool_env(), out);
+    run_capture({P.python, P.engine + "/pnl_tool.py", "save-backups", tid, player_data()}, tool_env(), out);
     for (auto &l : split(out, '\n')) { auto f = split(l, '\t'); if (f.size() >= 2) r.push_back({f[0], f[1]}); }
     return r;
 }
 bool save_exists(const std::string &tid) {
-    DIR *d = opendir((P.data + "/saves/" + tid).c_str()); if (!d) return false;
+    DIR *d = opendir((player_data() + "/saves/" + tid).c_str()); if (!d) return false;
     bool any = false; while (struct dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { any = true; break; }
     closedir(d); return any;
 }
@@ -1601,7 +2092,7 @@ static std::string json_value(const std::string &j, const std::string &key, size
 bool update_check(UpdateInfo &out, std::string &why) {
     std::string body;
     int rc = run_capture({"curl", "-fsSL", "--max-time", "12", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: peanuts-native-linux/" + P.version,
-                          "https://api.github.com/repos/" + update_repo() + "/releases/latest"}, {}, body);
+                          "https://api.github.com/repos/" + update_repo() + "/releases/latest"}, {}, body, false);   // stdout alone: started from Steam, ld.so's complaint about the overlay comes before the answer
     if (rc != 0) { why = rc == 127 || rc == -1 ? "curl is not installed" : "GitHub could not be reached (offline, or no release yet)"; return false; }
     size_t p = 0; out.version = json_value(body, "tag_name", p);
     if (out.version.empty()) { why = "GitHub's answer had no release in it"; return false; }
@@ -1675,8 +2166,8 @@ std::shared_ptr<Job> update_job(const UpdateInfo &u) {
         j.set_phase("Checking the download");
         if (!u.sha_url.empty()) {
             std::string want, got;
-            if (run_capture({"curl", "-fsSL", "--max-time", "30", u.sha_url}, {}, want) != 0) { unlink(tmp.c_str()); j.add_line("[RED] the checksum file could not be downloaded"); return 1; }
-            run_capture({"sha256sum", tmp}, {}, got);
+            if (run_capture({"curl", "-fsSL", "--max-time", "30", u.sha_url}, {}, want, false) != 0) { unlink(tmp.c_str()); j.add_line("[RED] the checksum file could not be downloaded"); return 1; }
+            run_capture({"sha256sum", tmp}, {}, got, false);
             want = trim(want).substr(0, 64); got = trim(got).substr(0, 64);
             if (want.size() != 64 || want != got) { unlink(tmp.c_str()); j.add_line("[RED] the download is damaged (SHA-256 " + got + ", expected " + want + "): nothing was changed"); return 1; }
             j.add_line("SHA-256 " + got + ": correct");
@@ -1759,12 +2250,22 @@ std::string local_join_error(const std::string &input) {
     }
     std::string s;
     if (!local_normalize(t, s)) return "That code has a letter codes don't use. Check it with the host.";
-    if (s.size() == 16) return "That's an online room code. Online play is not available.";
+    if (s.size() == 16) return "That code is for the room server of Peanuts Native on Android, which this version can't use. Ask for a code made on Linux.";
+    { std::string h, k; if (online_join_parse(t, h, port, k)) return ""; }
+    if (s.size() > 16) return "That online code isn't right. It has 24 letters and digits (or 28). Check it with the host.";
     if (s.size() < 5 || s.size() > 12) return "Room codes have 5 to 12 characters.";
     if (!local_decode(s, ip, port)) return "That isn't a room code. Check it with the host.";
     return local_lan(ip) ? "" : "That address is on the internet, not on this Wi-Fi.";
 }
+bool online_join_parse(const std::string &input, std::string &host, int &port, std::string &secret) {   // the host's address as in a room code, then the room's 16 symbols
+    std::string s; uint32_t ip = 0;
+    if (input.find('.') != std::string::npos || !local_normalize(trim(input), s) || s.size() < 21 || s.size() > 28) return false;
+    if (!local_decode(s.substr(0, s.size() - 16), ip, port) || ip >> 24 == 0 || ip >> 24 == 127 || ip >> 28 >= 14) return false;
+    char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); host = b;
+    secret = s.substr(s.size() - 16); return true;
+}
 bool local_join_parse(const std::string &input, std::string &host, int &port) {
+    { std::string k; if (online_join_parse(input, host, port, k)) return true; }
     if (!local_join_error(input).empty()) return false;
     std::string t = trim(input), s; uint32_t ip = 0;
     bool ok = t.find('.') != std::string::npos ? local_address(t, ip, port) : (local_normalize(t, s) && local_decode(s, ip, port));

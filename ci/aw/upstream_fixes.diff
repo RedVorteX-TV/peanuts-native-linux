@@ -1,0 +1,794 @@
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -121,6 +121,7 @@
+ 
+ #include "nvn_obj.h"
+ #include "nvn_push.h"
++#include "nvn_vprange.h"   // the viewport range of SetViewports and SetViewportSwizzles
+ #include "nvn_capture.h"   // DM_NVN_CAPTURE hooks
+ 
+ // ---------- Device ----------
+@@ -435,6 +436,17 @@
+     if (g) { const pool_t *o = (const pool_t *)pool; if (flags) *flags = (unsigned)o->flags; if (sparse) *sparse = o->vp != NULL; }
+     pthread_mutex_unlock(&g_pl_mu); return g;
+ }
++// 3DECKER-NX: whether texture t, registered while its pool's serial was gen, still names its storage (upstream Peanuts Native PR #3660): the pool is the same one, or an
++// ordinary pool made again whose storage holds the whole texture at the same address and offset. Reads the pool object only while it is in the live table
++int nvn_pool_registration_live(const tex_t *t, uint64_t gen) {
++    pthread_mutex_lock(&g_pl_mu); plive *e = pl_find(t->pool); int live = e && e->gen == gen;
++    if (e && !live && t->mem && t->L.size && t->off >= 0) {
++        const pool_t *p = e->p; uint64_t off = (uint64_t)t->off;
++        live = p->mem && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL)) && off <= p->size && t->L.size <= p->size - off &&
++               (uintptr_t)t->mem >= (uintptr_t)p->mem && (uintptr_t)t->mem - (uintptr_t)p->mem == off;
++    }
++    pthread_mutex_unlock(&g_pl_mu); return live;
++}
+ // ---------- Shader-code pools (DM_VK_PLACE_SHADER_POOLS, DM_VK_SHPOOL_LOG) ----------
+ // From Anka Native (EddizEge's MIT fork, v0.2.2; android/NOTICE.md), with its default changed: off (0) on Android for every game, not a profile key.
+ // A pool with NVN_MEMORY_POOL_FLAGS_SHADER_CODE holds the game's shader programs. On the Vulkan replay the GPU never reads them: nvnProgramSetShaders hands the host the
+@@ -1654,7 +1666,7 @@
+     p_clear_ds *r = REC(c, OP_CLEAR_DS, p_clear_ds); *r = (p_clear_ds){depth, (int)B(dmask), stencil, smask};
+ }
+ NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
+-    if (n < 0 || first + n > 16) { LOG("[RED] SetViewports first=%d n=%d", first, n); return; }
++    if (!nvn_vp_range_ok(first, n)) { LOG("[RED] SetViewports first=%d n=%d", first, n); return; }
+     p_viewports *r = REC(c, OP_VIEWPORTS, p_viewports); r->first = first; r->n = n;
+     for (int i = 0; i < n; i++) memcpy(r->v[i], v + 4 * i, 16);
+     r->origin = (int32_t)((dev_t_ *)CB(c)->dev)->origin + 1;   // the window origin the viewport was set for, not the device's when the queue replays it
+@@ -3697,7 +3709,7 @@
+ // Absolum (FNA3D's NVN driver) keeps the lower-left window origin and sets viewport 0's swizzle every frame (NEGATIVE_Y: clip y negated, how a GL-heritage renderer flips its picture).
+ // Ignored, its whole picture came out upside down. The replay applies it to the viewport (draw in nvn_mtl.m)
+ NVN(nvnCommandBufferSetViewportSwizzles, void, NVNcommandBuffer *c, int first, int n, const NVNviewportSwizzle *s) {
+-    if (n < 0 || first < 0 || first + n > 16) { LOG("[RED] SetViewportSwizzles first=%d n=%d", first, n); return; }
++    if (!nvn_vp_range_ok(first, n)) { LOG("[RED] SetViewportSwizzles first=%d n=%d", first, n); return; }
+     p_vp_swizzle *r = REC(c, OP_VP_SWIZZLE, p_vp_swizzle); r->first = first; r->n = n;
+     for (int i = 0; i < n; i++) for (int k = 0; k < 4; k++) r->sw[i][k] = (uint8_t)((s[4 * i + k] ^ 2 * k) & 7);
+ }
+--- a/dm/gfx/nvn/nvn_vprange.h
++++ b/dm/gfx/nvn/nvn_vprange.h
+@@ -0,0 +1,6 @@
++// The viewport range of a SetViewports or SetViewportSwizzles record: first and n inside NVN's 16 viewports. Checked where the game records (hle_nvn.c) and again
++// at replay (vka_draw.c vka_state_op), since a record lives in the game's own command memory, which the game may overwrite after recording, and captures replay it
++// (dm/host/tests/t_android_vprange.c). Unsigned, so first + n cannot overflow.
++#pragma once
++
++static inline int nvn_vp_range_ok(int first, int n) { return (unsigned)first <= 16 && (unsigned)n <= 16u - (unsigned)first; }
+--- a/dm/gfx/vk_android/vka.h
++++ b/dm/gfx/vk_android/vka.h
+@@ -193,6 +193,7 @@
+ void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_t *wait_ns, uint64_t *idle_ns);   // cumulative: opened by their word, by a CPU wait, by their time; time armed; the part of it with the GPU idle
+ int vka_gate_pending(void); int vka_gate_drain(uint64_t timeout_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
+ int vka_gate_unsignalled(uint64_t g);
++void vka_signal_failed(uint64_t signal);   // a failed submission's timeline value could not be signalled in queue order: a GPU hang is declared (vka_dev.c)
+ void vka_device_lost(const char *what);   // a call returned VK_ERROR_DEVICE_LOST: the GPU hang is declared now (vka_dev.c)
+ VkResult vka_host_signal(VkSemaphore s, uint64_t v);   // the host's own signal of a timeline value (a failed submission's), in step with host-signalled timelines (vka_dev.c)
+ 
+@@ -696,6 +697,7 @@
+ extern _Thread_local int vka_pso_wait;   // after vka_gfx_pipeline / vka_cs_pipeline_frame returned NULL: 1 when the pipeline is still being made in the background (the draw waits, no failure), 0 when it was refused
+ int vka_prepare_compute_pipeline(vka_shader *cs, const vka_layout *lay);
+ VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
++uint64_t vka_pso_active_ns(void);     // monotonic time without the one startup preparation hold
+ VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
+ VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)
+ uint64_t vka_compute_cache_id(int *accepted);
+--- a/dm/gfx/vk_android/vka_auto.h
++++ b/dm/gfx/vk_android/vka_auto.h
+@@ -41,6 +41,7 @@
+     VKA_AUTO_ADD(t, "DM_VK_FSR3_WAVE", 1, NULL);                                                             // vka_fsr3.c
+     VKA_AUTO_ADD(t, "DM_VK_SUBGROUP_GS", 0, NULL);                                                           // vka_shader.c sg_plan
+     VKA_AUTO_ADD(t, "DM_VK_SHUFFLE_LDS", 1, NULL);                                                           // vka_shader.c shuffle_plan
++    VKA_AUTO_ADD(t, "DM_VK_DEV_ALLOC", 1, NULL);                                                             // vka_dev.c g_dev_alloc, vka_devalloc.h
+     VKA_AUTO_ADD(t, "DM_VK_HALF_BCAST", 1, NULL);                                                            // vka_shader.c half_bcast_plan
+     VKA_AUTO_ADD(t && in->game_oot, "DM_VK_MAPS_SUBBLOCK", 1, "Ocarina of Time");                          // vka_mem.c snap_read
+     VKA_AUTO_ADD(q && in->prof_one_lane, "DM_VK_ONE_LANE", 1, "the profile's subgroup_one_lane");            // vka_shader.c one_lane_env
+--- a/dm/gfx/vk_android/vka_dev.c
++++ b/dm/gfx/vk_android/vka_dev.c
+@@ -162,6 +162,13 @@
+     if ((g_cgp = vk.vkCreateGraphicsPipelines)) vk.vkCreateGraphicsPipelines = fp_cgp;
+     if ((g_ccp = vk.vkCreateComputePipelines)) vk.vkCreateComputePipelines = fp_ccp;
+ }
++// 3DECKER-NX: the device's host allocations (DM_VK_DEV_ALLOC, restart; on with Turnip): a zero-size request is not a heap block (vka_devalloc.h; upstream Peanuts Native
++// PR #3091). DM_VK_HOSTMEM=1's counting allocator goes first
++#include "vka_devalloc.h"
++static void *VKAPI_CALL da_alloc(void *ud, size_t size, size_t align, VkSystemAllocationScope sc) { (void)ud; (void)sc; return vka_da_alloc(size, align); }
++static void *VKAPI_CALL da_realloc(void *ud, void *o, size_t size, size_t align, VkSystemAllocationScope sc) { (void)ud; (void)sc; return vka_da_realloc(o, size, align); }
++static void VKAPI_CALL da_free(void *ud, void *m) { (void)ud; vka_da_free(m); }
++static const VkAllocationCallbacks g_dev_alloc = {NULL, da_alloc, da_realloc, da_free, NULL, NULL};
+ // Keep the device recipe (including all pointed-to data) for the hold's compiler.
+ static VkDeviceCreateInfo g_dci;
+ VkResult vka_hold_device(VkDevice *dev) { return vk.vkCreateDevice(V.pd, &g_dci, NULL, dev); }
+@@ -402,7 +409,10 @@
+     qci.queueFamilyIndex = V.qf;
+     g_dci = (VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
+     void vka_kgsl_before(int has_ext), vka_kgsl_after(int has_hint); vka_kgsl_before(x_ph);   // the kernel contexts the device's queue gets (the KGSL floor below)
+-    if ((r = vk.vkCreateDevice(V.pd, &g_dci, vka_hostmem_callbacks(), &V.dev))) { VRED("vkCreateDevice %d", r); return 0; }
++    V.driver_id = (int)pdr0.driverID;   // known before the device is made: which allocation callbacks it gets
++    const VkAllocationCallbacks *dac = vka_hostmem_callbacks();
++    if (!dac && VKA_ENV("DM_VK_DEV_ALLOC", V.driver_id == VK_DRIVER_ID_MESA_TURNIP)) dac = &g_dev_alloc;   // zero-size allocations
++    if ((r = vk.vkCreateDevice(V.pd, &g_dci, dac, &V.dev))) { VRED("vkCreateDevice %d", r); return 0; }
+ #define D(f) vk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f);
+     VKA_DEVICE_FNS(D)
+ #undef D
+@@ -1108,6 +1118,9 @@
+     char w[96]; snprintf(w, sizeof w, "%s returned -4 (the device is lost)", what);
+     uint64_t d = vka_done(); hang_declare(d + 1, d, 0, w);
+ }
++void vka_signal_failed(uint64_t signal) {   // no safe signal of that value remains: nothing more is submitted, before scratch can be reused (from BananaNative d00ccdb920, MIT)
++    hang_declare(signal, vka_done(), 0, "could not complete the submission timeline in queue order");
++}
+ static _Atomic int g_fault_reported;
+ static void *hang_exit_main(void *arg) { (void)arg; pthread_setname_np(pthread_self(), "vk-hang"); dm_host_shutdown("GPU hang"); return NULL; }
+ void vka_exec_hang_report(uint64_t fence);   // vka_exec.c: what the stuck submission held
+--- a/dm/gfx/vk_android/vka_devalloc.h
++++ b/dm/gfx/vk_android/vka_devalloc.h
+@@ -0,0 +1,33 @@
++// The replay's Vulkan device host allocations (vka_dev.c g_dev_alloc, DM_VK_DEV_ALLOC): what Mesa's default allocator does (malloc, realloc, free), except that a zero-size
++// request gets one shared static address that is never written and whose free does nothing. Turnip T30 (PurpleVK 26.3.0-devel git-62ac221a33) allocates
++// u_trace_submission_data ? 32 : 0 bytes in kgsl_queue_submit and never frees the zero-size block; with the default allocator that is malloc(0), a real heap chunk kept on
++// every vkQueueSubmit. Above 16-byte alignment a request goes to posix_memalign, and a realloc keeps it (Vulkan asks the same alignment as the original's).
++// The zero-size address is one per file that includes this: include it from vka_dev.c only. A driver that used zero-size pointers as unique keys, or freed one through
++// another allocator, would break; T30 does neither. Tested by dm/host/tests/t_android_devalloc.c
++#ifndef VKA_DEVALLOC_H
++#define VKA_DEVALLOC_H
++#ifdef __APPLE__
++#include <malloc/malloc.h>   // the host test on a Mac
++#define malloc_usable_size malloc_size
++#else
++#include <malloc.h>
++#endif
++#include <stdlib.h>
++#include <string.h>
++
++static _Alignas(64) unsigned char vka_da_zero[64];
++static void *vka_da_alloc(size_t size, size_t align) {
++    if (!size) return vka_da_zero;
++    if (align <= 16) return malloc(size);
++    void *p = NULL; return posix_memalign(&p, align, size) ? NULL : p;
++}
++static void *vka_da_realloc(void *o, size_t size, size_t align) {
++    if (o == (void *)vka_da_zero) o = NULL;
++    if (!size) { free(o); return NULL; }
++    if (align <= 16 || !o) return o ? realloc(o, size) : vka_da_alloc(size, align);
++    void *p = vka_da_alloc(size, align);   // realloc would drop the alignment: a new block, the old one's bytes, the old one freed (kept if this fails)
++    if (p) { size_t n = malloc_usable_size(o); memcpy(p, o, n < size ? n : size); free(o); }
++    return p;
++}
++static void vka_da_free(void *m) { if (m && m != (void *)vka_da_zero) free(m); }
++#endif
+--- a/dm/gfx/vk_android/vka_dlss.c
++++ b/dm/gfx/vk_android/vka_dlss.c
+@@ -83,7 +83,7 @@
+ // is NaN). Returns 2 when it was made now (the history starts again), 1 when it was there, 0 on failure. The old one goes once the GPU is past it
+ static int wimg_get(VkCommandBuffer cb, wimg *w, uint32_t width, uint32_t height) {
+     if (w->img && w->w == width && w->h == height) return 1;
+-    if (w->img) { wimg *o = malloc(sizeof *o); if (o) { *o = *w; vka_after(vka_fence_last(), wimg_free, o); } }
++    if (w->img) { wimg *o = malloc(sizeof *o); if (o) { *o = *w; vka_after(vka_fence_last() + 1, wimg_free, o); } }
+     memset(w, 0, sizeof *w);
+     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+--- a/dm/gfx/vk_android/vka_draw.c
++++ b/dm/gfx/vk_android/vka_draw.c
+@@ -13,6 +13,7 @@
+ #include "vka_gmem.h"
+ #include "../nvn/nvn_mtl.h"
+ #include "../nvn/nvn_dbnd.h"
++#include "../nvn/nvn_vprange.h"   // the viewport range of a VIEWPORTS or VP_SWIZZLE record (vka_state_op)
+ #include "../../host/plat/plat.h"
+ #include "../../host/plat/plat_load.h"
+ #include "vka_gml.h"
+@@ -173,11 +174,11 @@
+         for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) d->st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) d->st_wmask[f] = (uint32_t)b->mask; else d->st_ref[f] = (uint32_t)b->ref; }
+         break; }
+     case OP_POLY_OFFSET: d->po = *(const p_poly_offset *)a; break;
+-    case OP_VIEWPORTS: { const p_viewports *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) { memcpy(d->vp[b->first + i], b->v[i], 16); d->vp_origin[b->first + i] = (uint8_t)b->origin; } d->has_vp = 1; break; }
++    case OP_VIEWPORTS: { const p_viewports *b = a; if (nvn_vp_range_ok(b->first, b->n)) { for (int i = 0; i < b->n; i++) { memcpy(d->vp[b->first + i], b->v[i], 16); d->vp_origin[b->first + i] = (uint8_t)b->origin; } d->has_vp = 1; } break; }
+     case OP_DEPTH_RANGE: { const p_depth_range *b = a; d->dr[0] = b->n; d->dr[1] = b->f; break; }
+     case OP_DEPTH_CLAMP: d->depth_clamp = ((const p_depth_clamp *)a)->on; break;
+     case OP_DEPTH_BOUNDS: d->dbnd = *(const p_depth_bounds *)a; break;
+-    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
++    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (nvn_vp_range_ok(b->first, b->n)) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
+     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
+     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
+     case OP_PUSH_CONST: { const p_push_const *b = a; if (nvn_push_write(&d->b.push, b->compute, b->offset, b->data, b->size)) d->s_push = vka_stamp(); break; }
+@@ -685,6 +686,7 @@
+     vka_pso_redrawn = ok;
+ }
+ // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
++static void vka_push_forget(void);
+ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int capture) {
+     if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
+     if (vka_ind_split()) { void vka_part_split(void); vka_part_split(); }   // DM_VK_IND_PEEK=4: the work before this pass in a part of its own (ind_peek)
+@@ -843,6 +845,7 @@
+         last = cur; lastw = w;
+     }
+     if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
++    if (V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) vka_push_forget();   // 3DECKER-NX: its 512.840 drops push descriptors at a pass's begin (upstream PR #3134)
+     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
+     g_zdir = 0;
+     if (dp) { g_zs.npb++; if (dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_zs.nlc++; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) g_zs.ncl++; }
+@@ -1934,6 +1937,7 @@
+ // the same (Vulkan's pipeline layout compatibility); a new command buffer or a set bound in their place forgets them (vka_dyn_invalidate, bind_sets)
+ static struct { uint64_t *w; size_t n, cap; } g_pd[2];
+ void vka_compute_push_invalidate(void) { g_pd[1].n = 0; }
++static void vka_push_forget(void) { g_pd[0].n = g_pd[1].n = 0; }
+ static uint64_t g_pd_skip, g_pd_push, g_pd_skip_all, g_pd_push_all, g_pd_delta_w, g_pd_delta_all;
+ // The replay statistics' line: driver segments bound again (DM_VK_DRV_MEMO) and pushes skipped (DM_VK_PUSH_DEDUP) since the last line
+ void vka_drv_memo_stats(char *b, size_t n) {
+@@ -3806,7 +3810,7 @@
+ }
+ static int nf_mid(uint32_t w, uint32_t h) {   // the intermediate image for RCAS (RGBA16F, storage and sampled, kept in GENERAL); the old one goes once the GPU is past it
+     if (g_nf.mid && g_nf.mw == w && g_nf.mh == h) return 1;
+-    if (g_nf.mid) { VkImage *a = malloc(3 * sizeof *a); if (a) { a[0] = g_nf.mid; a[1] = (VkImage)(uintptr_t)g_nf.mv; a[2] = (VkImage)(uintptr_t)g_nf.mem; vka_after(vka_fence_last(), nf_mid_free, a); } }
++    if (g_nf.mid) { VkImage *a = malloc(3 * sizeof *a); if (a) { a[0] = g_nf.mid; a[1] = (VkImage)(uintptr_t)g_nf.mv; a[2] = (VkImage)(uintptr_t)g_nf.mem; vka_after(vka_fence_last() + 1, nf_mid_free, a); } }
+     g_nf.mid = VK_NULL_HANDLE; g_nf.mv = VK_NULL_HANDLE; g_nf.mem = VK_NULL_HANDLE; g_nf.mw = g_nf.mh = 0;
+     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+--- a/dm/gfx/vk_android/vka_exec.c
++++ b/dm/gfx/vk_android/vka_exec.c
+@@ -1217,11 +1217,18 @@
+         static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("submission %llu: %d (its effects run without the GPU)", (unsigned long long)fence, r);
+         vka_qtrace(QT_SUBMIT_ERR, S.serial, fence, 0, (uint32_t)r, 0, 0, 0, NULL);
+         VkResult sr = VK_SUCCESS;
+-        if (signal) {
+-            pthread_mutex_lock(&V.qmu);   // signalled by the host: later submissions may wait for it
+-            sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, signal);
+-            if (!sr && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
+-            pthread_mutex_unlock(&V.qmu);
++        // Later submissions and SyncWaits may wait for its value: an empty batch signals it once the GPU work queued before it is done. A host signal at once would pass
++        // that work (an early SyncWait, scratch and staging reused while read; VUID-VkSemaphoreSignalInfo-value-03259), so the host signals only after the queue is idle
++        if (signal) sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_submit(VK_NULL_HANDLE, signal, 0, NULL, NULL, NULL, VK_NULL_HANDLE);
++        if (signal && sr && !vka_hung()) {
++            VRED_ONCE("submission %llu: its timeline value %llu not queued either (%d): signalled by the host once the queue is idle", (unsigned long long)fence, (unsigned long long)signal, sr);
++            if (vka_queue_idle()) {   // from BananaNative d00ccdb920 (MIT): the host signals only once the queue is confirmed idle
++                pthread_mutex_lock(&V.qmu);
++                sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, signal);
++                if (!sr && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
++                pthread_mutex_unlock(&V.qmu);
++            }
++            if (sr && !vka_hung()) vka_signal_failed(signal);   // no safe signal remains: stop before scratch is reused
+         }
+         if (sr) { vka_fence_cpu(signal, ops, n, post_run); g_cb = VK_NULL_HANDLE; return fence; }
+     }
+--- a/dm/gfx/vk_android/vka_fsr3.c
++++ b/dm/gfx/vk_android/vka_fsr3.c
+@@ -299,7 +299,7 @@
+     if (!R || R->rw != rw || R->rh != rh || R->uw != uw || R->uh != uh || (!direct && (!R->out.img || R->out_fmt != out_fmt))) {
+         f3_res *n = res_make(rw, rh, uw, uh, out_fmt, !direct);
+         if (!n) return 0;
+-        if (R) vka_after(vka_fence_last(), res_free, R);
++        if (R) vka_after(vka_fence_last() + 1, res_free, R);
+         F.res = R = n; F.first = 1; F.parity = 0;
+     }
+     if (!direct) vout = R->out.view;
+--- a/dm/gfx/vk_android/vka_present.c
++++ b/dm/gfx/vk_android/vka_present.c
+@@ -65,10 +65,10 @@
+ enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
+ static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
+ static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
+-static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
++static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int submitted, stale_acq; } g_fr[NFRAME];   // submitted: its fence is on the queue. stale_acq: acq was signalled for an image whose present was rejected
+ static VkCommandPool g_ppool; static unsigned g_fi;
+ static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;
+-static int g_recreate;
++static int g_recreate, g_detached;   // g_detached: the old window's queue work could not be confirmed done, so nothing is presented until the next window
+ static struct { uint64_t n; double t; } g_pres[PRING];
+ static struct { uint64_t n, ns; } g_filled[PRING];   // when each ticket's frame had every submission handed to the queue (vka_present_fill), for the latency line (timing_poll)
+ static VkSurfaceTransformFlagBitsKHR g_pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;   // the swapchain's preTransform
+@@ -658,9 +658,13 @@
+     if (atomic_load(&g_ostate) == 0) { atomic_store(&g_ostate, 1); VLOGQ(present, "overlay: drawn by the present (DM_VK_OVERLAY=0: the launcher's views)"); }
+ }
+ 
+-static void swap_destroy(int surface_too) {
+-    if (!V.dev) return;
+-    vka_queue_idle();
++static int swap_destroy(int surface_too) {   // 0: the queue could not be confirmed idle, so nothing was destroyed (from BananaNative 23e94a6508, 25fabf6861, MIT)
++    if (!V.dev) return 1;
++    if (!vka_queue_idle()) return 0;
++    for (unsigned k = 0; k < NFRAME; k++) if (g_fr[k].stale_acq) {   // a rejected present's acquire semaphore, now that the queue is idle
++        vk.vkDestroySemaphore(V.dev, g_fr[k].acq, NULL);
++        g_fr[k].acq = VK_NULL_HANDLE; g_fr[k].stale_acq = 0;
++    }
+     if (surface_too) for (unsigned k = 0; k < NFRAME; k++) fsr_free(k);   // the window is gone (the queue is idle); a new one makes them at its own size
+     for (int i = 0; i < NFRAME; i++) if (g_fr[i].held) { vka_tex_drop(g_fr[i].held); g_fr[i].held = NULL; }
+     for (uint32_t i = 0; i < g_nimg; i++) {
+@@ -671,6 +675,7 @@
+     if (g_swap) vk.vkDestroySwapchainKHR(V.dev, g_swap, NULL);
+     g_swap = VK_NULL_HANDLE;
+     if (surface_too && g_surf) { vk.vkDestroySurfaceKHR(V.inst, g_surf, NULL); g_surf = VK_NULL_HANDLE; }
++    return 1;
+ }
+ static int swap_create(void) {
+     VkSurfaceCapabilitiesKHR caps; VkResult r = vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.pd, g_surf, &caps);
+@@ -742,7 +747,14 @@
+ static void window_take(void) {   // g_pmu held
+     ANativeWindow *w = g_win_new; uint64_t gen = g_win_gen; g_win_new = NULL;
+     pthread_mutex_unlock(&g_pmu);
+-    swap_destroy(1);
++    if (!swap_destroy(1)) {   // the old surface and what it holds stay while the queue may still use them; nothing is presented to a detached window
++        if (w) ANativeWindow_release(w);
++        g_detached = 1;
++        pthread_mutex_lock(&g_pmu);
++        g_win_ack = gen; pthread_cond_broadcast(&g_pcv);
++        return;
++    }
++    g_detached = 0;
+     if (g_win) ANativeWindow_release(g_win);
+     g_win = w; g_fps_set = 0; g_dev_want_w = g_dev_want_h = 0; g_win_ew = g_win_eh = 0; atomic_store(&g_dev_on, 0);
+     if (w && V.has_android_surface) {
+@@ -885,20 +897,33 @@
+ // (Not with the test switch DM_VK_TEST_HANG set: its copy must wait for a timeline value)
+ static int present_order(uint64_t fence) { return VKA_ENV("DM_VK_PRESENT_ORDER", 1) && !getenv("DM_VK_TEST_HANG") && fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE); }
+ static int present_one(const pq_item *it, int generated) {
+-    if (!g_surf || vka_hung()) return 0;
++    if (g_detached || !g_surf || vka_hung()) return 0;
+     { static int rw = -1; int w = rot_wanted(); if (rw >= 0 && w != rw) { VLOG("DM_VK_PRETRANSFORM=%d: new swapchain", w); g_recreate = 1; } rw = w; }
+-    if (!g_swap || g_recreate) { if (g_swap) { swap_destroy(0); } if (!swap_create()) return 0; }
++    if (!g_swap || g_recreate) { if (g_swap && !swap_destroy(0)) return 0; if (!swap_create()) return 0; }
+     vka_img *im = vka_tex_ref(it->src ? it->src : it->window);
+     g_pfmt = present_fmt(it, im); int ownfmt = im && g_pfmt != raw_unorm_twin(im->f.vk);   // a view in the window texture's format: sampled, never blitted (a blit reads the image's format)
+     unsigned k = g_fi++ % NFRAME;
+     if (!g_fr[k].cb) {
+         if (!g_ppool) { VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf}; vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_ppool); }
+         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_ppool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+-        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}; VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+-        vk.vkAllocateCommandBuffers(V.dev, &ai, &g_fr[k].cb); vk.vkCreateFence(V.dev, &fi, NULL, &g_fr[k].fence); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
++        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
++        vk.vkAllocateCommandBuffers(V.dev, &ai, &g_fr[k].cb); vk.vkCreateFence(V.dev, &fi, NULL, &g_fr[k].fence);
++    }
++    if (!g_fr[k].acq) {   // first use, or a rejected present's semaphore retired by swap_destroy
++        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VkSemaphore acq = VK_NULL_HANDLE;
++        VkResult cr = vk.vkCreateSemaphore(V.dev, &sci, NULL, &acq);
++        if (cr) { if (cr == VK_ERROR_DEVICE_LOST) vka_device_lost("creating the acquire semaphore"); VRED_ONCE("present acquire semaphore creation %d", cr); vka_tex_drop(im); return 0; }
++        g_fr[k].acq = acq;
+     }
+     // The frame's last copy done, bounded: after a GPU hang (vka_dev.c) nothing more is presented
+-    for (VkResult w; !vka_hung() && (w = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
++    // Only a fence that is on the queue is waited for: a rejected submission's was reset and never signals, and this loop waited for it for good
++    VkResult fw = VK_SUCCESS;
++    while (g_fr[k].submitted && !vka_hung() && (fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT) {}
++    if (g_fr[k].submitted && !vka_hung() && fw) {   // an error is no completion: the slot and what it holds stay pending
++        if (fw == VK_ERROR_DEVICE_LOST) vka_device_lost("waiting for the present fence");
++        VRED_ONCE("present fence wait %d", fw);
++        vka_tex_drop(im); return 0;
++    }
+     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
+     if (g_fr[k].held) { vka_tex_drop(g_fr[k].held); g_fr[k].held = NULL; }
+     if (g_fsr.mid[k] && !fsr_wanted()) fsr_free(k);   // FSR switched off live: frame k's fence is signalled, so its intermediate image is no longer read
+@@ -908,7 +933,7 @@
+     if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_recreate = 1; vka_tex_drop(im); return 0; }
+     if (r == VK_SUBOPTIMAL_KHR) suboptimal();   // presented this once; the next present recreates when the size or the rotation changed
+     if (r && r != VK_SUBOPTIMAL_KHR) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("vkAcquireNextImageKHR %d", r); vka_tex_drop(im); return 0; }
+-    vk.vkResetFences(V.dev, 1, &g_fr[k].fence);
++    vk.vkResetFences(V.dev, 1, &g_fr[k].fence); g_fr[k].submitted = 0;
+     VkCommandBuffer cb = g_fr[k].cb; vk.vkResetCommandBuffer(cb, 0);
+     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+     vk.vkBeginCommandBuffer(cb, &bi);
+@@ -1069,10 +1094,14 @@
+         atomic_store_explicit(&g_last_game_present, it->ticket, memory_order_relaxed);
+     vka_qhold_add(0, th1 - th0); vka_qhold_add(1, now_ns() - th1);
+     pthread_mutex_unlock(&V.qmu);
+-    g_fr[k].held = im;
++    g_fr[k].held = im; g_fr[k].submitted = !r;
+     if (!r) vka_ctl_shot_done(g_fr[k].fence);
+     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");
+-    if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r); return 0; }
++    if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r);
++        // The acquired image was not presented and nothing waited on the acquire semaphore: the next present makes a new swapchain, which gives the image back, and
++        // retires the signalled semaphore once the queue is idle (swap_destroy)
++        g_fr[k].stale_acq = 1; g_recreate = 1;
++        return 0; }
+     if (pr == VK_ERROR_OUT_OF_DATE_KHR) g_recreate = 1;
+     else if (pr == VK_SUBOPTIMAL_KHR) suboptimal();
+     else if (pr) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("vkQueuePresentKHR %d", pr); }
+@@ -1129,7 +1158,7 @@
+         // the queue lock until the frame ends, which held the replay's next submissions back)
+         double game_t = g_filled[it.ticket % PRING].n == it.ticket ? g_filled[it.ticket % PRING].ns / 1e9 : 0;
+         vka_img *snapshot = NULL;
+-        int ng = g_surf ? vka_fg_frame(it.window, it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence && present_order(it.fence) ? 0 : it.fence, (int)it.t.d.format, gen, &hold, &out_period, game_t, &snapshot) : 0;
++        int ng = g_surf && !g_detached ? vka_fg_frame(it.window, it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence && present_order(it.fence) ? 0 : it.fence, (int)it.t.d.format, gen, &hold, &out_period, game_t, &snapshot) : 0;
+         double game_period = it.period;
+         g_fg_on = out_period > 0;
+         if (out_period > 0) it.period = out_period;
+@@ -1228,7 +1257,7 @@
+ double mtl_presented_time(uint64_t n) { return g_pres[n % PRING].n == n ? g_pres[n % PRING].t : 0; }
+ // The present tickets reserved and shown (the layer's frame history, hle_vi.c ListFrameHistory, as nvn_mtl.m's)
+ void mtl_present_progress(uint64_t *queued, uint64_t *done) { pthread_mutex_lock(&g_pmu); *queued = g_pq_in; *done = g_pq_done; pthread_mutex_unlock(&g_pmu); }
+-int mtl_has_window(void) { return g_surf != VK_NULL_HANDLE; }
++int mtl_has_window(void) { return g_surf != VK_NULL_HANDLE && !g_detached; }
+ int mtl_display_hz(void) { return !g_surf ? 0 : g_refresh_ns ? (int)(1e9 / g_refresh_ns + 0.5) : 60; }
+ uint64_t vka_refresh_ns(void) { return g_refresh_ns; }   // the panel's refresh period (display timing; 0 = not known). Present thread
+ int mtl_fps_target(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FPS"); v = e && (atoi(e) == 30 || atoi(e) == 60) ? atoi(e) : 60; } return v; }
+--- a/dm/gfx/vk_android/vka_pso.c
++++ b/dm/gfx/vk_android/vka_pso.c
+@@ -9,6 +9,7 @@
+ #include "vka_tf.h"
+ #include "vka_memu_abi.h"
+ #include "vka_pwlist.h"
++#include "vka_qsched.h"   // qs_active_ns
+ #include "vka_psogate.h"
+ #include "vka_pso_saver.h"
+ #include "vka_cachefile.h"
+@@ -2065,7 +2066,13 @@
+ // pipeline cache themselves (pw_main), and the launcher covers the picture from DM_VK_PREPARE_SHOW_MS (1000) into the hold (nxhost_pso_prepare_status, PrepareScreen).
+ // With the pipeline cache warm a key costs milliseconds and the hold is over in a second or two
+ static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_prep_cv = PTHREAD_COND_INITIALIZER;
+-static uint64_t g_prep_t0; static int g_prep_froze;   // (under g_prep_mu)
++static _Atomic uint64_t g_prep_t0, g_prep_t1; static int g_prep_froze;   // (written under g_prep_mu) the hold's start and end
++// The clock of the replay's queue waits (vka_worker.c): the one boot hold can stop the thread that writes an event, so its time does not count. now is read before the
++// bounds, so a start or an end meanwhile cannot move this clock back (from BananaNative 51e1efef, MIT)
++uint64_t vka_pso_active_ns(void) {
++    uint64_t now = now_ns(), start = atomic_load(&g_prep_t0);
++    return qs_active_ns(now, start, atomic_load(&g_prep_t1));
++}
+ // The guest clock stands still while the hold runs (hle_os.c reason 3, the host's prepare step; upstream nxnative 8d888054f): the game's render thread waits in its
+ // submission, but its other threads go on, and one that bounds its wait for the render thread by the frame's budget (nn::os::GetSystemTick) skipped hundreds of frames
+ // over a long prepare and moved on to tearing down what frame 1 still drew (Vanillaware's frame loop: 13 Sentinels: Aegis Rim, a SIGSEGV on the Mac). Guest reads of
+@@ -2106,7 +2113,7 @@
+     }
+     if (!why) why = g_pred_why ? g_pred_why : "boot predictions stopped";
+     int was = atomic_exchange(&g_prep, 0);
+-    if (was) prep_clock(0);
++    if (was) { atomic_store(&g_prep_t1, now_ns()); prep_clock(0); }
+     pthread_cond_broadcast(&g_prep_cv);
+     pthread_mutex_unlock(&g_prep_mu);
+     if (!was) return;
+@@ -2737,7 +2744,8 @@
+         pthread_mutex_unlock(&g_mu);
+         return g;
+     }
+-    g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; g->pw_hash = prewarm ? g_pw_build_hash : 0; km_put(&g_gfx, fk, h, g);
++    g = calloc(1, sizeof *g); if (!g) { pthread_mutex_unlock(&g_mu); return NULL; }   // (out of memory: no pipeline, the draw is skipped)
++    g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; g->pw_hash = prewarm ? g_pw_build_hash : 0; km_put(&g_gfx, fk, h, g);
+     pthread_mutex_unlock(&g_mu);
+     uint64_t t_make = now_ns();
+     if (async) {
+@@ -3103,7 +3111,8 @@
+         if (g->busy) busy_wait(g);
+         VkPipeline p = g->p; pthread_mutex_unlock(&g_mu); return p;
+     }
+-    g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; g->pw_hash = prewarm ? g_pw_build_hash : 0; km_put(&g_cs, &k, h, g);
++    g = calloc(1, sizeof *g); if (!g) { pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE; }   // (out of memory: no pipeline, the dispatch is skipped)
++    g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; g->pw_hash = prewarm ? g_pw_build_hash : 0; km_put(&g_cs, &k, h, g);
+     pthread_mutex_unlock(&g_mu);
+     *made = 1;
+     if (async) {
+--- a/dm/gfx/vk_android/vka_qsched.h
++++ b/dm/gfx/vk_android/vka_qsched.h
+@@ -36,6 +36,13 @@
+ enum { QS_WHY_PRESENT, QS_WHY_FORGET, QS_WHY_CPU_WAIT, QS_WHY_SLOTS, QS_WHY_BACKLOG, QS_WHY_TIMEOUT, QS_WHY_PROG, QS_NWHY };
+ static const char *const qs_why_name[QS_NWHY] = {"present", "queue finalized", "CPU wait", "command buffers", "backlog", "park time", "program finalized"};
+ 
++// Only active time counts against a queue wait. The one boot hold can stop the
++// CPU producer before it signals an event. Zero end means the hold is still on.
++static inline uint64_t qs_active_ns(uint64_t now, uint64_t start, uint64_t end) {
++    if (!start || now <= start) return now;
++    return !end || now <= end ? start : now - (end - start);
++}
++
+ // Where a submission cut at a wait goes on: the record after the wait, and the return points of the command lists that called it (innermost last)
+ typedef struct qs_cont { const uint8_t *p; int nret; const uint8_t *ret[QS_NRET]; } qs_cont;
+ typedef struct { const uint8_t *rec; uint64_t fence; } qs_wsnap;   // a WAIT_SYNC record and the fence its sync held when submitted (0: not fenced, the wait passes)
+--- a/dm/gfx/vk_android/vka_sparse.c
++++ b/dm/gfx/vk_android/vka_sparse.c
+@@ -15,8 +15,13 @@
+ // DM_VK_SPARSE_RES=0: dense images as before (read once)
+ #if defined(__ANDROID__)
+ #include "vka.h"
++#include <errno.h>
++#include <fcntl.h>
+ #include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
+ 
++int plat_maps_count(int *max);                // dm/host/plat
+ #define TILE 65536u
+ #define BLOCK_TILES 1024u                     // 64 MiB tile blocks
+ typedef struct { VkDeviceMemory dm; uint32_t type, used; uint64_t bits[BLOCK_TILES / 64]; uint64_t free_at; } tblock;   // free_at: the sparse value after which, empty, it may be freed
+@@ -229,6 +234,28 @@
+     free(s->slot); free(s->tail); free(s);
+ }
+ 
++// Room before a bind batch. While a game fills its memory the phone's free pages can fall to almost none (Mario Kart World on a 12 GB Fold6: 4.4 GB to 18 MB in 12 s, before
++// Android has given pages back). The kernel's GPU driver makes page tables for a bind; when it finds no page the bind fails, and Turnip answers that with a lost device, which
++// ends the game (4 of 6 starts there). Android frees pages by itself within milliseconds, so the batch waits for them, a short while at most.
++// DM_VK_SPARSE_ROOM_MB: the free memory waited for (0 = never wait; 80 is just under the Fold6's low watermark, 83 MiB, so Android is freeing pages whenever this waits); DM_VK_SPARSE_ROOM_MS: the longest wait of one batch
++static int free_mb(void) {   // MemFree in MiB, -1 when not known
++    char b[512]; int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC); if (fd < 0) return -1;
++    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return -1;
++    b[n] = 0; const char *p = strstr(b, "MemFree:"); return p ? (int)(atoll(p + 8) / 1024) : -1;
++}
++static double mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
++static int g_room_mb = -1, g_room_ms;   // (under g_ks)
++static double room_wait(int *first, int *last) {   // the ms waited; the free memory found and left
++    if (g_room_mb < 0) { const char *e = getenv("DM_VK_SPARSE_ROOM_MB"), *m = getenv("DM_VK_SPARSE_ROOM_MS"); g_room_ms = m && *m ? atoi(m) : 400; g_room_mb = e && *e ? atoi(e) : 80; if (g_room_mb < 0) g_room_mb = 0; }
++    *first = *last = free_mb();
++    if (!g_room_mb || *first < 0 || *first >= g_room_mb) return 0;
++    double t0 = mono_ms(), t = 0;
++    while (*last >= 0 && *last < g_room_mb && t < g_room_ms) { usleep(4000); *last = free_mb(); t = mono_ms() - t0; }
++    static double total; static uint32_t n; total += t;
++    if (++n <= 4 || !(n & (n - 1))) VLOG("sparse bind batch: %d MiB of memory free, waited %.0f ms, now %d MiB (%u batches waited, %.0f ms in all; DM_VK_SPARSE_ROOM_MB)", *first, t, *last, n, total);
++    return t;
++}
++
+ // Before a submission of the replay or of an upload batch (caller holds V.qmu): the pending binds to the queue, and the wait the submission adds for the last bind batch
+ // (*nw grows by one when there was any batch: ws / wv / wst have room for one more)
+ // By image, then tile (subresource and offset), then the order they were made: of several binds of one tile in a batch only the last is kept (an unbind then a bind, or the reverse)
+@@ -259,7 +286,8 @@
+         if (ii && oi && ib && ob) {
+             // Everything handed to the queue before: an empty submission signals g_sig + 1 once all of it (and the batch before, which it waits for: a timeline's values are
+             // signalled in order) is done. vkQueueBindSparse does not wait for earlier submissions by itself, and replay parts and upload batches do not all signal V.tl
+-            uint64_t pre = g_sig + 1, n = pre + 1;
++            int room0, room1; room_wait(&room0, &room1);
++            uint64_t pre = g_sig + 1, n = pre + 1; int err = 0;
+             VkPipelineStageFlags pst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+             VkTimelineSemaphoreSubmitInfo pti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = g_sig ? 1 : 0, .pWaitSemaphoreValues = &g_sig,
+                                                  .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &pre};
+@@ -273,11 +301,11 @@
+                 VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &pre, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &n};
+                 VkBindSparseInfo bi = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &ti, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_stl, .imageOpaqueBindCount = no, .pImageOpaqueBinds = oi,
+                                        .imageBindCount = ni, .pImageBinds = ii, .signalSemaphoreCount = 1, .pSignalSemaphores = &g_stl};
+-                r = vk.vkQueueBindSparse(V.q, 1, &bi, VK_NULL_HANDLE);
++                errno = 0; r = vk.vkQueueBindSparse(V.q, 1, &bi, VK_NULL_HANDLE); err = errno;
+             }
+             if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("a sparse bind batch");   // (it takes neither lock)
+-            if (r) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("sparse bind batch of %u tile and %u tail binds: %s %d (kept for the next submission; what is uploaded into those tiles until then is lost until the game writes them again)",
+-                                                                                  g_npi, g_npo, g_sig == pre ? "vkQueueBindSparse" : "the submission before it", r); }
++            if (r) { static _Atomic int k; int maxmaps = 0, maps = plat_maps_count(&maxmaps); if (atomic_fetch_add(&k, 1) < 8) VRED("sparse bind batch of %u tile and %u tail binds: %s %d (errno %d, %d MiB of memory free, %d of %d memory maps; kept for the next submission; what is uploaded into those tiles until then is lost until the game writes them again)",
++                                                                                  g_npi, g_npo, g_sig == pre ? "vkQueueBindSparse" : "the submission before it", r, err, free_mb(), maps, maxmaps); }
+             else {
+                 g_sig = g_sval = n; g_nbatch++; g_nbinds += g_npi + g_npo;
+                 for (uint32_t i = 0; i < g_npi; i++) g_pi[i].s->last = n;
+--- a/dm/gfx/vk_android/vka_switches.h
++++ b/dm/gfx/vk_android/vka_switches.h
+@@ -94,7 +94,9 @@
+     X(DM_VK_DEAD_DRAWS,          1, live, draw, "", 0, "0: draws that change nothing (no colour, depth, stencil or memory write, no query counting) are drawn all the same...") \
+     X(DM_VK_DEPTH_BOUNDS,        1, restart, dev, "", 0, "0: ignores NVN's depth bounds (nvnCommandBufferSetDepthBounds), as before they were applied; by default a...") \
+     X(DM_VK_DEVICE_FAULT,        VKS_AT_USE, restart, sync, "", 0, "0: leaves VK_EXT_device_fault off; by default, on a device that has it, a lost device's fault report (the...") \
++    X(DM_VK_DEV_ALLOC,           V.driver_id == VK_DRIVER_ID_MESA_TURNIP, restart, mem, "", 0, "0: the device keeps the driver's own host allocator; 1: a zero-size request gets one shared address...") \
+     X(DM_VK_DIRECT_POOLS,        1, live, tex, "", 0, "Resolve direct descriptors against the pools selected by the executing queue") \
++    X(DM_VK_DIRTY_IMAGE,         0, live, tex, "", 0, "1: textures with the IMAGE flag first used as a sample are tracked too (profile key tex_dirty_upload)") \
+     X(DM_VK_DISPATCH_LOG,        0, live, draw, "", 0, "1: logs one line per dispatch (its index in the frame, shader key, groups, workgroup size, shared memory,...") \
+     X(DM_VK_DISPATCH_ORDER,      0, live, sync, "", 0, "1: records a full barrier after every compute dispatch, as before 2026-11-09; default 0: the barrier after a...") \
+     X(DM_VK_DISPATCH_SKIP,       VKS_AT_USE, live, draw, "", 0, "=<from>[,<to>]: dispatches from..to of each frame (by DM_VK_DISPATCH_LOG's index; default to the end) are...") \
+--- a/dm/gfx/vk_android/vka_tbuf.c
++++ b/dm/gfx/vk_android/vka_tbuf.c
+@@ -40,7 +40,7 @@
+ typedef struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView v; uint64_t last; } tview;
+ static tview g_v[NVIEW]; static int g_nv; static uint32_t g_vgen;
+ static void destroy_view(void *a) { vk.vkDestroyBufferView(V.dev, (VkBufferView)a, NULL); }
+-static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last(), destroy_view, (void *)v); }
++static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last() + 1, destroy_view, (void *)v); }
+ // DM_VK_TBUF (live; A/B): 1 (default) binds buffer textures as above, 2 leaves the storage texel buffers unbound (shaders read buffer textures but write none), 0 binds none (as before)
+ static int tbuf_mode(void) { return VKA_ENV("DM_VK_TBUF", 1); }
+ // The offset a view of texels of bpb bytes may start at. The segment buffers have both texel buffer usages (vka_mem.c), so both rules apply: minTexelBufferOffsetAlignment, or
+@@ -105,7 +105,7 @@
+     if (x->mem) vk.vkFreeMemory(V.dev, x->mem, NULL);
+     free(x);
+ }
+-static void retire_img(const timg *x) { timg *c = malloc(sizeof *c); if (!c) return; *c = *x; vka_after(vka_fence_last(), destroy_img, c); }
++static void retire_img(const timg *x) { timg *c = malloc(sizeof *c); if (!c) return; *c = *x; vka_after(vka_fence_last() + 1, destroy_img, c); }
+ // The image shapes a buffer texture can be read as: 2D (rows of ROW texels) or 1D, no array, multisample or depth compare
+ static int shape(uint8_t dim, int *is2d) {
+     if (dim & (DMSH_VK_DIM_ARRAY | DMSH_VK_DIM_MS | DMSH_VK_DIM_DEPTH)) return 0;
+--- a/dm/gfx/vk_android/vka_tex.c
++++ b/dm/gfx/vk_android/vka_tex.c
+@@ -673,6 +673,7 @@
+     return vkfl_has(&a->fl, a->f.vk, v);
+ }
+ static int vl_learn(VkFormat a, VkFormat b, uint32_t w, uint32_t h);
++int nvn_pool_registration_live(const tex_t *t, uint64_t gen);   // hle_nvn.c
+ static pthread_mutex_t g_vlmu;
+ static int same_shape(const vka_img *a, const tex_t *t, const vka_fmt *f, int learn) {   // learn = 0: a diagnostic's question (vka_cap_shared), nothing learned or logged
+     if (a->mem != t->mem || a->d.target != t->d.target || a->d.width != t->d.width || a->d.height != t->d.height || a->d.depth != t->d.depth || a->d.levels != t->d.levels || a->d.samples != t->d.samples) return 0;
+@@ -704,13 +705,13 @@
+ // format and size takes the other format in its list (MUTABLE_FORMAT; that image loses UBWC). The pairs are kept in $DM_TEMP/vk_view_formats.txt, so the next run makes
+ // the image right from its first use. Meanwhile the texture gets its own image (same_shape), and a view keeps the fallback to the image's own format ([RED]) for the life
+ // of an image made before the pair was learned (its views are in use; replacing it would mean rebinding every view and descriptor); so it stays in a run without DM_TEMP,
+-// once the table is full (64 pairs) or with 4 formats learned for that image format and size (VL_PER_IMAGE).
++// once the table is full (NVL pairs) or with 4 formats learned for that image format and size (VL_PER_IMAGE).
+ // A pair is taken (learned, or read from the file) only when both formats are uncompressed colour formats (kind 0) of one texel size: a format list may hold only formats
+ // compatible with the image's, and a bad pair in the file (an older build's, a hand edit) would break that rule on every image of its format in every run. The file is
+ // written whole (a temporary file renamed over it), so a run that ends while writing leaves the old one. DM_VK_VIEW_LEARN=0: nothing learned or read (views in the image's
+ // own format, as before)
+ typedef struct { VkFormat a, b; uint32_t w, h; } vlearn;
+-enum { NVL = 64 };
++enum { NVL = 2048 };   // 3DECKER-NX: 64 before (upstream Peanuts Native PR #3555): a game with many target sizes filled it, and every later view fell back to the image's own format
+ static vlearn g_vl[NVL]; static int g_nvl, g_vl_loaded; static char g_vl_path[1024]; static pthread_mutex_t g_vlmu = PTHREAD_MUTEX_INITIALIZER;
+ enum { VL_PER_IMAGE = VKFL_MAX };   // learned formats one image takes at most (vka_img.fl.x)   // under g_vlmu
+ static int vl_bytes(VkFormat v) {   // bytes per texel of an uncompressed colour (kind 0..2) format of the textures (an image's own format or its sRGB view format), else 0
+@@ -773,7 +774,7 @@
+     int same = 0;
+     for (int i = 0; i < g_nvl; i++) { if (g_vl[i].a == a && g_vl[i].b == b && g_vl[i].w == w && g_vl[i].h == h) return 0; same += g_vl[i].a == a && g_vl[i].w == w && g_vl[i].h == h; }
+     if (g_nvl == NVL || same >= VL_PER_IMAGE) {
+-        static int nr; if (nr++ < 4) VRED("learned view formats: VkFormat %d as a view of VkFormat %d (%ux%u) not learned: %s", b, a, w, h, same >= VL_PER_IMAGE ? "that image format and size has 4 already" : "the table is full (64 pairs)");
++        static int nr; if (nr++ < 4) VRED("learned view formats: VkFormat %d as a view of VkFormat %d (%ux%u) not learned: %s", b, a, w, h, same >= VL_PER_IMAGE ? "that image format and size has 4 already" : "the table is full");
+         return 0;
+     }
+     g_vl[g_nvl++] = (vlearn){a, b, w, h};
+@@ -1206,8 +1207,11 @@
+     // those of nvn2_sampled_content and ft_add, which the merged change left out (its review): a texture in a pool (without one pf says nothing, and ft_add never
+     // registered it), not linear, and no GPU-written image over its storage (a render target or copy destination sampled through another texture: its storage is
+     // stale, and an upload would replace what the GPU drew). A compressed texture stays in: with empty storage it is uploaded from its (zero) storage either way
+-    // (vka_tex_new, Vulkan cannot clear it), a GPU copy into it ends its tracking (gpu_owned), and left out, a CPU fill after its first sample would never be seen
+-    else if (DM_GAME_TEX_DIRTY_UPLOAD && sampled && t->pool && !linear && !(d->flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE))
++    // (vka_tex_new, Vulkan cannot clear it), a GPU copy into it ends its tracking (gpu_owned), and left out, a CPU fill after its first sample would never be seen.
++    // 3DECKER-NX: DM_VK_DIRTY_IMAGE=1 takes a texture with the IMAGE flag too when its first use is a sample (upstream Peanuts Native PR #3230): Tears of the Kingdom gives its
++    // effect textures the flag and registers them before their data is in memory, so rain and smoke stayed cleared images
++    else if (DM_GAME_TEX_DIRTY_UPLOAD && sampled && t->pool && !linear && !(d->flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE))
++             && (!(d->flags & NVN_TEXTURE_FLAGS_IMAGE) || VKA_ENV("DM_VK_DIRTY_IMAGE", 0))
+              && !(pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) && !gpu_image_over(t->mem)) want = ST_TRACK;
+     else if (!(d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->pool && ((pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) || nvn_flushed(t->mem, t->L.size))
+              && mem_any_mapped(c, t)) want = ST_FILL;
+@@ -3779,7 +3783,7 @@
+         for (int id = 1; id < g_ntreg; id++) {
+             const treg_ent *te = &g_treg[id];
+             if (!eager && !oot_light_atlas(te)) continue;
+-            if (!te->t.serial || (te->t.pool && te->pgen && nvn_pool_live(te->t.pool, NULL, NULL) != te->pgen)) continue;   // (a finalized pool's slot has the null view: treg_dead)
++            if (!te->t.serial || (te->t.pool && te->pgen && !nvn_pool_registration_live(&te->t, te->pgen))) continue;   // (a finalized pool's slot has the null view: treg_dead)
+             smap_ent *se = map_get(te->t.serial);
+             if (se && se->im && se->im->pool_frame != cur_frame) { se->im->pool_frame = cur_frame; npool++; }
+         }
+@@ -4546,11 +4550,13 @@
+     int nz = r->depth ? r->depth : 1;
+     // The raw guest bytes are only the image's texels when no conversion lies between them (depth/stencil, video, a mapped format: the whole-image upload handles those),
+     // and only valid Vulkan usage inside the image: otherwise the storage holds the write and the next prepare reads all of it
+-    uint32_t lw = im->w >> level ? im->w >> level : 1, lh = im->h >> level ? im->h >> level : 1;
++    uint32_t lw = level < 32 && im->w >> level ? im->w >> level : 1, lh = level < 32 && im->h >> level ? im->h >> level : 1;   // (from BananaNative b14e3a03ce (MIT): no shift past 31 bits)
+     // (an image from a finer texture level, a soft or sparse texture's: im->base, its levels are not the texture's; the whole re-upload maps them)
+-    if (f->kind >= 3 || im->m.z || im->is_video || im->base || level >= im->levels || layer0 + (unsigned)r->zoffset + (unsigned)nz > im->layers ||
++    if (f->kind >= 3 || im->m.z || im->is_video || im->base || level >= im->levels || r->zoffset < 0 || nz < 0 || (uint64_t)layer0 + (unsigned)r->zoffset + (unsigned)nz > im->layers ||
+         r->xoffset < 0 || r->yoffset < 0 || r->width <= 0 || r->height <= 0 ||
+-        (uint64_t)r->xoffset + (uint64_t)r->width > lw || (uint64_t)r->yoffset + (uint64_t)r->height > lh) {
++        (uint64_t)r->xoffset + (uint64_t)r->width > lw || (uint64_t)r->yoffset + (uint64_t)r->height > lh ||
++        // a compressed copy (Vulkan): offsets on block corners, an extent of whole blocks or one reaching the level's edge
++        r->xoffset % f->bw || r->yoffset % f->bh || (r->width % f->bw && (uint32_t)(r->xoffset + r->width) != lw) || (r->height % f->bh && (uint32_t)(r->yoffset + r->height) != lh)) {
+         redo_add_locked(im);
+         pthread_mutex_unlock(&g_tmu);
+         return;
+@@ -4723,7 +4729,7 @@
+ static void pfb_hit(int id, uint64_t frame, uint64_t fence, uint64_t read_frame, uint64_t read_fence) {
+     if (id <= 0 || id >= g_ntreg || (uint32_t)id >= g_ntex_slots) return;
+     const treg_ent *e = &g_treg[id];
+-    if (!e->t.serial || e->img || (e->t.pool && e->pgen && nvn_pool_live(e->t.pool, NULL, NULL) != e->pgen)) return;   // (a storage image's ID is another table; a finalized pool's: null)
++    if (!e->t.serial || e->img || (e->t.pool && e->pgen && !nvn_pool_registration_live(&e->t, e->pgen))) return;   // (a storage image's ID is another table; a finalized pool's: null)
+     g_pfb_hits++;
+     smap_ent *se = map_get(e->t.serial); vka_img *im = se ? se->im : NULL;
+     if (im) { if (im->last_frame < frame) im->last_frame = frame; if (im->last_fence < fence) im->last_fence = fence; if (im->pfb_frame < read_frame) im->pfb_frame = read_frame; }
+@@ -5099,7 +5105,7 @@
+ // registered again is dirty again. pgen 0: its pool was not live at the registration (registered before the pool's Initialize, or after its Finalize): not dead by this
+ // test, but storage_mode makes it zero texels while the pool is not live. The caller holds nvn_pool_use from this check until the image is made and uploaded
+ static int treg_dead(int id, const treg_ent *e) {
+-    int dead = e->t.pool && e->pgen && nvn_pool_live(e->t.pool, NULL, NULL) != e->pgen;
++    int dead = e->t.pool && e->pgen && !nvn_pool_registration_live(&e->t, e->pgen);   // (3DECKER-NX: a pool made again over the same storage keeps its textures)
+     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOGQ(tex, "texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
+     return dead;
+ }
+@@ -6625,6 +6631,7 @@
+ // (hle_nvn.c read_texels: the game has waited for the GPU, as NVN requires; row and img are dst's pitches)
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+     if (!t || !r || !dst || !VKA_ENV("DM_VK_READTEXELS", 1)) return;
++    if (level >= 32 || level >= d_levels_of(t)) return;   // (from BananaNative b14e3a03ce (MIT)) a level past the texture's (or a shift past 31 bits) reads nothing
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     int nz = r->depth > 0 ? r->depth : 1, is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+     if (!bpb || r->width <= 0) return;
+--- a/dm/gfx/vk_android/vka_worker.c
++++ b/dm/gfx/vk_android/vka_worker.c
+@@ -87,14 +87,14 @@
+ static _Atomic uint64_t g_park_min = UINT64_MAX, g_cpu_want; static _Atomic int g_cpu_nwait; static uint64_t g_stuck_t;   // what a park holds back; the highest fence CPU threads block on, how many; since when the worker is stuck
+ static int g_kick;   // (under g_mu) an event word written on the CPU
+ static uint64_t qs_done_cb(void *c) { (void)c; return vka_done(); }
+-static uint64_t qs_now_cb(void *c) { (void)c; return wns(); }
++static uint64_t qs_now_cb(void *c) { (void)c; return vka_pso_active_ns(); }
+ static void qs_timeout_cb(void *c, const qs_sub *s) {
+     (void)c; static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+     if (k > 8 && (k & (k - 1))) return;
+     if (s->wkind == 1) VRED("a GPU wait parked queue %llu for %.0f ms: its producer did not come (event %p: wants %s %u, holds %u; fence %llu): released (%llu so far)",
+-                            (unsigned long long)s->serial, (wns() - s->t_park) / 1e6, (const void *)s->word, s->mode ? ">= (wrapping)" : "==", s->value, *s->word, (unsigned long long)s->fence, (unsigned long long)k);
++                            (unsigned long long)s->serial, (vka_pso_active_ns() - s->t_park) / 1e6, (const void *)s->word, s->mode ? ">= (wrapping)" : "==", s->value, *s->word, (unsigned long long)s->fence, (unsigned long long)k);
+     else VRED("a GPU wait parked queue %llu for %.0f ms: fence %llu was not handed to the queue (submission fence %llu): released (%llu so far)", (unsigned long long)s->serial,
+-              (wns() - s->t_park) / 1e6, (unsigned long long)s->wfence, (unsigned long long)s->fence, (unsigned long long)k);
++              (vka_pso_active_ns() - s->t_park) / 1e6, (unsigned long long)s->wfence, (unsigned long long)s->fence, (unsigned long long)k);
+ }
+ static void qs_publish(void) { atomic_store(&g_park_min, qs_park_min(&g_qs)); }
+ // ---------- The GPU-wait trace ----------
+@@ -167,7 +167,7 @@
+ // A park, a release, a wait that held at once: what the replay sees and from where (a queued signal: by which submission; 0 = the word in memory)
+ static void qt_wait(int kind, const qs_sub *s, const volatile uint32_t *w, uint32_t mode, uint32_t value, uint32_t a) {
+     qs_ev *e = qs_ev_find(&g_qs, w); uint64_t by = e && e->fence > vka_done() ? e->fence : 0;
+-    vka_qtrace(kind, s->serial, s->fence, kind == QT_RELEASE ? (wns() - s->t_park) / 1000 : by, kind == QT_RELEASE ? mode : a, value, qs_ev_value(&g_qs, w), *w, w);
++    vka_qtrace(kind, s->serial, s->fence, kind == QT_RELEASE ? (vka_pso_active_ns() - s->t_park) / 1000 : by, kind == QT_RELEASE ? mode : a, value, qs_ev_value(&g_qs, w), *w, w);
+ }
+ // DM_VK_EVENT_LOG=n (restart): the first n parks and releases, with the wait, the value it saw and the submission replayed last (the producer, for a release)
+ static int g_evlog; static uint64_t g_last_serial, g_last_fence;
+@@ -190,7 +190,7 @@
+     if (!what) VLOG("GPU wait: queue %llu submission %llu parked %s at %s; last replayed: queue %llu submission %llu", (unsigned long long)s->serial, (unsigned long long)s->fence,
+                     !s->hi && !s->resumed ? "whole" : "after a cut", w, (unsigned long long)g_last_serial, (unsigned long long)g_last_fence);
+     else VLOG("GPU wait: queue %llu submission %llu goes on after %.2f ms (%s) after queue %llu submission %llu", (unsigned long long)s->serial, (unsigned long long)s->fence,
+-              (wns() - s->t_park) / 1e6, w, (unsigned long long)g_last_serial, (unsigned long long)g_last_fence);
++              (vka_pso_active_ns() - s->t_park) / 1e6, w, (unsigned long long)g_last_serial, (unsigned long long)g_last_fence);
+ }
+ static int qs_run_cb(void *c, qs_sub *s) {
+     (void)c;
+@@ -278,8 +278,8 @@
+     int moved = qs_poll(&g_qs);
+     uint64_t want = vka_worker_cpu_blocked();
+     if (moved || have || !qs_parked(&g_qs) || !want || want < qs_park_min(&g_qs)) g_stuck_t = 0;
+-    else if (!g_stuck_t) g_stuck_t = wns();
+-    else if (wns() - g_stuck_t >= QS_STUCK_NS) { qs_force_all(&g_qs, QS_WHY_CPU_WAIT); g_stuck_t = 0; }
++    else if (!g_stuck_t) g_stuck_t = vka_pso_active_ns();
++    else if (vka_pso_active_ns() - g_stuck_t >= QS_STUCK_NS) { qs_force_all(&g_qs, QS_WHY_CPU_WAIT); g_stuck_t = 0; }
+     qs_publish();
+ }
+ static void qs_stats(uint64_t ticket) {
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -14,7 +14,7 @@
+ #include <stdatomic.h>
+ #include <unistd.h>
+ 
+-enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000 };
++enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000, AO_MAXCH = 8 };   // AO_MAXCH: the most channels an AudioOut takes (the silent sink's scratch holds that many)
+ enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
+ 
+ typedef struct { void *ptr; uint64_t cap, size; } gbuf;     // The first 24 bytes written into the guest AudioOutBuffer
+@@ -448,7 +448,7 @@
+ // making it up would pull hundreds of times in one go (seconds' worth), releasing all of the game's buffers and logging hundreds of underruns; a suspended console does not play that stretch either
+ __attribute__((weak)) int dm_guest_suspended(void) { return 0; }   // hle_os.c's; the audio unit tests link this file without it
+ static void *null_sink(void *p) {
+-    aout *a = p; uint8_t scratch[RATE / 200 * 2 * 8]; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // paces the game's audio in real time
++    aout *a = p; uint8_t scratch[RATE / 200 * 2 * AO_MAXCH]; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // paces the game's audio in real time
+     uint64_t bytes = (uint64_t)RATE / 200 * 2 * a->ch, t = now_ns();
+     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
+         // The app suspended (dm_guest_suspend): its audio threads stand still and nothing needs pacing; a pull every 5 ms would wake this thread 200 times a second for
+@@ -574,6 +574,7 @@
+     static _Atomic int nopen;
+     int ch = *(const uint16_t *)(param + 4); int rate = *(const int32_t *)param;
+     if (!ch) ch = 2;
++    if (ch > AO_MAXCH) { LOG("[RED] AudioOut channel count %d: not supported (%d at most), the open fails", ch, AO_MAXCH); return RES_FAIL; }
+     if (rate && rate != RATE) die("AudioOut sample rate %d not supported (48 kHz only)", rate);
+     aout *a = calloc(1, sizeof *a);
+     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch;
+@@ -800,7 +801,8 @@
+     int f = fmt[0], ch = fmt[1], rate = fmt[2];
+     if (f != OS_FLOAT && f != OS_PCM16) { LOG("[RED] OutputStream sample format %d: not supported, the open fails", f); return RES_FAIL; }
+     if (rate && rate != RATE) { LOG("[RED] OutputStream sample rate %d: not supported (48 kHz only), the open fails", rate); return RES_FAIL; }
+-    if (ch <= 0 || frames <= 0) return RES_FAIL;
++    if (ch <= 0 || ch > AO_MAXCH) { LOG("[RED] OutputStream channel count %d: not supported (1 to %d), the open fails", ch, AO_MAXCH); return RES_FAIL; }
++    if (frames <= 0) return RES_FAIL;
+     ostream *o = calloc(1, sizeof *o); if (!o) die("OutputStream calloc");
+     pthread_mutex_init(&o->m, NULL); o->ch = ch; o->fmt = f; o->cap = frames; o->state = OS_STOPPED;
+     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;
+--- a/dm/host/hle_codec_video.c
++++ b/dm/host/hle_codec_video.c
+@@ -335,7 +335,9 @@
+ }
+ static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
+ static Result cv_pool_init(void *t, void *mem, uint64_t size, const cv_pref *p, uint32_t n) {
+-    cv_pool *o = calloc(1, sizeof *o); o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = calloc(o->count, sizeof *o->img); o->mem = mem; o->size = size;
++    cv_pool *o = calloc(1, sizeof *o); vpx_image_t **img = o ? calloc(n ? n : 1, sizeof *img) : NULL;
++    if (!img) { free(o); *(cv_pool **)t = NULL; LOG("[RED] nn::codec: no memory for an image pool of %u pictures, the pool is not made", n); return RES_FAIL; }   // n is the game's
++    o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = img; o->mem = mem; o->size = size;
+     *(cv_pool **)t = o;
+     pthread_mutex_lock(&g_active_pools_mu);
+     for (int i = 0; i < 64; i++) {
+@@ -368,7 +370,7 @@
+ }
+ HLE_FORCE("_ZN2nn5codec36GetDecoderImagePoolNativeImageHandleEPKNS0_25VideoDecoderImagePoolTypeEj", "a handle the host's nvnNativeImage knows; the pool keeps its pictures as RGBA from now on",
+           uint32_t, h_cv_native, const void *t, uint32_t i) {
+-    cv_pool *p = pool_of(t); if (!p || i >= p->count) return 0;
++    cv_pool *p = pool_of(t); if (!p || i >= p->count || i > 0xff) return 0;   // the handle keeps the picture in its low 8 bits
+     pthread_mutex_lock(&g_cv_mu);
+     if (!p->slot) for (int k = 0; k < 256; k++) if (!g_cv_pools[k]) { g_cv_pools[k] = p; p->slot = k + 1; break; }
+     pthread_mutex_unlock(&g_cv_mu);
+@@ -492,7 +494,9 @@
+     if (x || y || ystride != w || uvstride != w || ysize < (uint64_t)w * h || uvsize < (uint64_t)w * h / 2) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole tight pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
+     if (!im) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
+     if ((uint8_t *)uvdst == (uint8_t *)ydst + (size_t)w * h) { md_nv12(im, ydst, w, h); return 0; }
+-    uint8_t *tmp = malloc((size_t)w * h * 3 / 2); md_nv12(im, tmp, w, h);
++    uint8_t *tmp = malloc((size_t)w * h * 3 / 2);
++    if (!tmp) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }   // no memory: black, as for a buffer with no picture
++    md_nv12(im, tmp, w, h);
+     memcpy(ydst, tmp, (size_t)w * h); memcpy(uvdst, tmp + (size_t)w * h, (size_t)w * h / 2); free(tmp);
+     return 0;
+ }

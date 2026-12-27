@@ -34,6 +34,17 @@ endforeach()
 
 # ---- The host's C sources: android/host/CMakeLists.txt's list, with front_android.c and the JNI bindings replaced ----
 file(GLOB HOST_C CONFIGURE_DEPENDS ${HOST}/*.c)
+# 32-bit games (dm/host/a32): the runtime of the code dm/tools/a32 translates. Its assembly is ELF already; the bridge places arguments by the kinds hostsigs.py reads
+# from the host's own declarations
+file(GLOB HOST_A32_C CONFIGURE_DEPENDS ${HOST}/a32/*.c)
+list(APPEND HOST_C ${HOST_A32_C} ${GEN}/a32/a32_hostsigs.h)
+list(APPEND ASM_OUT ${HOST}/a32/a32_entry.S ${HOST}/a32/a32_hostcall.S)
+file(GLOB_RECURSE A32_SIG_SRC CONFIGURE_DEPENDS ${HOST}/*.c ${GFX}/nvn/*.c)
+add_custom_command(OUTPUT ${GEN}/a32/a32_hostsigs.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}/a32
+  COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${ROOT}/dm/tools ${Python3_EXECUTABLE} -m a32.hostsigs ${GEN}/a32/a32_hostsigs.h
+  DEPENDS ${A32_SIG_SRC} ${ROOT}/dm/tools/a32/hostsigs.py ${ROOT}/dm/gfx/nvn/nvn_protos.h ${ROOT}/dm/gfx/nvn/include/nvn.h ${ROOT}/dm/gfx/nvn/names.txt)
+set_source_files_properties(${HOST}/a32/a32_host_app.c PROPERTIES OBJECT_DEPENDS ${GEN}/a32/a32_hostsigs.h INCLUDE_DIRECTORIES ${GEN}/a32)
 list(REMOVE_ITEM HOST_C ${HOST}/hle_movie_avc.c)   # VideoToolbox: movie_avc_android.c (over pnl_mediacodec.c) stands in
 list(APPEND HOST_C ${HOST}/plat/plat_android.c ${HOST}/plat/movie_avc_android.c ${PNL}/front_linux.c)
 file(GLOB HOST_ANDROID_C CONFIGURE_DEPENDS ${HOST}/android/*.c)
@@ -42,6 +53,17 @@ list(APPEND HOST_C ${HOST_ANDROID_C})
 foreach(f peanuts peanuts_nup peanuts_services peanuts_graph peanuts_frametime peanuts_audiosync peanuts_audiovoice peanuts_gpufloor peanuts_amiibo peanuts_shaderwatch peanuts_local)
   list(APPEND HOST_C ${ROOT}/dm/peanuts/${f}.c)
 endforeach()
+# ---- Rustendo (online play): dm/peanuts/net with Mbed TLS, as the Android build has them; its hooks answer only when the launcher starts a game online (PN_ONLINE=1) ----
+file(GLOB PN_NET_C CONFIGURE_DEPENDS ${ROOT}/dm/peanuts/net/*.c)
+file(GLOB PN_MBEDTLS_C CONFIGURE_DEPENDS ${ROOT}/dm/peanuts/third_party/mbedtls/library/*.c)
+set(PN_MBEDTLS_INC ${ROOT}/dm/peanuts/third_party/mbedtls/include ${ROOT}/dm/peanuts/net)
+set_source_files_properties(${PN_NET_C} PROPERTIES INCLUDE_DIRECTORIES "${PN_MBEDTLS_INC}" COMPILE_DEFINITIONS "MBEDTLS_USER_CONFIG_FILE=\"pn_mbedtls_config.h\"")
+list(APPEND HOST_C ${PN_NET_C})
+add_library(pn_mbedtls STATIC ${PN_MBEDTLS_C})
+target_include_directories(pn_mbedtls PRIVATE ${PN_MBEDTLS_INC})
+target_compile_options(pn_mbedtls PRIVATE -O2 -w -fvisibility=hidden -fPIC)
+target_compile_definitions(pn_mbedtls PRIVATE _GNU_SOURCE "MBEDTLS_USER_CONFIG_FILE=\"pn_mbedtls_config.h\"")
+
 set(NSP_C ${ROOT}/dm/peanuts/peanuts_nsp.c ${ROOT}/dm/peanuts/import/nx_nca.c ${ROOT}/dm/peanuts/import/nx_crypto.c ${ROOT}/dm/peanuts/import/nx_lz4.c)
 set_source_files_properties(${NSP_C} PROPERTIES COMPILE_OPTIONS -O2)
 list(APPEND HOST_C ${NSP_C})
@@ -56,12 +78,25 @@ if(EXISTS "${COOP_DIR}/coop.h")
     list(APPEND HOST_C "${COOP_DIR}/coop_${part}.c")
   endforeach()
   set(NX_COOP_VENDOR 1)
+  set_source_files_properties(${COOP_DIR}/coop_ldn.c PROPERTIES COMPILE_DEFINITIONS COOP_INTERNET_PLAY)   # online rooms (runtime/online); off unless the launcher asks (DM_COOP_INTERNET=1)
 else()
   message(STATUS "co-op module not found: local wireless stays offline")
 endif()
 set_source_files_properties(${HOST}/main.c PROPERTIES COMPILE_DEFINITIONS "main=dm_host_main")   # the program's main is peanuts-run's
 
 file(GLOB GFX_C CONFIGURE_DEPENDS ${GFX}/*.c ${GFX}/nvn/*.c ${GFX}/tex/*.c ${GFX}/vk_android/*.c ${GFX}/vk_android/lsfg/*.c)
+# ZeroFG (frame generation), from Peanuts Native 0.2.3's vendored copy (ci/build.sh puts it there), used under Apache-2.0; its shipped shaders
+if(EXISTS "${TP}/zerofg/CMakeLists.txt")
+  set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
+  set(ZEROFG_VULKAN_HEADERS_DIR ${TP}/vulkan-headers/include CACHE PATH "" FORCE)
+  add_subdirectory(${TP}/zerofg ${CMAKE_CURRENT_BINARY_DIR}/zerofg EXCLUDE_FROM_ALL)
+  target_compile_options(zerofg PRIVATE -O2 -w -fvisibility=hidden -fPIC)
+  add_library(pnl_zerofg_c STATIC ${GFX}/vk_android/zerofg/zerofg_c.cc)
+  target_compile_options(pnl_zerofg_c PRIVATE -O2 -w -fvisibility=hidden -fPIC)
+  target_link_libraries(pnl_zerofg_c PUBLIC zerofg::zerofg)
+  target_include_directories(pnl_zerofg_c PRIVATE ${TP}/vulkan-headers/include)
+  set(PNL_ZEROFG pnl_zerofg_c)
+endif()
 file(GLOB VKA_C ${GFX}/vk_android/*.c)
 set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS -O2)
 
@@ -98,7 +133,7 @@ add_library(nxhost STATIC ${HOST_C} ${GFX_C} ${ASM_OUT} ${PROFILE_DIR}/profile_r
 target_include_directories(nxhost BEFORE PRIVATE ${SHIM})
 target_include_directories(nxhost PRIVATE ${GEN_INC} ${GEN} ${PROFILE_DIR} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config
   ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${COOP_DIR} ${PNL_PREFIX}/include)
-target_compile_definitions(nxhost PRIVATE __ANDROID__=1 PEANUTS_LINUX=1 _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} NX_LSFG)
+target_compile_definitions(nxhost PRIVATE __ANDROID__=1 PEANUTS_LINUX=1 _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} NX_LSFG $<$<BOOL:${PNL_ZEROFG}>:NX_ZEROFG>)
 target_compile_options(nxhost PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden -fPIC -fno-strict-aliasing
   -Wno-unused-variable -Wno-unused-but-set-variable -Wno-stringop-truncation -Wno-format-truncation -Wno-misleading-indentation -Wno-maybe-uninitialized
   -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-address-of-packed-member -Wno-array-bounds -Wno-stringop-overflow -Wno-dangling-pointer
@@ -133,20 +168,20 @@ string(REPLACE ";" ":" PNL_MOD_LIBS_STR "${PNL_MOD_LIBS}")
 set_source_files_properties(${HOST}/hle_mod.c PROPERTIES COMPILE_DEFINITIONS "DM_MOD_LIBS=\"${PNL_MOD_LIBS_STR}\"")
 
 # ---- The Linux glue: shims on SDL3 / FFmpeg / glibc (no __ANDROID__ here: SDL's headers would take it for Android) ----
-add_library(pnl_shim STATIC ${PNL}/pnl_window.c ${PNL}/pnl_aaudio.c ${PNL}/pnl_mediacodec.c ${PNL}/pnl_misc.c ${PNL}/pnl_companion.c)
+add_library(pnl_shim STATIC ${PNL}/pnl_window.c ${PNL}/pnl_aaudio.c ${PNL}/pnl_mediacodec.c ${PNL}/pnl_misc.c ${PNL}/pnl_log.c ${PNL}/pnl_companion.c ${PNL}/pnl_cores.c)
 target_include_directories(pnl_shim PRIVATE ${SHIM} ${PNL} ${PNL_PREFIX}/include ${TP}/vulkan-headers/include)
 target_compile_options(pnl_shim PRIVATE -O2 -g -Wall -fPIC)
 target_compile_definitions(pnl_shim PRIVATE _GNU_SOURCE)
 
 # ---- peanuts-run: pnl_tls.c FIRST (its thread-local word must lead the executable's TLS segment: pnl_tls.c) ----
 # The host goes in whole (--whole-archive: its HLE tables are sections every object adds to, reached by no symbol), after pnl_tls.o and pnl_run.o
-add_executable(peanuts-run ${PNL}/pnl_tls.c ${PNL}/pnl_run.c ${PNL}/pnl_menu.c ${PNL}/pnl_amiibo.c ${PNL}/pnl_stats.c)
+add_executable(peanuts-run ${PNL}/pnl_tls.c ${PNL}/pnl_run.c ${PNL}/pnl_menu.c ${PNL}/pnl_journal.c ${PNL}/pnl_turbo.c ${PNL}/pnl_amiibo.c ${PNL}/pnl_stats.c ${PNL}/pnl_splash.c)
 set_source_files_properties(${PNL}/pnl_menu.c ${PNL}/pnl_stats.c PROPERTIES COMPILE_OPTIONS "-Wno-unused-function")   # (stb_truetype: the parts the menu does not use)
 target_include_directories(peanuts-run PRIVATE ${SHIM} ${PNL} ${HOST}/android ${HOST} ${PNL_PREFIX}/include)
 target_compile_options(peanuts-run PRIVATE -O2 -g -Wall)
 set_target_properties(peanuts-run PROPERTIES LINKER_LANGUAGE CXX)
 target_link_directories(peanuts-run PRIVATE ${PNL_PREFIX}/lib)
-target_link_libraries(peanuts-run PRIVATE -Wl,--whole-archive nxhost -Wl,--no-whole-archive pnl_shim peanuts_rt vpx dav1d zstddec ${PNL_PREFIX}/lib/libavcodec.a ${PNL_PREFIX}/lib/libavutil.a SDL3
+target_link_libraries(peanuts-run PRIVATE -Wl,--whole-archive nxhost -Wl,--no-whole-archive ${PNL_ZEROFG} pn_mbedtls pnl_shim peanuts_rt vpx dav1d zstddec ${PNL_PREFIX}/lib/libavcodec.a ${PNL_PREFIX}/lib/libavutil.a SDL3
   ${PNL_PREFIX}/lib/libz.a m dl pthread)
 # Every exported entry point of the host stays (the generic host's weak symbols and tables are reached by name); the program's own libraries next to it
 target_link_options(peanuts-run PRIVATE -Wl,--no-undefined -Wl,-z,noexecstack -Wl,--build-id -Wl,-rpath,$ORIGIN/../lib -rdynamic)

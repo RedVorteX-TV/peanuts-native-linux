@@ -13,7 +13,7 @@ if(PNL_TEST_LAUNCHER)
   enable_testing()
   add_test(NAME launcher_navigation COMMAND peanuts-native)
 endif()
-add_executable(peanuts-native ${ENTRY} src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
+add_executable(peanuts-native ${ENTRY} src/best.cpp src/sound.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp src/online.cpp src/rustendo.cpp src/gameupd.cpp src/companions.cpp src/kits.cpp src/gamefiles.cpp src/journal.cpp src/shelf.cpp src/mods.cpp src/pictures.cpp
   ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
   ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
 target_include_directories(peanuts-native PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${SDL_PREFIX}/include)
@@ -33,7 +33,7 @@ target_link_options(peanuts-native PRIVATE -Wl,-rpath,$ORIGIN/../lib)
 option(PNL_TEST_LIBRARY "Also build the headless library scan test" OFF)
 if(PNL_TEST_LIBRARY)
   enable_testing()
-  add_executable(pnl-library-test ../tests/library.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp
+  add_executable(pnl-library-test ../tests/library.cpp src/best.cpp src/sound.cpp src/core.cpp src/extras.cpp src/steam.cpp src/mii_render.cpp src/online.cpp src/rustendo.cpp src/gameupd.cpp src/companions.cpp src/kits.cpp src/gamefiles.cpp src/journal.cpp src/shelf.cpp src/mods.cpp src/pictures.cpp
     ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
     ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
   target_include_directories(pnl-library-test PRIVATE src ${IMGUI_DIR} ${STB_DIR} ${SDL_PREFIX}/include)

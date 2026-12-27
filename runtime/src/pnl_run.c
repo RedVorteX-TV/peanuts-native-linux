@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include "input_map.h"   // Android's key, axis and touch numbers (dm/host/android)
 #include "pnl_menu.h"
+#include "pnl_turbo.h"
 
 // ---- The host's launcher interface (dm/host/android/input_android.h, dm/gfx/vk_android/vk_android.h, dm/peanuts) ----
 int nxhost_main(int argc, char **argv);
@@ -50,6 +51,7 @@ int nxhost_input_device_player(int device);
 typedef int (*nxhost_text_input_fn)(void *ctx, const char *title, const char *sub, const char *guide, const char *initial, int max_chars, int min_chars, char *out, int out_cap);
 void nxhost_text_input_callback(nxhost_text_input_fn fn, void *ctx);
 int64_t nxhost_prewarm_progress(void);
+void pnl_splash_start(SDL_Window *win);
 void pn_host_battery_set(int percent, int charging);
 void nxhost_audio_route_changed(void);
 
@@ -151,6 +153,7 @@ static void pad_add(SDL_JoystickID id) {
 }
 static void pad_remove(SDL_JoystickID id) {
     int s = pad_slot(id); if (s < 0) return;
+    pnl_turbo_gone((int)id);
     int was = (int)id; atomic_compare_exchange_strong(&g_builtin, &was, -1);
     nxhost_input_device_removed((int)id);
     SDL_CloseGamepad(g_pads[s].gp); memset(&g_pads[s], 0, sizeof g_pads[s]);
@@ -181,12 +184,12 @@ static void pad_axis(SDL_JoystickID id, SDL_GamepadAxis a, Sint16 v) {
     default: return;
     }
     float f = axis_value(a, v);
-    nxhost_input_axes((int)id, &ax, &f, 1);
+    if (!((ax == AA_LTRIGGER && pnl_turbo_has(AK_BUTTON_L2)) || (ax == AA_RTRIGGER && pnl_turbo_has(AK_BUTTON_R2)))) nxhost_input_axes((int)id, &ax, &f, 1);   // (one that presses by itself is a button only)
     // the triggers are buttons too (ZL / ZR): an analog trigger past the middle presses them, as an Android pad's L2 / R2 keys do
     if (ax == AA_LTRIGGER || ax == AA_RTRIGGER) {
         static uint8_t held[MAXPAD][2]; int s = pad_slot(id); if (s < 0) return;
         int k = ax == AA_LTRIGGER ? 0 : 1, down = f > 0.45f ? 1 : f < 0.35f ? 0 : held[s][k];
-        if (down != held[s][k]) { held[s][k] = (uint8_t)down; nxhost_input_key((int)id, k ? AK_BUTTON_R2 : AK_BUTTON_L2, down); }
+        if (down != held[s][k]) { held[s][k] = (uint8_t)down; pnl_turbo_key((int)id, k ? AK_BUTTON_R2 : AK_BUTTON_L2, down, SDL_GetTicks()); }
     }
 }
 static void pad_sensor(SDL_JoystickID id, int sensor, const float d[3]) {
@@ -352,6 +355,7 @@ void pnl_pad_pulse(float amplitude, int ms) {
     for (int i = 0; i < MAXPAD; i++) if (g_pads[i].gp && g_pads[i].rumble) SDL_RumbleGamepad(g_pads[i].gp, (Uint16)(amplitude * 65535.f), (Uint16)(amplitude * 65535.f), (Uint32)ms);
 }
 void pnl_companion_start(void);
+void pnl_cores_begin(void);
 void pnl_companion_stop(void);
 
 // ---- Quitting ----
@@ -379,6 +383,7 @@ static int menu_button(int b) {
 }
 
 static void quit_now(int code) {
+    pnl_journal_end(SDL_GetTicks());
     note("leaving the game");
     pnl_companion_stop();
     nxhost_lifecycle(0); nxhost_lifecycle(1);   // onPause, onStop: audio and the guest suspend, the replay drains
@@ -387,11 +392,13 @@ static void quit_now(int code) {
     _exit(code);
 }
 
+void pnl_log_limit(void);   // pnl_log.c
 int main(int argc, char **argv) {
     setvbuf(stderr, NULL, _IOLBF, 0);
+    pnl_log_limit();
     int tls = pnl_tls_check();
     if (tls) { note("[RED] this build's thread slot is at tpidr_el0 %+d, not +16: games would crash. Please report this with your system details.", tls); return 3; }
-    if (argc < 2) { fprintf(stderr, "usage: peanuts-run <pack folder>   (normally started by Peanuts Native)\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: peanuts-run <pack folder>   (normally started by Peanuts Native)\n"); extern unsigned pnl_tables_check(void); fprintf(stderr, "takeovers: %u, ok\n", pnl_tables_check()); return 2; }
     // PNL_REPLAY=<capture>: replay a debug capture (Save a debug capture in the in-game menu) instead of playing: the frame redrawn by this build without the game, its
     // colour targets written as PNGs beside it (vka_replay.c nxhost_replay; started by the launcher with the game's own settings). PNL_REPLAY_ARGS: more of its options
     { const char *rp = getenv("PNL_REPLAY");
@@ -456,6 +463,7 @@ int main(int argc, char **argv) {
     ANativeWindow *nw = pnl_window_wrap(win);
     int pw = 0, ph = 0; SDL_GetWindowSizeInPixels(win, &pw, &ph);
     note("window %dx%d on display %d (%s)", pw, ph, di, SDL_GetCurrentVideoDriver());
+    pnl_splash_start(win);   // the launch screen, until the game draws (pnl_splash.c)
     pnl_menu_init(pw, ph, wt);
     g_menu_confirm = g_labelled ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST;
     g_menu_back = g_labelled ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
@@ -473,6 +481,7 @@ int main(int argc, char **argv) {
     pthread_t th; if (pthread_create(&th, &a, host_thread, NULL)) { note("[RED] cannot start the game thread"); return 7; }
     pthread_attr_destroy(&a);
     { char gd[16]; snprintf(gd, sizeof gd, "%d", di); setenv("PNL_GAME_DISPLAY", gd, 1); }
+    pnl_cores_begin();   // the game's busy threads and the fast cores (pnl_cores.c)
     pnl_companion_start();   // the bottom screen, once the game's companion package has loaded
     signal(SIGTERM, on_term); signal(SIGHUP, on_term);
 
@@ -486,9 +495,10 @@ int main(int argc, char **argv) {
     note("in-game menu: press Start + Select together");
     const Uint32 menu_mask = PB(BACK) | PB(START), shoulders = PB(LEFT_SHOULDER) | PB(RIGHT_SHOULDER);
     SDL_WindowID wid = SDL_GetWindowID(win);
+    int turbo = 0;   // a button is pressing by itself (pnl_turbo.c)
     while (!atomic_load(&g_quit)) {
         SDL_Event e;
-        if (!SDL_WaitEventTimeout(&e, 25)) e.type = 0;
+        if (!SDL_WaitEventTimeout(&e, turbo ? 8 : 25)) e.type = 0;
         do {
             switch (e.type) {
             case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: atomic_store(&g_quit, 1); break;
@@ -512,7 +522,7 @@ int main(int argc, char **argv) {
                 if ((g_pads[s].held & menu_mask) == menu_mask && !(g_pads[s].held & shoulders)) {
                     if ((was_held & menu_mask) != menu_mask) {
                         g_pads[s].pend &= ~menu_mask;   // the first of the two, held back, never reaches the game
-                        if (!pnl_menu_is_open()) { pnl_menu_open(); if (pnl_menu_is_open()) release_all(); } else pnl_menu_close();
+                        if (!pnl_menu_is_open()) { pnl_menu_open(); if (pnl_menu_is_open()) { pnl_turbo_release(); release_all(); pnl_journal_menu(SDL_GetTicks()); } } else pnl_menu_close();
                         g_pads[s].menu_since = SDL_GetTicks();
                     }
                     break;
@@ -528,7 +538,7 @@ int main(int argc, char **argv) {
                     if (down) { g_pads[s].pend |= bit; g_pads[s].pend_since = SDL_GetTicks(); break; }
                     if (g_pads[s].pend & bit) { g_pads[s].pend &= ~bit; if (k >= 0) { nxhost_input_key((int)e.gbutton.which, k, true); nxhost_input_key((int)e.gbutton.which, k, false); } break; }   // a quick tap
                 }
-                if (k >= 0) nxhost_input_key((int)e.gbutton.which, k, down);
+                if (k >= 0) pnl_turbo_key((int)e.gbutton.which, k, down, SDL_GetTicks());
                 break; }
             case SDL_EVENT_GAMEPAD_AXIS_MOTION: pad_axis(e.gaxis.which, (SDL_GamepadAxis)e.gaxis.axis, e.gaxis.value); break;
             case SDL_EVENT_GAMEPAD_SENSOR_UPDATE: pad_sensor(e.gsensor.which, e.gsensor.sensor, e.gsensor.data); break;
@@ -566,7 +576,7 @@ int main(int argc, char **argv) {
             for (int b = 0; b < 32; b++) if (g_pads[i].pend >> b & 1) { int k = button_key((SDL_GamepadButton)b); if (k >= 0) nxhost_input_key((int)g_pads[i].id, k, true); }
             g_pads[i].pend = 0;
         }
-        pnl_menu_tick(now);
+        pnl_menu_tick(now); pnl_journal_tick(now, pnl_menu_is_open()); turbo = pnl_turbo_tick(now);
         audio_devices_tick(now);
         if (quit_mask) for (int i = 0; i < MAXPAD; i++) if (g_pads[i].gp && g_pads[i].combo_since && now - g_pads[i].combo_since >= 1500) {
             note("%s held: quitting", quit_names[quit_combo]); atomic_store(&g_quit, 1);
@@ -586,7 +596,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (atomic_load(&g_host_done)) { int rc = atomic_load(&g_host_rc); note("the game ended (%d)", rc); pnl_companion_stop(); fflush(stderr); _exit(rc); }
+    if (atomic_load(&g_host_done)) { int rc = atomic_load(&g_host_rc); note("the game ended (%d)", rc); pnl_companion_stop(); pnl_journal_end(SDL_GetTicks()); fflush(stderr); _exit(rc); }
     quit_now(0);
     return 0;
 }

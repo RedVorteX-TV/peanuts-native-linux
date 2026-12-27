@@ -19,6 +19,7 @@ def sub(s, old, new, what):
 if not os.path.isfile(os.path.join(shim, 'pnl_stb_truetype.h')): sys.exit('patch_stats: run ci/aw/patch_menu.py first (linux/shim/pnl_stb_truetype.h)')
 m = rd(os.path.join(R, 'runtime/src/pnl_stats.c'))
 m = sub(m, '#include "../third_party/stb_truetype.h"', '#include "pnl_stb_truetype.h"', 'pnl_stats.c stb')
+if '#include "pnl_menu.h"' not in m or not os.path.isfile(os.path.join(shim, 'pnl_menu.h')): sys.exit('patch_stats: pnl_menu.h is not in linux/shim')
 # the hosts are in usr/lib/cherry, the fonts in usr/share/peanuts-native/fonts
 m = sub(m, '"%s/../share/peanuts-native/fonts"', '"%s/../../share/peanuts-native/fonts"', 'pnl_stats.c fonts')
 wr(os.path.join(shim, 'pnl_stats.c'), m)
@@ -41,10 +42,13 @@ p = os.path.join(C, 'linux/host/companion_panel.c'); s = rd(p)
 if 'pnl_aw_stats_start' not in s:
     s = sub(s, 'void companion_panel_start(void) {\n    const char *package = getenv("NX_COMPANION"), *want = getenv("NX_COMPANION_PANEL");\n'
                '    if (!package || !*package || (want && !strcmp(want, "0"))) return;\n',
-            'void pnl_aw_stats_start(void);   // PNL: linux/host/pnl_aw_stats.c (ci/aw/patch_stats.py)\n'
             'void companion_panel_start(void) {\n    const char *package = getenv("NX_COMPANION"), *want = getenv("NX_COMPANION_PANEL");\n'
             '    if ((!package || !*package) && !(want && !strcmp(want, "0"))) { pnl_aw_stats_start(); return; }   // PNL: no package: the stats page (PNL_BOTTOM_STATS=1)\n'
             '    if (!package || !*package || (want && !strcmp(want, "0"))) return;\n',
             'companion_panel.c start')
+    # a package that is missing or that the runtime refuses: the stats page in its place, as on Peanuts (it starts only with PNL_BOTTOM_STATS=1)
+    s = sub(s, 'no dualscreen/manifest.json there, no companion\\n", package); return; }', 'no dualscreen/manifest.json there, no companion\\n", package); pnl_aw_stats_start(); return; }', 'companion_panel.c manifest')
+    s = sub(s, 'static void *panel_thread(void *package) {\n', 'void pnl_aw_stats_start(void);   // PNL: linux/host/pnl_aw_stats.c (ci/aw/patch_stats.py)\nstatic void *panel_thread(void *package) {\n', 'companion_panel.c thread')
+    s = sub(s, 'if (companion_panel_run(package, 0) < 0) return NULL;', 'if (companion_panel_run(package, 0) < 0) { pnl_aw_stats_start(); return NULL; }', 'companion_panel.c refused')
     wr(p, s)
 print('the stats page for games without a companion: pnl_stats.c in linux/shim, pnl_aw_stats.c in linux/host, frame times from nvnQueuePresentTexture')

@@ -1,0 +1,4 @@
+# The igawa6/peanuts-native commit the port is made from. Peanuts Native 0.2.3 (its dev branch, December 2026) moves every source file to a new folder, so the port's
+# edits (scripts/patch_upstream.py) must be moved with it first: until then the port stays on this commit and takes 0.2.3's fixes as patches/peanuts_dev_fixes.diff
+# and, from the released v0.2.3-1, patches/peanuts_023.diff.
+f96bf82a465bbf9f93af7d937a2ceaf6753ae175

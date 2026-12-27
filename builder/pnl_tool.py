@@ -16,7 +16,7 @@
       The title of a .nup the launcher found in the games folder: lines "title <id>", "app <id>", "version <n>", "name <text>", "addons <n>".
   pnl_tool.py catalog <games.json> <out.tsv>
       The supported games (peanuts/games.json) as tab-separated rows for the launcher: title ID, name, builds (display=number,...), companion.
-  pnl_tool.py import-mod <title id> <mod folder or .zip> <mods folder> [name] [--game <game .nup>]
+  pnl_tool.py import-mod <title id> <mod folder, .zip, .7z or .rar> <mods folder> [name] [--game <game .nup, nsp-direct.tsv or nsp:base|update>]
       A mod the game's profile has a port for (dm/games/<id>/mod_ports, e.g. CTGP Deluxe) is installed as the port lays it out (Java: modport.jar).
       A mod (Atmosphère / Eden / yuzu layout: romfs, exefs, exefs_patches, cheats, at any depth) copied into <mods folder>/<name>/ with those folders
       at its top. Prints "name=<name>" and "kinds=<romfs,exefs,...>".
@@ -26,6 +26,8 @@
       An IPSwitch text patch (yuzu / Eden: exefs/*.pchtxt) as the IPS32 file Atmosphère and the builder read: <out folder>/<its @nsobid>.ips, from its
       @enabled blocks (offsets plus @flag offset_shift; values as the bytes written, or "text"). Prints "ips=<path> records=<n>".
   pnl_tool.py import-dsmod <file.dsmod.zip> <companions folder>
+  pnl_tool.py companions-list <table to write>
+  pnl_tool.py companion-get <title id> <address> <sha256 or ""> <companions folder>
       An Eden Duo companion package, checked and unpacked into <companions folder>/<title id>/. Prints "title_id=<id>" and "name=<text>".
       A package whose module is built only for Android (android-arm64-v8a) gets a linux-aarch64 copy that runs on libpnl_bionic.so ("converted=...").
   pnl_tool.py new-profile <game .nup> <title id> <profiles folder> [name]
@@ -305,6 +307,13 @@ def profile_env(gt, main_build):
     if v: out.append(f'DM_DRS_FLOOR_ROWS={v}')
     v = join(('aspect_plan',), 5)
     if v and matches(v): out.append(f'DM_ASPECT_PLAN={v}')
+    # An option the profile recommends on every driver whose work is code words (option, option_patch, recommend): on, as Android starts it
+    # (Profile.buildOptionsEnv). Only the options named here: Luigi's Mansion 3 at a fixed docked resolution (its changing one filled the Thor's
+    # memory with images, 8 GB, and the game stalled: the profile's README)
+    for opt in ('DM_LM3_FIXED_RES',):
+        if ['recommend', 'any', f'option.{opt}=on'] not in [c[:3] for c in rows.get('recommend', [])]: continue
+        v = ';'.join(f'{c[2]},m{c[3]},{c[4]},{c[5]}' for c in rows.get('option_patch', []) if len(c) == 6 and c[1] == opt)
+        if v and matches(v): out += [f'{opt}=1', f'DM_OPTION_PATCHES={v}']
     return out
 
 
@@ -405,9 +414,28 @@ def launch(pack_dir, nup_path, data, fps=None, hz=60):
     if gt.is_file():
         try: out += profile_env(gt, main_id)
         except Exception as e: print(f'# profile rows not read: {e}', file=sys.stderr)
+    if os.environ.get('PNL_FPS_PATCH') == '1':   # Game settings > 60 fps patch
+        try:
+            import pnl_fps
+            got, why = pnl_fps.start_env(data, tid, main_id, (pack_dir / 'main.patched.bin').read_bytes(), gt.read_text(encoding='utf-8', errors='replace') if gt.is_file() else '')
+        except Exception as e: got, why = [], f'{type(e).__name__}: {e}'
+        out += got or ['PNL_FPS_NOTE=' + why.replace('\n', ' ')]
     out += [f'DM_PROFILE_PATH={pbin}', f'DM_PROFILE_SEED={seed if seed.stat().st_size else ""}',
             f'DM_PROFILE_PAIRS={pf if pairs else ""}', f'DM_PROFILE_PROGRAMS={pg if pg.is_file() else ""}']
     print('\n'.join(out))
+
+
+def fps_patch(pack_dir, tid, data):
+    """Game settings > 60 fps patch, turned on: the build's file of FPSLocker's collection, and whether it can be used (pnl_fps.py)"""
+    import pnl_fps
+    pack_dir, data = Path(pack_dir), Path(data); rows, one = read_pack(pack_dir)
+    main_id = next((v.partition('=')[2] for v in rows.get('build', []) if v.partition('=')[0] == 'main'), '')
+    if len(main_id) < 32: print('state=error\nwhy=this build of the game does not say its version: build it again'); return
+    gts = [ENGINE / 'dm' / 'games' / tid / 'game.tsv'] + [Path(d) / tid / 'game.tsv' for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d] + [pack_dir / 'game.tsv']
+    tsv = next((g.read_text(encoding='utf-8', errors='replace') for g in gts if g.is_file()), '')
+    if not pnl_fps.fetch(data, tid, main_id, tsv): return
+    got, why = pnl_fps.start_env(data, tid, main_id, (pack_dir / 'main.patched.bin').read_bytes(), tsv)
+    print('state=ok' if got else f'state=error\nwhy={why}')
 
 
 def probe_nup(path):
@@ -565,7 +593,19 @@ def catalog(src, dst):
         builds = ','.join(f'{b.get("display") or b.get("number")}={b.get("number")}' for b in gm.get('builds', []))
         name = gm.get('name', '').replace('\t', ' ')
         lines.append('\t'.join([gm['title_id'].upper(), name, builds, '1' if gm.get('companion') else '0']))
-    Path(dst).write_text('# title id\tname\tbuilds (display=version number)\tcompanion\n' + '\n'.join(lines) + '\n', encoding='utf-8')
+    # the profiles in dm/games that games.json leaves out (upstream's release list, peanuts/release-titles.txt, names what its APK ships): the build engine has them, so
+    # without a row here such a game was sent to Try it anyway, which stops at a game that has a profile (Hyrule Warriors: Definitive Edition). Marked in the fifth column
+    listed = {l.split('\t')[0] for l in lines}
+    for f in sorted(Path(src).resolve().parent.parent.glob('dm/games/01*/game.tsv')):
+        tid = f.parent.name.upper()
+        if len(tid) != 16 or tid in listed or int(tid, 16) & 0x1FFF: continue   # (a program of a game of several is not a game of its own)
+        kv, builds = {}, []
+        for l in f.read_text(encoding='utf-8').splitlines():
+            c = l.split('\t')
+            if len(c) >= 2 and c[0] == 'name': kv['name'] = c[1].strip()
+            if len(c) >= 3 and c[0] == 'build' and c[1][:1] == 'v' and c[1][1:].isdigit(): builds.append(f'{c[1] if c[2].strip() in ("", "?") else c[2].strip()}={c[1][1:]}')
+        if builds: lines.append('\t'.join([tid, kv.get('name') or tid, ','.join(builds), '0', '1']))
+    Path(dst).write_text('# title id\tname\tbuilds (display=version number)\tcompanion\tnot on the release list\n' + '\n'.join(lines) + '\n', encoding='utf-8')
     print(f'{len(lines)} games')
 
 
@@ -608,11 +648,17 @@ def find_port(tid, root):
 def game_files_for_port(recipe, root, game_nup, out):
     """The files of the game's RomFS the port reads (the archives its rows edit, message archives for songs, gamefile rows, the extra tracks' sound
     banks), out of the game's .nup (its newest update with a RomFS, else the base) into out at their RomFS paths. False: no game file to read"""
-    import nup
-    if not game_nup or not Path(game_nup).is_file(): return False
-    n = nup.Nup(str(game_nup))
-    upd = max((p for p in n.packages if p.kind == nup.UPDATE and p.romfs != nup.NONE), key=lambda p: p.version, default=None)
-    sel = f'update/{upd.version}' if upd else 'base'
+    import nup, pnl_mods
+    direct = None
+    if pnl_mods.is_direct(game_nup):   # a direct build, or a game not built yet: out of its .nsp / .xci
+        try: direct = pnl_mods.Direct(str(game_nup))
+        except Exception as e: print(f'note=the game file could not be read: {e}'); return False
+        sel = 'its .nsp'
+    else:
+        if not game_nup or not Path(game_nup).is_file(): return False
+        n = nup.Nup(str(game_nup))
+        upd = max((p for p in n.packages if p.kind == nup.UPDATE and p.romfs != nup.NONE), key=lambda p: p.version, default=None)
+        sel = f'update/{upd.version}' if upd else 'base'
     rows, files = _recipe_rows(recipe), _mod_files(root)
     want = set()
     edits = [_glob(c[1]) for c in rows if c[0] in ('text', 'texture', 'newtexture', 'frame', 'pane', 'textpane', 'member') and len(c) > 1]
@@ -626,11 +672,13 @@ def game_files_for_port(recipe, root, game_nup, out):
             b = c[4]; want |= {f'Course/{b}/Course_{b}.barslist', f'Course/{b}/Course_{b}.bars', f'Course/{b}/Course.bars'}
     got = 0
     for w in sorted(want):
-        try: k = n.node(f'{sel}/romfs/{w}')
-        except FileNotFoundError: continue
-        if n.is_dir(k): continue
+        try:
+            if direct: k = direct.h.find(w); folder = direct.h.entry_raw(k).is_dir
+            else: k = n.node(f'{sel}/romfs/{w}'); folder = n.is_dir(k)
+        except (FileNotFoundError, NotADirectoryError): continue
+        if folder: continue
         t = Path(out) / w; t.parent.mkdir(parents=True, exist_ok=True)
-        with n.open(k) as f, open(t, 'wb') as o:
+        with (direct.open(w) if direct else n.open(k)) as f, open(t, 'wb') as o:
             while True:
                 b = f.read(1 << 20)
                 if not b: break
@@ -656,6 +704,91 @@ def run_port(recipe, root, dst, game_dir):
     return name
 
 
+CHEATS_DB = 'https://raw.githubusercontent.com/HamletDuFromage/switch-cheats-db/master'   # its cheats: the authors', from GBAtemp and NX-60FPS-RES-GFX-Cheats
+CHEATS_NAME = 'Downloaded cheats'
+
+
+def cheats_text(cheats):
+    """One build's cheats of the collection as an Atmosphere cheat file: the headers and the code words, nothing else that a file may hold; and how many have code"""
+    import re
+    out, n = [], 0
+    for key, body in cheats.items():
+        m = re.match(r'\s*([\[{])([^\r\n]*)', key)
+        if not m or not isinstance(body, str): continue
+        end = ']' if m[1] == '[' else '}'
+        name = ''.join(c for c in m[2].split(end)[0] if c.isprintable()).strip()
+        code = [' '.join(l.split()) for l in body.replace(key, '', 1).splitlines() if re.fullmatch(r'\s*[0-9A-Fa-f]{8}(\s+[0-9A-Fa-f]{8})*\s*', l)]
+        if not name: continue
+        out.append(m[1] + name + end + '\n' + ''.join(c + '\n' for c in code)); n += bool(code)
+    return '\n'.join(out), n
+
+
+def cheats_get(tid, build, mods, source=None):
+    """The cheats for one version of a game from the public collection, kept as a mod of their own. Prints state=ok, none (others=<versions that have some>) or error"""
+    import json, re, subprocess, tempfile
+    tid, build, source = tid.upper(), build[:16].upper(), source or CHEATS_DB
+    if not re.fullmatch(r'[0-9A-F]{16}', tid) or not re.fullmatch(r'[0-9A-F]{16}', build): print('state=error\nwhy=this build of the game does not say its version: build it again'); return
+    def get(kind, tmp):   # None: not there
+        f = Path(tmp) / kind
+        r = subprocess.run(['curl', '-sSL', '--proto', '=https,file' if source.startswith('file:') else '=https', '--max-time', '40', '--max-filesize', '30000000', '-o', str(f), '-w', '%{http_code}', f'{source}/{kind}/{tid}.json'], capture_output=True, text=True)
+        if r.stdout.strip() == '404' or r.returncode == 37: return None
+        if r.returncode or r.stdout.strip() not in ('200', '000') or not f.is_file(): raise OSError((r.stderr.strip() or f'answer {r.stdout.strip()}')[:200])
+        d = json.loads(f.read_text(encoding='utf-8-sig', errors='replace'))
+        if not isinstance(d, dict): raise ValueError('not a list of cheats')
+        return d
+    with tempfile.TemporaryDirectory() as tmp:
+        try: db = get('cheats', tmp)
+        except (OSError, ValueError) as e: print(f'state=error\nwhy=the collection of cheats could not be read: {e}'.replace('\r', ' ')); return
+        by = {k.upper(): v for k, v in (db or {}).items() if re.fullmatch(r'[0-9A-Fa-f]{16}', k) and isinstance(v, dict)}
+        text, n = cheats_text(by.get(build, {}))
+        if n:
+            root = Path(mods) / tid / CHEATS_NAME; (root / 'cheats').mkdir(parents=True, exist_ok=True)
+            f = root / 'cheats' / f'{build}.txt'; f.with_suffix('.part').write_text(text, encoding='utf-8'); os.replace(f.with_suffix('.part'), f)
+            who = db.get('attribution'); who = '\n\n'.join(f'{k}\n{v}' for k, v in who.items()) if isinstance(who, dict) else ''
+            (root / 'credits.txt').write_text(f'From {CHEATS_DB.replace("raw.githubusercontent.com", "github.com").replace("/master", "")}\n\n{who}\n', encoding='utf-8')
+            print(f'state=ok\ncount={n}'); return
+        have = {b for b, c in by.items() if cheats_text(c)[1]}; vs = []
+        if have:
+            try: vs = sorted({int(k) for k, v in (get('versions', tmp) or {}).items() if k.isdigit() and isinstance(v, str) and v.upper() in have})
+            except (OSError, ValueError): pass
+        print(f'state=none\nbuilds={len(have)}\nothers=' + ','.join(map(str, vs)))
+
+
+def unzip_checked(src, tmp):
+    import zipfile
+    with zipfile.ZipFile(src) as z:
+        for i in z.infolist():
+            n = i.filename
+            if n.startswith('/') or '\\' in n or any(part == '..' for part in n.split('/')): fail(f'unsafe path in the zip: {n}')
+            if (i.external_attr >> 16) & 0o170000 == 0o120000: fail(f'the zip holds a link: {n}')
+        z.extractall(tmp)
+
+
+def unpack(src, tmp):
+    """A mod's archive into tmp: .zip, .7z and .rar with 7-Zip (bin/7zz of the AppImage), else a .zip with Python. Nothing may land outside, no links"""
+    import re, shutil, subprocess, zipfile
+    z = shutil.which('7zz')
+    if not z:
+        if not zipfile.is_zipfile(src): fail('this file is not a .zip, and 7-Zip is not there to open it')
+        return unzip_checked(src, tmp)
+    r = subprocess.run([z, 'l', '-slt', '-ba', '-p-', '--', str(src)], capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
+    if r.returncode: fail('it needs a password' if 'password' in (r.stdout + r.stderr).lower() else 'this file could not be opened: it is damaged, or not a .zip, .7z or .rar')
+    total, n = 0, 0
+    for l in r.stdout.splitlines():
+        k, _, v = l.partition(' = ')
+        if k == 'Path':
+            n += 1
+            if v.startswith('/') or any(p == '..' for p in re.split(r'[/\\]', v)): fail(f'unsafe path in it: {v}')
+        elif k == 'Size' and v.isdigit(): total += int(v)
+        elif k == 'Encrypted' and v == '+': fail('it needs a password')
+        elif k in ('Symbolic Link', 'Hard Link') and v.strip(): fail('it holds a link')
+    if n > 200000 or total > shutil.disk_usage(tmp).free - (200 << 20): fail(f'not enough free space: unpacked it is {total >> 20} MB')
+    r = subprocess.run([z, 'x', '-y', '-bd', '-p-', '-o' + str(tmp), '--', str(src)], capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
+    if r.returncode > 1: fail('it could not be unpacked: ' + ((r.stderr or r.stdout).strip().splitlines() or ['?'])[-1][:200])
+    if any(p.is_symlink() for p in Path(tmp).rglob('*')): shutil.rmtree(tmp, ignore_errors=True); fail('it holds a link')
+    subprocess.run(['chmod', '-R', 'u+rwX', str(tmp)])
+
+
 def import_mod(tid, src, dest_root, name=None, game_nup=None):
     import re, shutil, tempfile, zipfile
     tid, src, dest_root = tid.upper(), Path(src), Path(dest_root)
@@ -663,13 +796,10 @@ def import_mod(tid, src, dest_root, name=None, game_nup=None):
     with tempfile.TemporaryDirectory(dir=str(dest_root.parent) if dest_root.parent.is_dir() else None) as tmp:
         root = src
         if src.is_file():
-            if not zipfile.is_zipfile(src): fail('this file is not a .zip; unpack the mod and pick its folder instead (.7z and .rar are not read)')
-            with zipfile.ZipFile(src) as z:
-                for i in z.infolist():
-                    n = i.filename
-                    if n.startswith('/') or '\\' in n or any(part == '..' for part in n.split('/')): fail(f'unsafe path in the zip: {n}')
-                    if (i.external_attr >> 16) & 0o170000 == 0o120000: fail(f'the zip holds a link: {n}')
-                z.extractall(tmp)
+            if re.fullmatch(r'[0-9A-Fa-f]{16,64}\.txt', src.name):   # a cheat file on its own: <build ID>.txt
+                (Path(tmp) / 'cheats').mkdir(); shutil.copyfile(src, Path(tmp) / 'cheats' / src.name)
+            elif src.suffix.lower() == '.txt': fail("a cheat file's name is the game version's build ID, 16 letters and digits, for example 1A2B3C4D5E6F7788.txt")
+            else: unpack(src, tmp)
             root = Path(tmp)
         elif not src.is_dir(): fail(f'{src} is not there')
         found = {}
@@ -685,6 +815,31 @@ def import_mod(tid, src, dest_root, name=None, game_nup=None):
                     if other: fail(f'this mod is for another game ({other[0]}), not {tid}')
                     found[k] = p
             dirnames[:] = [d for d in dirnames if d.lower() not in kinds_wanted]
+        loose = [] if found else sorted(p for p in root.rglob('*.txt') if re.fullmatch(r'[0-9A-Fa-f]{16,64}\.txt', p.name) and p.is_file())[:64]
+        if loose:   # cheat files without a cheats folder
+            other = {x.upper() for p in loose for x in p.relative_to(root).parts if re.fullmatch(r'0100[0-9A-Fa-f]{12}', x) and x.upper() != tid}
+            if other: fail(f'these cheats are for another game ({sorted(other)[0]}), not {tid}')
+            bag = Path(tmp) / '.loose' / 'cheats'; bag.mkdir(parents=True)
+            for p in loose: shutil.copyfile(p, bag / p.name)
+            found['cheats'] = bag
+        if not found:   # loose files: their place is looked up in the game's own files
+            import pnl_mods
+            if src.is_file(): pnl_mods.inner(root)
+            paths = [str(q.relative_to(root)) for q in sorted(root.rglob('*')) if q.is_file()][:200000]
+            parts, _ = pnl_mods.parts_of(paths, tid)   # folders inside an archive that was in the archive
+            if len(parts) == 1:
+                for d in (root / parts[0][0]).iterdir():
+                    if d.is_dir() and d.name.lower() in kinds_wanted: found[d.name.lower()] = d
+            else:
+                game = pnl_mods.game_files(game_nup); sets, left = pnl_mods.loose(paths, game) if not parts else ([(f, k, {}) for f, k in parts], 0)
+                if len(sets) > 1: fail(f'it holds {len(sets)} versions of the mod: ' + ', '.join(f or 'the main one' for f, _, _ in sets[:8]) + '. Unpack it and add the folder of the one you want')
+                if not sets:
+                    what = pnl_mods.not_a_mod(src.name, paths, game)
+                    fail(what[0].lower() + what[1:] if what else "it does not say where its files go in the game (no romfs, exefs or cheats folder), and they are not files this game has" if game else "it has no romfs, exefs or cheats folder, and the game's own files could not be read to find the place of what is in it. Build the game first, then add it again")
+                bag = Path(tmp) / '.loose'
+                for a, b in sets[0][2].items(): t = bag / b; t.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(root / a, t)
+                for d in bag.iterdir(): found[d.name] = d
+                if left: print(f'warning: {left} of its files have no place in the game and were left out')
         if not found:
             fail('no romfs, exefs or cheats folder in it. A mod has one of these, for example MyMod/romfs/... or atmosphere/contents/' + tid + '/romfs/...')
         # a mod the game's profile has a port for (CTGP Deluxe for Mario Kart 8 Deluxe): installed as the port lays it out, without its code
@@ -710,6 +865,7 @@ def import_mod(tid, src, dest_root, name=None, game_nup=None):
             return
         if not name:
             name = src.stem if src.is_file() else src.name
+            if re.fullmatch(r'[0-9A-Fa-f]{16,64}', name): name = 'Cheats'
             if name.lower() in ('romfs', 'exefs', 'contents', 'atmosphere', tid.lower()): name = 'Mod'
         name = re.sub(r'[^A-Za-z0-9 ._()+-]', '_', name).strip(' .') or 'Mod'
         dest_root.mkdir(parents=True, exist_ok=True)
@@ -872,7 +1028,62 @@ def convert_android_module(pkg_dir, man, tid):
     return True
 
 
-def import_dsmod(zpath, dest_root):
+COMPANIONS_API = 'https://api.github.com/repos/igawa6/eden-duo-companions/releases'
+COMPANION_RUNTIME = 25   # dm/peanuts/rt/mods/mod_runtime.h DualScreenRuntimeVersion (scripts/build_companions.py has the same)
+
+
+def version_key(v):
+    import re
+    return tuple(int(x) for x in re.findall(r'\d+', v)[:6])
+
+
+def companions_list(out, source=None):
+    """Every companion the Eden Duo companions' releases have, into a table: title ID, package, version, day, bytes, sha256, address, what changed. Prints state=ok or error"""
+    import json, re, subprocess, tempfile
+    base, rows, seen = source or COMPANIONS_API, [], set()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for page in range(1, 21):
+                f = Path(tmp) / 'page'; url = f'{base}/{page}.json' if base.startswith('file:') else f'{base}?per_page=100&page={page}'
+                r = subprocess.run(['curl', '-fsSL', '--proto', '=file' if base.startswith('file:') else '=https', '--connect-timeout', '15', '--max-time', '90', '--max-filesize', '60000000',
+                                    '-H', 'Accept: application/vnd.github+json', '-o', str(f), url], capture_output=True, text=True)
+                if r.returncode: raise OSError(('GitHub answers only so many questions an hour: try again later. ' if ' 403' in r.stderr or ' 429' in r.stderr else '') + r.stderr.strip()[:200])
+                rel = json.loads(f.read_text(encoding='utf-8'))
+                if not isinstance(rel, list): raise ValueError('not a list of releases')
+                for x in rel:
+                    if x.get('draft') or x.get('prerelease'): continue
+                    for a in x.get('assets') or []:
+                        m = re.fullmatch(r'([0-9A-Fa-f]{16})-([A-Za-z0-9]+)-(\d[0-9A-Za-z.\-]{0,31})\.dsmod\.zip', str(a.get('name')))
+                        d = re.fullmatch(r'sha256:([0-9A-Fa-f]{64})', str(a.get('digest'))); url = str(a.get('browser_download_url'))
+                        if not m or not url.startswith(('https://github.com/igawa6/eden-duo-companions/', 'file:' if base.startswith('file:') else 'https://github.com/igawa6/eden-duo-companions/')) or re.search(r'\s', url): continue
+                        k = (m[1].upper(), m[2], m[3])
+                        if k in seen: continue
+                        seen.add(k); note = ' '.join(re.sub(r'[*`#>]|\[([^\]]*)\]\([^)]*\)', lambda q: q[1] or '', str(x.get('body') or '')).split())
+                        rows.append(k + (str(x.get('published_at') or '')[:10], str(int(a.get('size') or 0)), d[1].lower() if d else '', url, note[:400]))
+                if len(rel) < 100: break
+        if not rows: raise ValueError('the list is empty')
+    except (OSError, ValueError, AttributeError) as e: print(f'state=error\nwhy={e}'.replace('\r', ' ')); return
+    rows.sort(key=lambda r: (r[0], r[1], version_key(r[2])), reverse=True)
+    f = Path(out); f.parent.mkdir(parents=True, exist_ok=True); t = f.with_name(f.name + '.new'); t.write_text(''.join('\t'.join(r) + '\n' for r in rows), encoding='utf-8'); os.replace(t, f)
+    print(f'state=ok\ncount={len(rows)}')
+
+
+def companion_get(tid, url, sha, dest_root):
+    """One of those, checked against its published sha256 and put into <dest_root>/<title ID> as an imported one is"""
+    import hashlib, subprocess, tempfile
+    dest_root = Path(dest_root); dest_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(dest_root), prefix='.get-') as tmp:
+        f = Path(tmp) / 'companion.dsmod.zip'
+        r = subprocess.run(['curl', '-fsSL', '--proto', '=file' if url.startswith('file:') else '=https', '--retry', '2', '--connect-timeout', '15', '--max-time', '900', '--max-filesize', '1000000000', '-o', str(f), url], capture_output=True, text=True)
+        if r.returncode or not f.is_file(): fail('it could not be downloaded: ' + r.stderr.strip()[:200])
+        h = hashlib.sha256()
+        with f.open('rb') as z:
+            for b in iter(lambda: z.read(1 << 20), b''): h.update(b)
+        if sha and h.hexdigest() != sha.lower(): fail('the download is damaged (its checksum is not the published one): try again')
+        import_dsmod(f, dest_root, tid)
+
+
+def import_dsmod(zpath, dest_root, want=None):
     import re, shutil, zipfile
     dest_root = Path(dest_root)
     with zipfile.ZipFile(zpath) as z:
@@ -893,6 +1104,9 @@ def import_dsmod(zpath, dest_root):
         if not re.fullmatch(r'[0-9A-F]{16}', tid): fail('the package has no valid title ID')
         man = json.loads(z.read('dualscreen/manifest.json').decode('utf-8'))
         if str(man.get('title_id', tid)).upper() != tid: fail('the package and its manifest name different games')
+        if want and tid != want.upper(): fail(f'this companion is for another game ({tid})')
+        need = max(int(x.get('min_runtime') or 0) for x in (pj, man))
+        if need > COMPANION_RUNTIME: fail(f'needs-newer-app: this companion needs a newer Peanuts Native (companion runtime {need}, this one has {COMPANION_RUNTIME})')
         libs = (man.get('module') or {}).get('libraries', {})
         convert = bool(man.get('module')) and 'linux-aarch64' not in libs
         if convert and 'android-arm64-v8a' not in libs:
@@ -969,6 +1183,7 @@ def _unpacked(src, tmp):
     while True:
         kids = [k for k in src.iterdir() if k.name not in ('__MACOSX', '.DS_Store')]
         dirs = [k for k in kids if k.is_dir()]
+        if len(kids) == 1 and dirs and dirs[0].name == 'main': return src   # a backup made here (_layout): its save may be a single folder itself
         if len(kids) == 1 and dirs and not dirs[0].name.endswith('_device'): src = dirs[0]; continue
         return src
 
@@ -1126,23 +1341,37 @@ def new_profile(nup_path, tid, out_root, name=''):
     work = Path(out_root) / f'{tid}.work'
     shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
     try:
-        seed = ENGINE / 'pnl-cherry-s1' / tid
-        if not (out / 'game.tsv').is_file() and (seed / 'game.tsv').is_file():
-            # Cherry Native's profile of the game (ci/s1_cherry.txt: imported from Banana Native, not yet run there or here) in place of the survey's guess, with its
-            # shader tables: the stamp says they are the ones for this game as it is now, so they are made again only once add-ons or shaders saved in play come
+        seed, seedx = ENGINE / 'pnl-cherry-s1' / tid, ENGINE / 'pnl-3decker-s1' / f'{tid}.tar.xz'
+        have = out / 'game.tsv'
+        if seedx.is_file() and have.is_file() and 'Peanuts Native for Linux (Try it anyway)' in have.read_text(encoding='utf-8', errors='replace'):
+            # a profile an earlier release guessed for a game this one brings a tested profile of (Bayonetta Origins): replaced
+            print('provisional profile: the one guessed by an earlier release is replaced by 3decker-NX\'s', flush=True); shutil.rmtree(out)
+        if not have.is_file() and ((seed / 'game.tsv').is_file() or seedx.is_file()):
+            # another project's profile of the game in place of the survey's guess, with its shader tables: Cherry Native's (ci/s1_cherry.txt: imported from Banana Native,
+            # not yet run there or here) or 3decker-NX's (ci/s1_3decker.txt). The stamp says the tables are the ones for this game as it is now, so they are made again
+            # only once add-ons or shaders saved in play come; 3decker-NX's only for the build of main they were made from, else the full split makes this version's
             tmp = Path(str(out) + '.partial'); shutil.rmtree(tmp, ignore_errors=True)
-            shutil.copytree(seed, tmp)
+            same = True
+            if (seed / 'game.tsv').is_file(): shutil.copytree(seed, tmp); who = 'Cherry Native\'s profile of this game (imported from Banana Native, experimental, not run on this handheld yet)'
+            else:
+                import tarfile
+                box = Path(str(out) + '.unpack'); shutil.rmtree(box, ignore_errors=True)
+                with tarfile.open(seedx, 'r:xz') as tf: tf.extractall(box, filter='data')
+                os.replace(box / tid, tmp); shutil.rmtree(box, ignore_errors=True); who = '3decker-NX\'s profile of this game (experimental, not run on this handheld yet)'
+                with (exefs / 'main').open('rb') as f: h = f.read(0x60)
+                same = h[:4] == b'NSO0' and f'main={h[0x40:0x50].hex()}' in (tmp / 'game.tsv').read_text(encoding='utf-8').split()
+                if not same: print('provisional profile: made from another version of the game, so its shaders are looked for in this one\'s files', flush=True)
             shd0 = Path(out_root) / f'{tid}.shdump'
             n0 = sum(1 for f in shd0.iterdir() if f.name.endswith('.code')) if shd0.is_dir() else 0
-            if (tmp / 'shader_map.tsv').is_file(): (tmp / 'split.stamp').write_text(f'add-ons {len(dlc)}\nsaved shaders {n0}\n', encoding='utf-8')
+            if same and (tmp / 'shader_map.tsv').is_file(): (tmp / 'split.stamp').write_text(f'add-ons {len(dlc)}\nsaved shaders {n0}\n', encoding='utf-8')
             shutil.rmtree(out, ignore_errors=True); os.replace(tmp, out)
-            for sib in sorted(seed.parent.glob(tid[:15] + '?')):   # the other programs of a game of several (Super Mario 3D All-Stars), beside it
+            for sib in sorted(seed.parent.glob(tid[:15] + '?')) if seed.is_dir() else ():   # the other programs of a game of several (Super Mario 3D All-Stars), beside it
                 if sib.name != tid and not (Path(out_root) / sib.name).exists(): shutil.copytree(sib, Path(out_root) / sib.name)
-            print(f'provisional profile: Cherry Native\'s profile of this game (imported from Banana Native, experimental, not run on this handheld yet): {out / "game.tsv"}', flush=True)
+            print(f'provisional profile: {who}: {out / "game.tsv"}', flush=True)
         if not (out / 'game.tsv').is_file():
             print(f'survey: the code modules and RomFS of {"update v" + str(ver) if ver else "the base game"} (no game files are written)', flush=True)
             pack_dump.exefs(exefs, work / 'ExeFS')
-            if not pg.aarch64(work / 'ExeFS' / 'main.npdm'): fail('this game is a 32-bit ARM program: Peanuts Native runs 64-bit game code only, so it cannot be ported')
+            if not pg.aarch64(work / 'ExeFS' / 'main.npdm'): fail('this is a 32-bit game, and only New Super Mario Bros. U Deluxe, Pikmin 3 Deluxe and Luigi\'s Mansion 2 HD are set up among those so far')
             n = 0
             with open(work / 'romfs_manifest.tsv', 'w', encoding='utf-8') as f:   # path, size and the first 32 bytes of each RomFS file (what pg.facts_of reads)
                 f.write('# path\tbytes\tfirst 32 bytes (hex)\n')
@@ -1168,6 +1397,9 @@ def new_profile(nup_path, tid, out_root, name=''):
         elif not gp.is_file() and (out / 'patches.py').is_file() and 'pnl_tool.py new-profile' in (out / 'patches.py').read_text(encoding='utf-8', errors='replace'):
             # one an earlier release put there and this one no longer ships (Xenoverse 2's full-rate patch: its models burst in Conton City): taken out, so the code is rewritten without it
             (out / 'patches.py').unlink(); print(f'game patches: {tid}/patches.py of an earlier release taken out of the profile', flush=True)
+        gt = gp.with_name('patches.tsv')   # the same as data rows (Metroid Prime 4: Beyond), for profiles that come with none of their own
+        if gt.is_file() and (not (out / 'patches.tsv').is_file() or (out / 'patches.tsv').read_bytes() != gt.read_bytes()):
+            shutil.copyfile(gt, out / 'patches.tsv'); print(f'game patches: {tid}/patches.tsv put into the profile', flush=True)
         mapf = out / 'shader_map.tsv'
         if 'no nvn shaders' in (out / 'game.tsv').read_text(encoding='utf-8', errors='replace').lower():
             print('shaders: none to split (the game draws through Vulkan or OpenGL)', flush=True); return
@@ -1175,30 +1407,46 @@ def new_profile(nup_path, tid, out_root, name=''):
         # nvn_dumps), and the add-ons' RomFS: the tables are made again when either is not what the last split read
         shd = Path(out_root) / f'{tid}.shdump'
         saved = sum(1 for f in shd.iterdir() if f.name.endswith('.code')) if shd.is_dir() else 0
-        aoc = [str(v) for _, v in sorted(dlc.items())]
+        aoc = [f'{pack_dump.dlc_index(t, app)}={v}' for t, v in sorted(dlc.items())]   # as pack_android.py's own split names them
         stamp = f'add-ons {len(aoc)}\nsaved shaders {saved}\n'
         sf = out / 'split.stamp'
         has = mapf.is_file() and any(l.split('\t')[0].endswith('.bin') for l in mapf.read_text(encoding='utf-8', errors='replace').splitlines() if not l.startswith('#'))
         if has and sf.is_file() and sf.read_text(encoding='utf-8', errors='replace') == stamp:
             print(f'shaders: the profile has its shader tables already ({len(aoc)} add-ons, {saved} shaders saved in play)', flush=True); return
         if has: print(f'shaders: the tables are made again: {len(aoc)} add-ons and {saved} shaders saved in play now (the last split: ' + (sf.read_text(encoding="utf-8", errors="replace").strip().replace(chr(10), ", ") if sf.is_file() else 'the game alone') + ')', flush=True)
-        # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. J=2: the full scan of a game's big
-        # archives with more workers ran the Thor out of memory beside Steam (Sparus42/peanuts-native, Umineko)
+        # the full split (every RomFS file) into the profile's tables; the build then splits again as usual, targeted by them. As many workers as the free
+        # memory carries (pnl_split.py workers): the full scan of a game's big archives with too many ran the Thor out of memory beside Steam (Sparus42/peanuts-native,
+        # Umineko), and with 2 the search was an hour of Xenoverse 2's 94 minutes on Android. One that stops goes on once with 2, from
+        # the files already searched (DM_SPLIT_RESUME)
+        import pnl_split
+        jobs = os.environ.get('J') or str(pnl_split.workers(8 if os.environ.get('DM_SPLIT_WORKER') else 4))
+        shutil.rmtree(pnl_split.folder(out), ignore_errors=True)
         env = dict(os.environ, DM_GAME=tid, DM_GAMES_DIR=os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(Path(out_root))]),
-                   DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=os.environ.get('J', '2'), DM_SPLIT_DIRECT='1')
+                   DM_SPLIT_FILES=str(work / 'shader_files.tsv'), J=jobs, DM_SPLIT_DIRECT='1', DM_SPLIT_RESUME=str(work / 'scan'))
         env.pop('DM_SPLIT_TARGETED', None)
         if saved: env['DM_NVN_SHDUMP_DIR'] = str(shd)
         else: env.pop('DM_NVN_SHDUMP_DIR', None)
+        # Oodle-compressed game files (Bayonetta Origins' .pkz): decoded with the bundled open-source ooz worker, which touches the mark file when it is used
+        ooz, mark = ENGINE / 'peanuts/.build/ooz/unoodle', out / 'oodle.used'
+        mark.unlink(missing_ok=True)
+        if 'DM_OODLE_OOZ' not in env and ooz.is_file(): env['DM_OODLE_OOZ'] = str(ooz)
+        env['PNL_OOZ_NEW_PROFILE'] = str(mark)
         print('shaders: the full split of every RomFS file (a few minutes to an hour for a big game)', flush=True)
-        r = subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
+        split = lambda: subprocess.run([sys.executable, str(ENGINE / 'dm/gfx/tools/shader_split.py'), str(rom), str(exefs / 'main'), str(work / 'pkg'),
                             *[str(work / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *(['\x1f'.join(aoc)] if aoc else [])], env=env)
+        r = split()
+        if r.returncode and int(jobs) > 2 and 'J' not in os.environ:
+            print(f'shaders: the search with {jobs} workers stopped (exit code {r.returncode}): going on with 2', flush=True)
+            env['J'] = '2'; shutil.rmtree(work / 'pkg', ignore_errors=True); r = split()
         if r.returncode: fail(f'the shader split stopped (exit code {r.returncode})')
+        if mark.is_file(): print('shaders: some of the game\'s files are Oodle-compressed: decoded with the bundled Oodle decoder', flush=True)
         rows = sum(1 for l in (work / 'shader_map.tsv').read_text(encoding='utf-8', errors='replace').splitlines() if l.split('\t')[0].endswith('.bin'))
         for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'shader_files.tsv'):
             if (work / f).is_file(): shutil.copyfile(work / f, out / f)
         print(f'shaders: {rows} shaders in the profile\'s shader_map.tsv', flush=True)
         if not rows: fail('the shader split found no shader in the game\'s files: it keeps them in a form Peanuts Native does not read yet, so it cannot draw')
         (out / 'split.stamp').write_text(stamp, encoding='utf-8')
+        pnl_split.keep(work, rom, exefs / 'main', aoc, out)   # for the build's own split (pack_android.py split_shaders)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1206,6 +1454,10 @@ def new_profile(nup_path, tid, out_root, name=''):
 def after_pack(pack_dir, tid, out_root):
     tid = tid.upper(); p = Path(out_root) / tid / 'game.tsv'
     if not p.is_file(): return   # not an experimental profile
+    shutil.rmtree(Path(out_root) / f'{tid}.split', ignore_errors=True)   # (a search the build had no use for)
+    try: a32 = any(l.split('\t')[:2] == ['arch', 'a32'] for l in (Path(pack_dir) / 'pack.tsv').read_text(encoding='utf-8').splitlines())
+    except OSError: a32 = False
+    if a32: return   # a 32-bit game: translated apart (no fixups tables to read), its profile's mem_used holds
     sys.path.insert(0, str(ENGINE / 'dm' / 'games'))
     import profile_guess as pg, game as gamemod
     os.environ['DM_GAMES_DIR'] = os.pathsep.join([str(Path(out_root))] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d])
@@ -1279,6 +1531,8 @@ def main():
             f = o.get('--fps', '')
             return launch(a[1], a[2], a[3], int(f) if re.fullmatch(r'-?\d+', f) else None, int(o['--hz']) if o.get('--hz', '').isdigit() else 60)
     if len(a) == 2 and a[0] == 'fps-caps': return fps_caps_cmd(a[1])
+    if len(a) == 4 and a[0] == 'fps-patch': return fps_patch(a[1], a[2], a[3])
+    if len(a) in (4, 5) and a[0] == 'cheats-get': return cheats_get(*a[1:])
     if len(a) == 4 and a[0] == 'live-shaders': return live_shaders(a[1], a[2], a[3])
     if len(a) == 2 and a[0] == 'probe-nup': return probe_nup(a[1])
     if len(a) == 2 and a[0] == 'probe-dump': return probe_dump(a[1])
@@ -1287,6 +1541,8 @@ def main():
     if len(a) == 5 and a[0] == 'aw-profile': return aw_profile(*a[1:])
     if len(a) == 3 and a[0] == 'catalog': return catalog(a[1], a[2])
     if len(a) == 3 and a[0] == 'import-dsmod': return import_dsmod(a[1], a[2])
+    if len(a) in (2, 3) and a[0] == 'companions-list': return companions_list(*a[1:])
+    if len(a) == 5 and a[0] == 'companion-get': return companion_get(*a[1:])
     if len(a) == 4 and a[0] == 'extract': return extract(a[1], a[2], a[3])
     if len(a) == 3 and a[0] == 'pchtxt': return pchtxt(a[1], a[2])
     if len(a) == 2 and a[0] == 'saves-emu': return saves_emu(a[1])

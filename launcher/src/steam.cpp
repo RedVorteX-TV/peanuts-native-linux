@@ -3,6 +3,7 @@
 #include "core.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <dirent.h>
@@ -279,19 +280,80 @@ static bool make_art(const Game &g, const std::string &grid, uint32_t id, std::s
 // ---------- add ----------
 static bool shortcut_matches(KV &e, const std::string &tid) {
     KV *lo = e.find("LaunchOptions");
-    return lo && lo->str.find("--launch " + tid) != std::string::npos;
+    if (lo && lo->str.find("--launch " + tid) != std::string::npos) return true;
+    KV *ex = e.find("Exe");   // an entry Steam made itself (steam_add_live), should it keep the command, or the .desktop file, whole
+    return ex && (ex->str.find("--launch " + tid) != std::string::npos || ex->str.find("peanuts-native-steam/" + tid + ".desktop") != std::string::npos);
 }
 bool steam_has(const Game &g) {
     for (auto &u : steam_users()) {
         std::string b = read_file(u + "/config/shortcuts.vdf", 16 << 20);
-        if (b.find("--launch " + g.tid) != std::string::npos) return true;
+        if (b.find("--launch " + g.tid) != std::string::npos || b.find("peanuts-native-steam/" + g.tid + ".desktop") != std::string::npos) return true;
     }
     return false;
+}
+// The game's entry in one user's list as Steam last wrote it
+static bool find_entry(const std::string &user, const std::string &tid, KV &out) {
+    std::string b = read_file(user + "/config/shortcuts.vdf", 16 << 20);
+    std::vector<KV> root; size_t i = 0;
+    if (b.empty() || !kv_parse(b, i, root, 0)) return false;
+    for (auto &n : root) if (n.type == 0 && strcasecmp(n.key.c_str(), "shortcuts") == 0) for (auto &e : n.kids) if (e.type == 0 && shortcut_matches(e, tid)) { out = e; return true; }
+    return false;
+}
+static std::string desktop_value(const std::string &v) {   // a string value of a .desktop file
+    std::string o; for (char c : v) { if (c == '\\') o += "\\\\"; else if (c == '\n' || c == '\r' || c == '\t') o += ' '; else o += c; } return o;
+}
+static std::string desktop_exec_arg(const std::string &v) {   // one argument of its Exec line: quoted only when it has to be
+    std::string o; bool q = v.empty();
+    for (char c : v) { if (strchr(" \t\n\"'\\><~|&;$*?#()`", c)) q = true; if (c == '%') o += "%%"; else if (strchr("\"`$\\", c)) { o += "\\"; o += c; } else o += c; }
+    return q ? "\"" + desktop_value(o) + "\"" : o;
+}
+static std::string url_component(const std::string &v) {
+    std::string o; char h[4];
+    for (unsigned char c : v) { if (c < 128 && (isalnum(c) || strchr("-_.~", c))) o += (char)c; else { snprintf(h, sizeof h, "%%%02X", c); o += h; } }
+    return o;
+}
+// Add a game while Steam runs (Game Mode): the running Steam takes it itself, over steam://addnonsteamgame/<path of a .desktop file>, as SteamOS's own "Add to Steam" and
+// Heroic do (Steam takes a path only while /tmp/addnonsteamgamefile exists). shortcuts.vdf is only read here: Steam owns it while it runs. Takes up to 20 s; call it from a job
+int steam_add_live(const Game &g, std::string &msg, const std::atomic<bool> &stop) {
+    auto users = steam_users();
+    if (users.empty()) { msg = "Steam has not been set up on this handheld yet (no Steam user folder was found)."; return 1; }
+    std::string exe = launch_command_exe(); KV e;
+    auto art = [&] { bool any = false; for (auto &u : users) { KV x; if (!find_entry(u, g.tid, x)) continue; any = true;
+                                                                KV *id = x.find("appid"); std::string icon; if (id && (uint32_t)id->num) make_art(g, u + "/config/grid", (uint32_t)id->num, icon); }
+                     return any; };
+    for (auto &u : users) if (find_entry(u, g.tid, e)) {   // there already: asking again would add it twice
+        KV *x = e.find("Exe"), *lo = e.find("LaunchOptions");
+        std::string all = (x ? x->str : "") + " " + (lo ? lo->str : "");
+        std::string old = x ? x->str : ""; if (old.size() > 1 && old[0] == '"') old = old.substr(1, old.find('"', 1) - 1);
+        char r1[4096], r2[4096]; bool same = realpath(old.c_str(), r1) && realpath(exe.c_str(), r2) && !strcmp(r1, r2);   // /home and /var/home are one folder on ArmadaOS
+        if (!same && all.find(exe) == std::string::npos && all.find(".desktop") == std::string::npos) {
+            msg = "\"" + g.name + "\" is in Steam already, but its shortcut starts Peanuts Native from another place:\n" + (x ? x->str : "") +
+                  "\n\nRemove it in Steam first (the game's page → gear → Manage → Remove non-Steam game), then press Add to Steam again.";
+            return 1;
+        }
+        art(); msg = "\"" + g.name + "\" is in Steam already (Library → Non-Steam). Its artwork was made again; Steam shows it after its next restart."; return 0;
+    }
+    std::string dir = home() + "/.local/share/applications/peanuts-native-steam", file = dir + "/" + g.tid + ".desktop";
+    mkdirs(dir);
+    if (!write_file(file, "[Desktop Entry]\nType=Application\nName=" + desktop_value(g.name) + "\nExec=" + desktop_exec_arg(exe) + " --launch " + g.tid + "\nPath=" + desktop_value(dirname_of(exe)) +
+                          "\n" + (g.icon_path.empty() ? "" : "Icon=" + desktop_value(g.icon_path) + "\n") + "Terminal=false\nNoDisplay=true\nCategories=Game;\n")) { msg = "Could not write " + file; return 1; }
+    chmod(file.c_str(), 0755);
+    const char *flag = "/tmp/addnonsteamgamefile";
+    int fd = open(flag, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644); if (fd >= 0) close(fd);
+    std::string out; int rc = run_capture({"timeout", "15", "steam", "steam://addnonsteamgame/" + url_component(file)}, {}, out);
+    if (rc == 126 || rc == 127) { unlink(flag); msg = "The steam command was not found, so Steam could not be asked to add the game."; return 1; }
+    bool seen = false;
+    for (int i = 0; i < 40 && !seen && !stop; i++) { usleep(500000); for (auto &u : users) if (find_entry(u, g.tid, e)) seen = true; }
+    unlink(flag);   // Steam takes it away itself when it used it
+    if (!seen) { msg = "Steam was asked to add \"" + g.name + "\", but its list does not show the game yet. Look in Library → Non-Steam. If it is there, press Add to Steam once more later for its artwork. "
+                       "If it is not, add it from Desktop Mode."; return 2; }
+    art();
+    msg = "\"" + g.name + "\" is in Steam now: Library → Non-Steam. Its artwork shows after Steam's next restart.\n\nIf you move or rename the AppImage, remove the shortcut in Steam and add it again.";
+    return 0;
 }
 bool steam_add(const Game &g, std::string &msg) {
     auto users = steam_users();
     if (users.empty()) { msg = "Steam has not been set up on this handheld yet (no Steam user folder was found). Open Steam once, sign in, then try again."; return false; }
-    if (steam_running() && steam_game_mode()) { msg = "Steam is running Game Mode right now, and it rewrites its list of shortcuts when it closes, which would undo this.\n\nSwitch to Desktop Mode, make sure Steam is closed (Steam menu → Exit), open Peanuts Native there and press Add to Steam. Your games then appear in Game Mode."; return false; }
     if (steam_running()) { msg = "Steam is open. It saves its own list of shortcuts when it closes, which would undo this.\n\nClose Steam first (in Desktop Mode: Steam menu → Exit), then press Add to Steam again."; return false; }
     std::string exe = launch_command_exe(), exe_q = quoted(exe);
     uint32_t id = shortcut_id(exe_q, g.name);
