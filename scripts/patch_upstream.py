@@ -1599,6 +1599,13 @@ DIFFS = [   # (diff, the file it changes, a text only the patched file has)
     # empty GPU waits no longer drop later events, limits on what a companion package can make the program allocate, a failed load plan is undone, more system calls answered.
     # Last, as it was made against the tree with every change above in it
     ('peanuts_023.diff', 'dm/gfx/vk_android/vka_framegen.c', 'vka_fg_backend_switch'),
+    # Fixes of igawa6/peanuts-native up to dev 3086b518 (27 December 2026, MIT) that neither diff above had. Little Nightmares II (a poll of a sync never fenced), a
+    # game that polls without end (LucaSystem), Marvel Ultimate Alliance 3 (10 fps), Tears of the Kingdom's slow-down after minutes, Next Level Games' shader files, updates whose
+    # tables have a second level, Unreal games' shader archives read without a copy of every shader, NARUTO X BORUTO at other scales, threads closed before they start, writes
+    # past a texture's level, a game's writes to the SD card never change a mod's files, saves and shader caches kept when the storage fails half way.
+    # Left out: the RGB5A1 stand-in for Qualcomm's driver, the shader builder's new stamp (every built game would translate its shaders again), pool memory given back by
+    # mremap (the Thor lost its world with it) and the removed Ocarina of Time skip. Last, as it was made against the tree with every change above in it
+    ('peanuts_dev_1228.diff', 'dm/gfx/vk_android/vka_spvpatch.c', 'vka_spv_trim_cull'),
 ]
 def lz5_worker(root):
     # DRAGON QUEST XI S's paks are LZ5-compressed: upstream decodes them with the game's own code, which the PC builder cannot run, and the open-source worker reads Oodle only
