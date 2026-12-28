@@ -1029,6 +1029,7 @@ static void screen_game() {
     static KitNews kn; static bool kn_share = false; { static std::string at; static Uint64 when = 0; if (at != g.tid || SDL_GetTicks() - when > 2000) { at = g.tid; when = SDL_GetTicks(); kn = kit_news(g.tid); kn_share = kit_shareable(g); } }
     const bool kit_new = kn.update && !aw_mode(g) && !(g.cat && g.cat->s2);
     if (kit_new) info_row("Build kit", (g.cat && !kn.have.empty() ? "A newer setup for this game is out: " : "There is a tested setup for this game: ") + kn.all[kn.newest].version, C_OK);
+    else if (kn.waits && !aw_mode(g)) info_row("Build kit", "There is a tested setup for this game, but it needs a newer version of this app", C_WARN);
     else if (!kn.got.empty() && kn.have == kn.got) info_row("Build kit", kn.got + ", downloaded", C_DIM);
     ImGui::Dummy(ImVec2(0, px(18)));
     float bw = std::min(w, px(560));

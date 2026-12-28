@@ -1606,6 +1606,8 @@ DIFFS = [   # (diff, the file it changes, a text only the patched file has)
     # Left out: the RGB5A1 stand-in for Qualcomm's driver, the shader builder's new stamp (every built game would translate its shaders again), pool memory given back by
     # mremap (the Thor lost its world with it) and the removed Ocarina of Time skip. Last, as it was made against the tree with every change above in it
     ('peanuts_dev_1228.diff', 'dm/gfx/vk_android/vka_spvpatch.c', 'vka_spv_trim_cull'),
+    # Spyro Reignited Trilogy's title screen (upstream's PR #1311): what its build kit asks for as movies.eos-last-time (builder/pnl_kits.py FEATURES)
+    ('movie_eos_last_time.diff', 'dm/host/hle_movie.c', 'md_out_pts'),
 ]
 def lz5_worker(root):
     # DRAGON QUEST XI S's paks are LZ5-compressed: upstream decodes them with the game's own code, which the PC builder cannot run, and the open-source worker reads Oodle only
