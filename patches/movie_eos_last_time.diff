@@ -1,0 +1,88 @@
+diff --git a/dm/games/game.py b/dm/games/game.py
+index 3d9d7ec..dadca50 100644
+--- a/dm/games/game.py
++++ b/dm/games/game.py
+@@ -231,6 +231,9 @@ def header(g):
+     if not ikbd.isdigit() or int(ikbd) > 120: sys.exit(f'{g.id}: ikb_appear_delay must be 0 (default 1 tick) to 120: {ikbd}')   # PEANUTS
+     ikbwg = g.get('ikb_word_guard', 'off')   # PEANUTS: on/off (default off): fire UnsetUserWordInfo released callback only when SetUserWordInfo registered words (hle_swkbd.c)
+     if ikbwg not in ('on', 'off'): sys.exit(f'{g.id}: ikb_word_guard must be on or off: {ikbwg}')   # PEANUTS
++    mel = g.get('movie_eos_last_time', 'off')   # a video end-of-stream output without a picture takes the last picture's time (hle_movie.c md_out_pts)
++    if mel not in ('on', 'off'): sys.exit(f'{g.id}: movie_eos_last_time must be on or off: {mel}')
++    genv = ' '.join(x for x in (g.get('game_env', ''), 'PNL_MOVIE_EOS_LAST_TIME=1' if mel == 'on' else '') if x)
+     mncs = g.get('movie_nv12_colorspace', '0')   # PEANUTS: override nv12-colorspace (1..5) in hle_movie.c md_format; 0 = from stream VUI
+     if mncs not in ('0', '1', '2', '3', '4', '5'): sys.exit(f'{g.id}: movie_nv12_colorspace must be 0..5: {mncs}')   # PEANUTS
+     # PEANUTS: Android, an integer-class shader image over a 4-byte texture of another class viewed as R32_UINT / R32_SINT (vka_tex.c id_view; DM_VK_RAW32 overrides): on / off
+@@ -429,7 +432,7 @@ def header(g):
+          f'#define DM_GAME_ADDRESS_SPACE {int(asp)}u',   # the NPDM's address space type (0 = not stated): 39 = the Switch's 64 GB alias region (hle_svc.c, guest_layout.h)
+          f'#define DM_GAME_SYS_RESOURCE {int(g.get("sys_resource", "0x2000000"), 0):#x}ull',   # the NPDM's system resource size (hle_svc.c GetInfo TotalSystemResourceSize; 0 = no virtual address memory)
+          f'#define DM_GAME_ARGS {q(g.get("game_args", ""))}',   # game arguments when the command line gives none (main.c; Octopath Traveler 0: Unreal's -SwitchVirtualAddressSpaceSize=)
+-         f'#define DM_GAME_ENV {q(g.get("game_env", ""))}',   # KEY=VALUE pairs getenv answers (hle_os.c; Absolum: .NET's DOTNET_GCRegionRange)
++         f'#define DM_GAME_ENV {q(genv)}',   # KEY=VALUE pairs getenv answers (hle_os.c; Absolum: .NET's DOTNET_GCRegionRange)
+          f'#define DM_GAME_FASTBOOT_ENV {q(g.get("fastboot_env", ""))}',   # KEY=VALUE host switches DM_FASTBOOT=1 sets for a test run (main.c fastboot_apply; the environment and env.txt win)
+          f'#define DM_GAME_DEVTOOLS {q(g.get("devtools", ""))}',   # the dev tools' build and code offsets for this game (probe.c devrow: DM_TELEPORT, DM_POSE_SET / _GET)
+          f'#define DM_GAME_MEM_MAP_LIMIT {int(mml == "on")}',
+diff --git a/dm/host/hle_movie.c b/dm/host/hle_movie.c
+index 07bd009..f5a0600 100644
+--- a/dm/host/hle_movie.c
++++ b/dm/host/hle_movie.c
+@@ -87,6 +87,7 @@ typedef struct {
+     int cs709, csfull, cs_known, cs_said;        // PEANUTS: the colour space (0 BT.601, 1 BT.709, 2 BT.2020) and range the stream declares (md_colorspace); cs_known 0: none read yet; cs_said: the key last logged
+     uint8_t *bgra; size_t bgra_cap;              // native-texture mode: the picture with red and blue swapped, for a BGRA8 / BGRX8 client texture (md_out_tex)
+     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
++    int64_t pic_pts; int pic_seen;               // the time of the last video picture queued (md_out_pts); pic_seen: one was queued since the last reset
+     uint8_t *vhdr[2]; int vhdr_n[2]; stb_vorbis *vb; int ch, rate; uint32_t ogg_seq; int64_t ogg_gran; int red_vb;
+     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
+     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
+@@ -579,6 +580,16 @@ static void md_pump_async(mdec_t *d) {   // decode what is queued on the decoder
+     if (!d->pk_on) { md_pump(d); return; }
+     pthread_mutex_lock(&d->pkm); d->pk_go = 1; pthread_cond_signal(&d->pkc); pthread_mutex_unlock(&d->pkm);
+ }
++// The time of a video output, called with mu held (from igawa6/peanuts-native PR #1311, MIT). With the profile's movie_eos_last_time on, an end-of-stream output without a
++// picture takes the last picture's time when its packet's is not later, as an Android decoder does. Spyro Reignited Trilogy ends its streams at time 0 and starts the next movie's
++// clock from the difference to the last picture: the title screen's movie was 3.28 s early, never due, and the screen stayed black. Audio and every other game: the packet's time.
++// The switch comes in the profile's game_env (game.py), not in a field of its own: the profile's layout stays, so builds that carry their own profile.bin still start
++static int64_t md_out_pts(mdec_t *d, int pic, int64_t pts) {
++    static int on = -1; if (on < 0) { const char *e = getenv("DM_MOVIE_EOS_LAST_TIME"); on = e && *e ? *e != '0' : strstr(DM_GAME_ENV, "PNL_MOVIE_EOS_LAST_TIME=1") != NULL; }
++    if (!on || MD_AUDIO(d)) return pts;
++    if (pic) { d->pic_pts = pts; d->pic_seen = 1; return pts; }
++    return d->pic_seen && pts <= d->pic_pts ? d->pic_pts : pts;
++}
+ // while packets are queued and an output slot is free, decode the head packet, until the queue is empty or every slot is taken; signal the input / output events by the result
+ static void md_pump(mdec_t *d) {
+     dm_host_lock(&d->dmu);
+@@ -590,7 +601,7 @@ static void md_pump(mdec_t *d) {
+             d->out[s].used = 1; pthread_mutex_unlock(&d->mu);
+             d->jslot = s; d->jflush = 1; md_job(d, MDJ_TAKE); int got = d->jgot;
+             dm_host_mutex_lock(&d->mu);
+-            d->out[s].pic = got; d->out[s].pts = got ? d->jpts_out : d->drain_pts; d->out[s].flags = got ? 0 : 4; d->outq[d->noutq++] = s;
++            d->out[s].pic = got; d->out[s].pts = md_out_pts(d, got, got ? d->jpts_out : d->drain_pts); d->out[s].flags = got ? 0 : 4; d->outq[d->noutq++] = s;
+             if (!got) d->avc_drain = 0;
+             pthread_mutex_unlock(&d->mu);
+             md_pump_ev(d, 1); // PEANUTS: nxnative 75c1a8cf (video decoder on its own thread)
+@@ -608,7 +619,7 @@ static void md_pump(mdec_t *d) {
+             d->out[s].used = 1; pthread_mutex_unlock(&d->mu);
+             d->jslot = s; d->jflush = 0; md_job(d, MDJ_TAKE); int got = d->jgot;
+             dm_host_mutex_lock(&d->mu);
+-            if (got) { d->out[s].pic = 1; d->out[s].pts = d->jpts_out; d->out[s].flags = 0; d->outq[d->noutq++] = s; d->avc_ahead++; }
++            if (got) { d->out[s].pic = 1; d->out[s].pts = md_out_pts(d, 1, d->jpts_out); d->out[s].flags = 0; d->outq[d->noutq++] = s; d->avc_ahead++; }
+             else d->out[s].used = 0;
+             pthread_mutex_unlock(&d->mu);
+             if (got) { md_pump_ev(d, 1); continue; }
+@@ -634,7 +645,7 @@ static void md_pump(mdec_t *d) {
+         dm_host_mutex_lock(&d->mu);
+         d->infree[d->ninfree++] = pk.in;
+         int ready = got || eos;   // an end-of-stream packet without a picture still yields an output to carry the flag back
+-        if (ready) { d->out[slot].pic = got; d->out[slot].pts = got && avc ? d->jpts_out : pk.pts; d->out[slot].flags = more ? pk.flags & ~4u : pk.flags; d->outq[d->noutq++] = slot; }
++        if (ready) { d->out[slot].pic = got; d->out[slot].pts = md_out_pts(d, got, got && avc ? d->jpts_out : pk.pts); d->out[slot].flags = more ? pk.flags & ~4u : pk.flags; d->outq[d->noutq++] = slot; }
+         else d->out[slot].used = 0;
+         if (more) { d->avc_drain = 1; d->drain_pts = pk.pts; }
+         int ineos = d->in_eos;
+@@ -782,7 +793,7 @@ static void md_reset(mdec_t *d, int close) {
+     // control thread flushes to loop an activity preview, and sends them after the flush (SendInputBufferForDecode claims them back). Those are withheld for a while (h_movie_AcqIn)
+     uint64_t now = now_ns();
+     for (int i = 0; i < MD_NIN; i++) { d->infree[i] = i; d->instale[i] = d->inown[i] ? now : 0; d->inown[i] = 0; }
+-    d->ninfree = MD_NIN; d->noutq = 0; d->npend = 0; d->avc_drain = 0; d->in_eos = 0; d->hold_n = 0; d->vb_prev = 0;
++    d->ninfree = MD_NIN; d->noutq = 0; d->npend = 0; d->avc_drain = 0; d->in_eos = 0; d->hold_n = 0; d->vb_prev = 0; d->pic_seen = 0;   // md_out_pts
+     // a flush keeps each slot's last picture: the same game reads an output it acquired before the flush right after it (a black frame in the loop otherwise)
+     for (int i = 0; i < MD_NOUT; i++) { d->out[i].used = 0; d->out[i].cli = 0; d->out[i].rnd = 0; if (close) d->out[i].pic = 0; }
+     pthread_mutex_unlock(&d->mu);

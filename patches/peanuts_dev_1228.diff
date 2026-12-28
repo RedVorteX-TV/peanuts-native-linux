@@ -1,0 +1,2019 @@
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 84b1f9d..7942727 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1610,7 +1610,7 @@ static int pnl_wait_on(int (*w)(uint64_t, uint64_t), uint64_t fence, uint64_t wa
+ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
+     if (sync_low("nvnSyncWait", s, 2, (uint64_t)__builtin_return_address(0))) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;   // PEANUTS(upstream-candidate): a NULL sync is already signaled
+     const sync_t *o = (const sync_t *)s;
+-    if (!o->fenced) { atomic_fetch_add_explicit(&nvn_sync_wait_n[3], 1, memory_order_relaxed); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }   // PEANUTS(upstream-candidate)
++    if (!o->fenced) { atomic_fetch_add_explicit(&nvn_sync_wait_n[3], 1, memory_order_relaxed); return timeout ? NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }   // a poll (timeout 0): another thread may be about to submit and fence it (Little Nightmares II, upstream #2503)   // PEANUTS(upstream-candidate)
+     if (o->fenced == 3) return nvn_gl_sync_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;   // PEANUTS: a GL fence (GL interop)
+     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
+     if (w(o->fence, 0)) { atomic_fetch_add_explicit(&nvn_sync_wait_n[0], 1, memory_order_relaxed); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
+@@ -4238,6 +4238,16 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
+         return;
+     }
+ #endif
++    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
++    size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
++    // The region in whole blocks (write_region_bl's rounding) must lie inside the level, and a 3D one inside its depth; summed in 64 bits, so a huge size cannot wrap
++    if (r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || r->depth < 0 ||
++        (uint64_t)r->xoffset / bw + ((uint64_t)r->width + bw - 1) / bw > lp / bpb || (uint64_t)r->yoffset / bh + ((uint64_t)r->height + bh - 1) / bh > lr ||
++        (is3d && (uint64_t)r->zoffset + nz > lz)) {
++        ONCE_LOG("[RED] WriteTexels: region %d,%d,%d %dx%dx%d is outside level %u (%ux%ux%u, format %#x), not written",
++                 r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, level, lw, lh, lz, t->d.format);
++        return;
++    }
+     if (!is3d) {
+         size_t wb0 = (size_t)((r->width + bw - 1) / bw) * bpb, row0 = row ? row : wb0, img0 = img ? img : row0 * (size_t)((r->height + bh - 1) / bh);
+         // PEANUTS(upstream-candidate): write_region_bl prepares only the touched block-linear byte span per layer
+@@ -4248,8 +4258,6 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
+         }
+         if (ok) { mtl_tex_write_region(t, level, layer0, r, src, row0, img0); return; }
+     }
+-    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
+-    size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
+     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh;
+     if (!row) row = wb;
+     if (!img) img = row * hb;
+@@ -4313,6 +4321,12 @@ int nvn_host_write_texture(const void *nvntex, const void *src, int w, int h, si
+     if (t->magic != MAGIC('T', 'E', 'X', 0)) return -1;
+     if (tw) *tw = (int)t->d.width;
+     if (th) *th = (int)t->d.height;
++    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
++    // src holds h rows of row bytes: a row of a format wider than the frame's 4 bytes a texel would read past its end
++    if (src && w > 0 && (size_t)((w + bw - 1) / bw) * bpb > row) {
++        ONCE_LOG("[RED] movie: client texture format %#x has %d bytes a block, the frame 4 a texel, not written", t->d.format, bpb);
++        return (int)t->d.format;
++    }
+     if (src) { NVNcopyRegion r = {0, 0, 0, w, h, 1}; write_texels(t, NULL, &r, src, row, 0); }
+     return (int)t->d.format;
+ }
+diff --git a/dm/gfx/nvn/nvn_vprange.h b/dm/gfx/nvn/nvn_vprange.h
+new file mode 100644
+index 0000000..797542e
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_vprange.h
+@@ -0,0 +1,6 @@
++// The viewport range of a SetViewports or SetViewportSwizzles record: first and n inside NVN's 16 viewports. Checked where the game records (nvn_record.c) and again
++// at replay (vka_draw.c vka_state_op), since a record lives in the game's own command memory, which the game may overwrite after recording, and captures replay it
++// (engine/host/tests/t_android_vprange.c). Unsigned, so first + n cannot overflow.
++#pragma once
++
++static inline int nvn_vp_range_ok(int first, int n) { return (unsigned)first <= 16 && (unsigned)n <= 16u - (unsigned)first; }
+diff --git a/dm/gfx/tools/shader_split.py b/dm/gfx/tools/shader_split.py
+index c86c9c4..77a2720 100644
+--- a/dm/gfx/tools/shader_split.py
++++ b/dm/gfx/tools/shader_split.py
+@@ -200,7 +200,7 @@ def shader_sig(ctl, code):
+ 
+ def package_record(ctl, code):
+     """A shader's record in the package: 'BTCDBTCD', +0x28 control length, +0x2c code length, padded to 0x38, then the code area and the control section"""
+-    rec = bytearray(b'BTCDBTCD' + bytes(0x30)); struct.pack_into('<2I', rec, 0x28, len(ctl), len(code)); rec += code + ctl
++    rec = bytearray(b'BTCDBTCD' + bytes(0x30)); struct.pack_into('<2I', rec, 0x28, len(ctl), len(code)); rec += code; rec += ctl   # one after the other: both may be views (ue_shaders)
+     return rec
+ 
+ EMPTY_RECORD = b'BTCDBTCD' + bytes(0x30)   # a shader whose code the package does not keep (DM_SPLIT_SELECTED): no code area, no control section; it keeps the map's numbering
+@@ -251,6 +251,17 @@ class Shaders:
+     def __iadd__(self, items): self.extend(items); return self
+     def __len__(self): return len(self.seen)
+ 
++class LastShaders(Shaders):
++    """Shaders whose last copy of a key counts, unchecked (main's and the host's saved shaders). A control section and a code area that come as views (ue_shaders: views of a mapped
++    archive) are kept as those views; what is computed from their bytes is computed from a copy that goes at once"""
++    def __init__(self, items=()): super().__init__(); self.extend(items)
++    def append(self, item):
++        where, st, ctl, code = item
++        c, k = bytes(ctl), bytes(code)
++        key = skey(c, k); self.seen.append((where, st, key))
++        v = entry(where, st, c, k, key)
++        self.uniq[key] = (where, st, ctl, code, v[4]) if isinstance(ctl, memoryview) and v[4][2] else v   # v[4][2]: kept whole (KEEP)
++
+ def check(where, st, ctl, code):
+     """control section and code area consistent; returns the reason if not"""
+     if ctl[:4] != CTL_MAGIC or len(ctl) < 0x24 or len(ctl) < ctl_len(ctl): return 'bad control section'
+@@ -4706,23 +4717,32 @@ def glslc_module(exefs):   # a module of the profile's that defines glslcCompile
+         if m != 'main' and os.path.exists(p) and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso_image(p))): return m
+     return None
+ 
++def ue_archive(path):
++    """A decoded shader code archive for ue_shaders: a read-only map of the file, whose pages the system can drop and read again, and which goes with its last view. Read whole when it is
++    empty (no map can be; uepak.archive names it as damaged) or no file of its own (inside a RomFS image, a .nup or a direct NSP)"""
++    from romfs import mmap
++    with open(path, 'rb') as f: return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if isinstance(f.raw, io.FileIO) and os.path.getsize(path) else f.read()
++
+ def ue_shaders(d, label):
+     """An Unreal Engine shader code archive with every shader decoded (Octopath Traveler 0: the two .ushaderbytecode files of its pak, whose shaders are Oodle-compressed; the NSP script decodes them
+     on the Mac with the game's own Oodle, uepak.py): each shader is an LSLG record holding one stage's code area and control section (uepak.lslg); the stage is the record's tag (SV vertex,
+     SP pixel, SC compute), checked against the archive entry's frequency. The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs).
+     Unreal Engine 5.6 for the Switch 2 (Orbitals: SF_GLSL_SWITCH2 / SP_GLSL_SWITCH2) keeps NVN2 records with no LSLG in the archives, as 5.4's cooked packages do (uepak.sage_record): the stage is
+-    then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain"""
+-    a, out = uepak.archive(d), []
++    then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain.
++    A generator: one (where, stage, control section, code area) at a time, the last two as views of d. A list with a copy of every shader beside its archive ended the phone's split for memory
++    (issue #3889, DRAGON QUEST I & II HD-2D Remake: 138,645 shaders in three archives, 69,924 keys)"""
++    a, view = uepak.archive(d), memoryview(d)
++    def lies(at, s, part): at += s.index(part); return view[at:at + len(part)]   # part, bytes of the record s at at in d, as a view
+     for i, (off, size, raw, fr) in enumerate(a['shaders']):
+         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
+-        s = d[a['code'] + off:a['code'] + off + size]
++        at = a['code'] + off; s = d[at:at + size]
+         rec = uepak.lslg(s)
+         if not rec and not uepak.sage_record(s) and (bare := uepak.nvn_record(s)):   # LSLG's body without its front (uepak.nvn_record): the stage is the code's own
+             ctl, code = bare; st = 'cs' if code[:4] == CS_MAGIC else sph_stage(code)
+             if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
+             why = check(label, st, ctl, code)
+             if why: red(f'{label}: shader {i} ({st}): {why}')
+-            out.append((f'{label}#UE{i}', st, bytes(ctl), bytes(code)))
++            yield f'{label}#UE{i}', st, lies(at, s, ctl), lies(at, s, code)
+             continue
+         if not rec:
+             sage = uepak.sage_record(s)
+@@ -4731,14 +4751,13 @@ def ue_shaders(d, label):
+             if st not in {0: ('vs',), 1: ('ms',), 2: ('ts',), 3: ('ps',), 4: ('gs',), 5: ('cs',)}.get(fr, ()): red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
+             why = check(label, st, ctl, code)
+             if why: red(f'{label}: shader {i} ({st}): {why}')
+-            out.append((f'{label}#UE{i}', st, bytes(ctl), bytes(code)))
++            yield f'{label}#UE{i}', st, lies(at, s, ctl), lies(at, s, code)
+             continue
+         tag, ctl, code = rec; st = UE_TAG.get(tag)
+         if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
+         why = check(label, st, ctl, code)
+         if why: red(f'{label}: shader {i} ({st}): {why}')
+-        out.append((f'{label}#UE{i}', st, ctl, code))
+-    return out
++        yield f'{label}#UE{i}', st, lies(at, s, ctl), lies(at, s, code)
+ 
+ def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
+     """The translator's layout of an NVN2 task / mesh program (dmsh_xlate job "mesh", Ryujinx StructuredIr/MeshShaderInfo.cs; after azmasm/switch2mac nx2_split.py, MIT):
+@@ -5101,8 +5120,8 @@ def uniq_keys(found):
+     if isinstance(found, Shaders): return found.uniq
+     s = Shaders(); s.extend(found); return s.uniq
+ 
+-def last_entries(found):   # {key: entry} of the last copy of each key, unchecked (main's and the host's saved shaders, as before)
+-    return {k: entry(w, s, c, code, k) for w, s, c, code in found for k in [skey(c, code)]}
++def last_entries(found):   # {key: entry} of the last copy of each key, unchecked (the host's saved shaders; main's: split_once)
++    return LastShaders(found).uniq
+ 
+ def nso_image(path):   # an NSO's image (dm/tools/nso.py); nso.Error (a ValueError) on a damaged file
+     import nso
+@@ -5679,6 +5698,7 @@ def main():
+             if isinstance(e, MemoryError) or not ooz_split.fallback(): raise
+             why = str(e) if isinstance(e, OozDiffers) else 'the split stopped: ' + (str(e).removeprefix('[RED] ') if isinstance(e, SystemExit) else f'{type(e).__name__}: {e}')[:500]
+         if why is None: return save(out, paths)
++        out = None   # before the second split: not two splits' shaders at once, and no map of a decoded archive that ue_ondevice.decode is to replace
+         oodle_close()
+         ooz_split.off(why, prof, mains)
+         save(*split_once())
+@@ -5769,6 +5789,7 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
+         # file (below): a saved copy has only the control bytes the host keeps, so a shader a file also holds takes the file's copy
+         dumps += nvn_dumps(os.environ.get('DM_NVN_SHDUMP_DIR') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'nvn_shdump'))
+         # Unreal Engine shader code archives decoded on the Mac (uepak.py): <version dir>/ue_shaders, or DM_UE_SHADERS; needed when the RomFS has Unreal paks
++        found = LastShaders(found)   # one entry a key from here on, as they come: an archive's shaders are never all copied out of it (ue_shaders)
+         ued = os.environ.get('DM_UE_SHADERS') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'ue_shaders')
+         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if os.path.isdir(ued) else []   # PEANUTS(upstream-candidate): AppleDouble metadata, not decoded shader archives
+         v1_names = []
+@@ -5776,6 +5797,7 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
+             v1 = uepak.v1_archives(romfs, mains=[mainnso])
+             for nm, b in v1: found += ue_shaders(b, f'/ue_shaders/{nm}')
+             names = v1_names = [nm for nm, _ in v1]
++            v1 = b = None   # the decoded bytes stay only where an entry is a view of them
+         if not names:
+             # PEANUTS: test for the archive itself. IoStore can hold a library beside a pak containing only other assets.
+             try: needs_archives = uepak.unreal_paks(romfs, inline=False, mains=[mainnso]) or uepak.io_shader_tocs(romfs)
+@@ -5788,9 +5810,9 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
+                 red(f'the RomFS has Unreal shader archives, but there are no decoded shader code archives in {ued} (the NSP script writes them)')
+         for nm in names:
+             if nm in v1_names: continue   # PEANUTS: v1_names were taken above
+-            with uepak.mapped(os.path.join(ued, nm)) as d: found += ue_shaders(d, f'/ue_shaders/{nm}')   # PEANUTS (#343): a map, not the decoded archive read whole (1.5 GB and more)
++            found += ue_shaders(ue_archive(os.path.join(ued, nm)), f'/ue_shaders/{nm}')   # a map that goes with its last view, not the decoded archive read whole (1.5 GB and more)
+         ue_archived = ue_archived or bool(names)   # PEANUTS
+-        results.append(('main', last_entries(found), var_pairs(found), {}))
++        results.append(('main', found.uniq, var_pairs(found), {}))
+     for given, romfs in zip(dlc_n, dlc_v):
+         name = os.path.basename(os.path.normpath(romfs))
+         tag = 'aoc/' + (given or (name.removesuffix('.img') if is_image(romfs) else name))
+diff --git a/dm/gfx/tools/ssr_nlg.py b/dm/gfx/tools/ssr_nlg.py
+index ab430ed..0f4ecef 100644
+--- a/dm/gfx/tools/ssr_nlg.py
++++ b/dm/gfx/tools/ssr_nlg.py
+@@ -1,10 +1,209 @@
+-# A Next Level Games shader index (nlg_shaders), whatever the file's name; its .data / .patch / .debug / .nxpc files are read through it (scan_file_in skips them).
+-# A reader of shader_split.py: shader_readers.py has the contract and the order
++# A Next Level Games shader index, whatever the file's name. scan_file_in skips its companion files.
++# A reader of shader_split.py: shader_readers.py has the contract and the order.
++import struct
++from array import array
++from bisect import bisect_right
++from collections import OrderedDict
++from contextlib import ExitStack
+ 
+ MAGICS = ((0, bytes.fromhex('5824f3a9')),)
+ JOB = None
++DICT_V4 = MAGICS[0][1] + bytes.fromhex('04040300')
++PATCH_V4 = MAGICS[0][1] + bytes.fromhex('04050300')
++COMPANIONS = {1: '.data', 2: '.nxpc', 3: '.debug'}
++ENTRY = struct.Struct('<III')
++ENTRY_LIST = 0x00800000
++REMOVED = 0xffffffff
++
++# Bound the stored bytes, decoded bytes and decoder window for each archive part.
++DICT_LIMIT = 64 << 20
++PATCH_LIMIT = 256 << 20
++FRAME_LIMIT = 64 << 20
++RESOURCE_LIMIT = 64 << 20
++FRAME_CACHE_LIMIT = 64 << 20
++FRAME_CACHE_ENTRIES = 1024
++TABLE_COUNT_LIMIT = 1 << 20
++CHUNK_COUNT_LIMIT = 256
++
++
++def inflate(ss, zstd, raw, size, limit, where):
++    try:
++        decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: limit.bit_length() - 1})
++        data = decoder.decompress(raw, max_length=size + 1)
++    except zstd.ZstdError as e:
++        ss.red(f'{where}: invalid zstd frame ({e})')
++    if len(data) != size or not decoder.eof or decoder.unused_data:
++        ss.red(f'{where}: expected one complete zstd frame inflating to {size:#x} bytes')
++    return data
++
++
++def dict_v4(ss, zstd, src, label):
++    head = src.read(0x40)
++    stored, ntop, nentry, nframe = ss.field(head, '<4I', 0x28, f'{label} v4 header')
++    nchunk = ss.field(head, '<B3x', 0x3c, f'{label} v4 header')[0]
++    entry_off = 28 * nchunk
++    frame_off = entry_off + ENTRY.size * nentry + 8 * ntop
++    size = frame_off + 8 * nframe + 16
++    if max(ntop, nentry, nframe) > TABLE_COUNT_LIMIT or max(stored, size) > DICT_LIMIT:
++        ss.red(f'{label} v4 header: index exceeds the metadata budget')
++    if stored != src.seek(0, 2) - 0x40:
++        ss.red(f'{label} v4 header: stored frame length does not match the file')
++    src.seek(0x40)
++    data = memoryview(inflate(ss, zstd, src.read(stored), size, DICT_LIMIT, f'{label} v4 index'))
++    # Share packed prefix sums across chunks, including overlapping frame ranges.
++    packed, decoded = array('Q', [0]), array('Q', [0])
++    for i, (a, b) in enumerate(struct.iter_unpack('<II', data[frame_off:frame_off + 8 * nframe])):
++        if max(a, b) > FRAME_LIMIT:
++            ss.red(f'{label} v4 frame {i}: frame exceeds the memory budget')
++        packed.append(packed[-1] + a)
++        decoded.append(decoded[-1] + b)
++    chunks = []
++    for ci, (off, stored, size, first, count, _, flags) in enumerate(struct.iter_unpack('<7I', data[:entry_off])):
++        file_id = (flags >> 8) & 0xff
++        where = f'{label} v4 chunk {ci}'
++        if file_id not in COMPANIONS:
++            ss.red(f'{where}: unknown companion file ID {file_id}')
++        if first + count > nframe:
++            ss.red(f'{where}: frame range lies outside the frame table')
++        end = first + count
++        if packed[end] - packed[first] != stored or decoded[end] - decoded[first] != size:
++            ss.red(f'{where}: frame sizes do not match the chunk totals')
++        chunks.append((file_id, off, stored, size, first, end))
++    return data[entry_off:entry_off + ENTRY.size * nentry], chunks, packed, decoded
++
++
++def patch_v4(ss, zstd, stem, label, entries):
++    path = stem + '.patch'
++    if not ss.os.path.exists(path):
++        return entries, None
++    with ss.open(path, 'rb') as src:
++        signature = src.read(8)
++        if not signature.startswith(MAGICS[0][1]):
++            return entries, None
++        where = f'{label} v4 patch'
++        if signature != PATCH_V4:
++            ss.red(f'{where}: truncated or invalid header signature')
++        size, ntop, nentry, nchunk = ss.field(src.read(16), '<4I', 0, f'{where} header')
++        stored = src.seek(0, 2) - 24
++        if (max(stored, size) > PATCH_LIMIT or max(ntop, nentry) > TABLE_COUNT_LIMIT
++                or nchunk > CHUNK_COUNT_LIMIT):
++            ss.red(f'{where}: patch exceeds the memory budget')
++        end = ENTRY.size * nentry
++        payload_off = end + 8 * ntop + 20 * nchunk
++        if payload_off > size:
++            ss.red(f'{where}: entry, identity and chunk tables exceed the inflated body size')
++        src.seek(24)
++        data = memoryview(inflate(ss, zstd, src.read(stored), size, PATCH_LIMIT, where))
++    return data[:end], data[payload_off:]
++
++
++def shaders_v4(ss, path, label, out):
++    zstd = ss.zstd_mod()
++    stem = ss.os.path.splitext(path)[0]
++    with ss.open(path, 'rb') as src:
++        entries, chunks, packed, decoded = dict_v4(ss, zstd, src, label)
++    entries, payload = patch_v4(ss, zstd, stem, label, entries)
++
++    with ExitStack() as stack:
++        files = {}
++        for file_id, ext in COMPANIONS.items():
++            name = stem + ext
++            if ss.os.path.exists(name):
++                files[file_id] = (stack.enter_context(ss.open(name, 'rb')), ss.os.path.getsize(name))
++
++        cache = OrderedDict()
++        cached_bytes = 0
++
++        def frame(ci, i, src, position, where):
++            nonlocal cached_bytes
++            key = (ci, i)
++            if key in cache:
++                cache.move_to_end(key)
++                return cache[key]
++            stored = packed[i + 1] - packed[i]
++            size = decoded[i + 1] - decoded[i]
++            while cache and (cached_bytes + size > FRAME_CACHE_LIMIT or len(cache) >= FRAME_CACHE_ENTRIES):
++                _, old = cache.popitem(last=False)
++                cached_bytes -= len(old)
++            src.seek(position)
++            data = inflate(ss, zstd, src.read(stored), size, FRAME_LIMIT, f'{where} frame {i}')
++            if size <= FRAME_CACHE_LIMIT:
++                cache[key] = data
++                cached_bytes += size
++            return data
++
++        def resource(i, record):
++            tag, length, off = record
++            if tag & ENTRY_LIST or off == REMOVED:
++                return None
++            where = f'{label} v4 entry {i}'
++            ci = tag >> 24
++            if ci >= len(chunks):
++                ss.red(f'{where}: chunk index {ci} lies outside the chunk table')
++            if length > RESOURCE_LIMIT:
++                ss.red(f'{where}: resource exceeds the memory budget')
++            file_id, start, stored, size, first, end = chunks[ci]
++            if payload is not None and off >= size:
++                return bytes(ss.span(payload, off - size, length, f'{where} patch payload'))
++            if off + length > size:
++                ss.red(f'{where}: resource range lies outside chunk {ci}')
++            if not length:
++                return b''
++            if file_id not in files:
++                if file_id == 1:
++                    ss.red(f'{where}: missing .data companion')
++                return None
++            where = f'{label} v4 chunk {ci} ({COMPANIONS[file_id]})'
++            src, file_length = files[file_id]
++            if start + stored > file_length:
++                ss.red(f'{where}: stored range lies outside the companion file')
++
++            pos = decoded[first] + off
++            stop = pos + length
++            i = bisect_right(decoded, pos, first, end) - 1
++            if stop <= decoded[i + 1]:
++                data = frame(ci, i, src, start + packed[i] - packed[first], where)
++                return data[pos - decoded[i]:stop - decoded[i]]
++
++            result = bytearray(length)
++            written = 0
++            while pos < stop:
++                data = frame(ci, i, src, start + packed[i] - packed[first], where)
++                next_pos = min(stop, decoded[i + 1])
++                take = next_pos - pos
++                result[written:written + take] = memoryview(data)[pos - decoded[i]:next_pos - decoded[i]]
++                written += take
++                pos = next_pos
++                if pos < stop:
++                    i = bisect_right(decoded, pos, i + 1, end) - 1
++            return bytes(result)
++
++        prev = None
++        for i, record in enumerate(ENTRY.iter_unpack(entries)):
++            data = resource(i, record)
++            if not data:
++                prev = None
++                continue
++            if data.startswith(b'BNSH'):
++                # Give each resource its own variation labels so var_pairs cannot mix their stages.
++                out.extend(ss.bnsh_shaders(data, 0, f'{label}#entry{i}'))
++                prev = None
++                continue
++            if prev is not None:
++                # The code and control are consecutive entries, possibly in different chunks.
++                at, ctl, code = (i, data, prev) if data.startswith(ss.CTL_MAGIC) else (i - 1, prev, data)
++                if ctl.startswith(ss.CTL_MAGIC) and not code.startswith(ss.CTL_MAGIC):
++                    st = ss.glslc_stage(ctl, code)
++                    if st and not ss.check(label, st, ctl, code):
++                        out.append((f'{label}#NLG4@{at:#x}', st, ctl, code))
++                        prev = None
++                        continue
++            prev = data
+ 
+ 
+ def scan(ss, path, rel, head, args, found, trees):
+-    ss.nlg_shaders(path, '/' + rel, found)
++    if head.startswith(DICT_V4):
++        shaders_v4(ss, path, '/' + rel, found)
++    else:
++        ss.nlg_shaders(path, '/' + rel, found)
+     return rel, ss.uniq_keys(found), ss.var_pairs(found), trees
+diff --git a/dm/gfx/vk_android/vka_draw.c b/dm/gfx/vk_android/vka_draw.c
+index 9658bc0..75b858d 100644
+--- a/dm/gfx/vk_android/vka_draw.c
++++ b/dm/gfx/vk_android/vka_draw.c
+@@ -21,6 +21,7 @@ static void fbl_pass_begin(void);   // PEANUTS: feedback loops (below, beside DY
+ #include "vka_psosync.h"   // PEANUTS: which draws are not skipped while their pipeline is made in the background (draw_body)
+ #include "vka_tbuf.h"   // PEANUTS: how a texel buffer is read: in place, through the CPU's copy or through a copy the GPU makes (tbuf_view)
+ #include "../nvn/nvn_dirty.h"   // PEANUTS: static texel buffers (tbuf_static): the CPU's writes as the dirty tracker sees them
++#include "../nvn/nvn_vprange.h"   // the viewport range of a VIEWPORTS or VP_SWIZZLE record (vka_state_op)
+ #include "vka_wbfollow.h"
+ #include "vka_bindprog.h"   // PEANUTS: the stages a BindProgram record replaces (vka_state_op)
+ #include "vka_csalias.h"   // PEANUTS: cross-format compute storage image aliasing
+@@ -160,10 +161,10 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
+         for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) d->st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) d->st_wmask[f] = (uint32_t)b->mask; else d->st_ref[f] = (uint32_t)b->ref; }
+         break; }
+     case OP_POLY_OFFSET: d->po = *(const p_poly_offset *)a; break;
+-    case OP_VIEWPORTS: { const p_viewports *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) memcpy(d->vp[b->first + i], b->v[i], 16); d->has_vp = 1; break; }
++    case OP_VIEWPORTS: { const p_viewports *b = a; if (nvn_vp_range_ok(b->first, b->n)) { for (int i = 0; i < b->n; i++) memcpy(d->vp[b->first + i], b->v[i], 16); d->has_vp = 1; } break; }
+     case OP_DEPTH_RANGE: { const p_depth_range *b = a; d->dr[0] = b->n; d->dr[1] = b->f; break; }
+     case OP_DEPTH_CLAMP: d->depth_clamp = ((const p_depth_clamp *)a)->on; break;
+-    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
++    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (nvn_vp_range_ok(b->first, b->n)) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
+     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
+     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
+     case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }
+@@ -1660,12 +1661,16 @@ static int tex_peek_any(void) {
+ }
+ static int g_class_nlog;
+ static void class_note(const vka_shader *sh, int st, const vka_res *r, int tid, int storage) {
+-    static uint64_t seen[4096];
++    static uint64_t seen[4096]; static unsigned nseen;
+     if (g_class_nlog >= 64) return;   // PEANUTS(upstream-candidate)
+     int want = r->dim & DMSH_VK_DIM_SINT ? 2 : r->dim & DMSH_VK_DIM_UINT ? 1 : 0;
+     uint64_t h = (sh->key ^ (uint64_t)st << 56 ^ (uint64_t)r->binding << 40 ^ (uint64_t)want << 38) | 1;
+     uint32_t s = (uint32_t)(h * 0x9e3779b97f4a7c15ull >> 52);
+     for (uint32_t n = 0; n < 4096; n++, s = (s + 1) & 4095) { if (seen[s] == h) return; if (!seen[s]) break; }
++    // The table only serves the log line below, so the search ends for good once it is three quarters full. Without an end, a game with more (shader, binding) pairs than
++    // slots filled it after some minutes, and every texture of a new pair then walked all 4,096 slots at each draw (Tears of the Kingdom after 11
++    // minutes over several areas: 60.5 -> 58.5-59.2 fps in the same place, 9.7 % of the recording thread on one load of the search)
++    if (++nseen > 3072) { g_class_nlog = 64; VLOG("class: %u shader bindings looked at, no more are", nseen); return; }
+     seen[s] = h;
+     int have = vka_tex_id_class_rec(tid);
+     if (have == want) return;
+diff --git a/dm/gfx/vk_android/vka_exec.c b/dm/gfx/vk_android/vka_exec.c
+index 3150098..ae1753f 100644
+--- a/dm/gfx/vk_android/vka_exec.c
++++ b/dm/gfx/vk_android/vka_exec.c
+@@ -632,7 +632,11 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
+     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
+     if (ts_init()) {
+         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
+-        g_slot_frame[k] = g_frame; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(g_frame);
++        // The frame the GPU time goes to (gpb_gpu_ms: the frame step's GPU cost, the [longframe] lines, the GPU clock floor, the ADPF reports) is the frame the game
++        // submitted this in (g_job_frame), not the frame the game is at when the replay worker gets to it. The worker runs a frame behind, so two submissions recorded
++        // while the game was at one frame were both counted there and the frame before got none. DM_VK_GPU_TIME_JOB=0 (live, a kill switch): the frame at recording
++        uint64_t gf = g_job_frame_set && VKA_ENV("DM_VK_GPU_TIME_JOB", 1) ? g_job_frame : g_frame;
++        g_slot_frame[k] = gf; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(gf);
+         g_sq_n = 0; g_sq_base = (int)k * SEGQ; g_slot_nq[k] = 0; atomic_fetch_add(&g_slot_use[k], 1);
+         if (seg_ts() && !g_sqp) {
+             VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * SEGQ};
+diff --git a/dm/gfx/vk_android/vka_present.c b/dm/gfx/vk_android/vka_present.c
+index 0e63206..45c8840 100644
+--- a/dm/gfx/vk_android/vka_present.c
++++ b/dm/gfx/vk_android/vka_present.c
+@@ -210,12 +210,7 @@ static VkFormat raw_unorm_twin(VkFormat f) {
+ static VkFormat g_pfmt;
+ int vka_swap_rb(void) {
+     const char *e = getenv("DM_VK_SWAP_RB");
+-    if (e && *e) return atoi(e);
+-#if defined(DM_GAME_SWAP_RB)
+-    return DM_GAME_SWAP_RB;
+-#else
+-    return 0;
+-#endif
++    return e && *e ? atoi(e) : 0;
+ }
+ // The letterboxed picture [dx, dx + dw) x [dy, dy + dh) of the display (what the user sees, g_ext turned back by g_pre) from the texture's crop, drawn into swapchain image idx
+ // turned by g_pre: the preTransform is the turn applied to the content before presentation, so ROTATE_90 draws the picture a quarter turn clockwise, and the display's
+@@ -1296,7 +1291,7 @@ void mtl_present_flush(void) { pthread_mutex_lock(&g_pmu); uint64_t h = g_pq_in;
+ // game wait for its own last frame at each acquire: Donkey Kong Bananza's level blocked ~64 ms a frame in SyncWait, recording (~45 ms) and GPU (~30 ms) one after the other
+ uint64_t mtl_acquire_fence(uint64_t presented) { return presented; }
+ double mtl_presented_time(uint64_t n) { return g_pres[n % PRING].n == n ? g_pres[n % PRING].t : 0; }
+-// The present tickets reserved and shown (the layer's frame history, hle_vi.c ListFrameHistory, as nvn_mtl.m's)
++// The present tickets reserved and shown (the layer's frame history, hle_vi.c ListFrameHistory)
+ void mtl_present_progress(uint64_t *queued, uint64_t *done) { pthread_mutex_lock(&g_pmu); *queued = g_pq_in; *done = g_pq_done; pthread_mutex_unlock(&g_pmu); }
+ int mtl_has_window(void) { return g_surf != VK_NULL_HANDLE; }
+ int mtl_display_hz(void) { return !g_surf ? 0 : g_refresh_ns ? (int)(1e9 / g_refresh_ns + 0.5) : 60; }
+diff --git a/dm/gfx/vk_android/vka_pso.c b/dm/gfx/vk_android/vka_pso.c
+index 820032e..ec7710c 100644
+--- a/dm/gfx/vk_android/vka_pso.c
++++ b/dm/gfx/vk_android/vka_pso.c
+@@ -281,17 +281,46 @@ static void pc_open_once(void) {
+     cw_start();   // PEANUTS
+ }
+ static void pc_open(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, pc_open_once); }   // (the prewarm threads it starts call it too: they wait for it)
+-// PEANUTS(upstream-candidate): fclose consumes the stream even on failure; close once before renaming, and retain the old file on any failure.
+-static int pc_write_atomic(const char *path, const char *tmp, const void *data, size_t len) {
++// fclose consumes the stream even on failure. Only a complete, closed file is ready to rename.
++static int pc_stage(const char *tmp, const void *data, size_t len) {
+     FILE *f = data ? fopen(tmp, "wb") : NULL;
+-    if (f) {
+-        int ok = fwrite(data, 1, len, f) == len;
+-        if (fclose(f)) ok = 0;
+-        if (ok && !rename(tmp, path)) return 1;
+-    }
++    if (!f) return 0;
++    int ok = fwrite(data, 1, len, f) == len;
++    if (ok && (fflush(f) || fsync(fileno(f)))) ok = 0;   // sync the complete file before the rename
++    if (fclose(f)) ok = 0;
++    return ok;
++}
++static int pc_write_atomic(const char *path, const char *tmp, const void *data, size_t len) {
++    if (pc_stage(tmp, data, len) && !rename(tmp, path)) return 1;
+     unlink(tmp);
+     return 0;
+ }
++// Keep the previous checkpoint throughout both writes. A delta only adds programs, so its older stamp is safe.
++// For a main replacement the old stamp could describe a different list. Move it aside only for the two renames:
++// a stop between them can leave an unstamped cache, never an old stamp on new data.
++static int pc_write_parts(const char *path, const char *delta, const void *data, size_t len, const void *stamp, size_t sn) {
++    char tmp[1300], sp[1200], stt[1300], old[1300];
++    snprintf(tmp, sizeof tmp, "%s.tmp", delta ? delta : path);
++    snprintf(sp, sizeof sp, "%s.done", path);
++    snprintf(stt, sizeof stt, "%s.done.tmp", path);
++    if (delta) return pc_write_atomic(delta, tmp, data, len) && pc_write_atomic(sp, stt, stamp, sn);
++    int saved, ok;
++    if (!pc_stage(tmp, data, len) || !pc_stage(stt, stamp, sn)) goto fail;
++    snprintf(old, sizeof old, "%s.done.prev", path);
++    saved = !rename(sp, old);
++    if (!saved && errno != ENOENT) goto fail;
++    if (rename(tmp, path)) {
++        if (saved) rename(old, sp);
++        goto fail;
++    }
++    ok = !rename(stt, sp);
++    if (saved) unlink(old);
++    if (ok) return 1;
++fail:
++    unlink(tmp);
++    unlink(stt);
++    return 0;
++}
+ // The cache and the prewarm list to their files. vkGetPipelineCacheData runs without g_mu (the cache is internally synchronized): holding it there kept the replay thread's
+ // pipeline lookups waiting for a 17 MB copy once a minute
+ static void save_now(void) {
+@@ -720,8 +749,9 @@ static VkPipeline full_pipeline(pstate *P, vka_shader *const sh[VKA_NSTAGE], con
+ enum { L_VI, L_PRE, L_FS, L_FO, L_PREFS, NLIB };
+ typedef struct { uint8_t topo; uint32_t vin_static; uint8_t va[sizeof(((vka_gkey *)0)->va)], vb[sizeof(((vka_gkey *)0)->vb)]; } vikey;
+ // rp: with classic render passes (DM_VK_CLASSIC_RP) the shader parts are made against the pipeline's render pass (vka_rp_compat), which must be the same for every part
+-// of one link; the fragment output's key holds the formats and samples that pick it
+-typedef struct { VkShaderModule mod[4]; VkShaderStageFlagBits stage[4]; uint32_t pin[4]; uint8_t gl[4]; VkPipelineLayout layout; VkRenderPass rp; uint8_t depth_clamp, poly_mode, tess, vin_static; } prekey;
++// of one link; the fragment output's key holds the formats and samples that pick it. patch_cp: the tessellation state's patch size (not dynamic state here), else two
++// patch sizes with the same shaders shared one library
++typedef struct { VkShaderModule mod[4]; VkShaderStageFlagBits stage[4]; uint32_t pin[4]; uint8_t gl[4]; VkPipelineLayout layout; VkRenderPass rp; uint8_t depth_clamp, poly_mode, tess, vin_static, patch_cp; } prekey;
+ typedef struct { VkShaderModule mod; uint32_t pin, afunc; VkPipelineLayout layout; VkRenderPass rp; uint8_t samples, a2c, vin_static; } fskey;
+ typedef struct { uint32_t cfmt[8], dfmt, sfmt; uint8_t ncolor, samples, a2c, logic_en, logic_op, vin_static, att[8][8]; } fokey;
+ typedef struct { prekey pre; fskey fs; } prefskey;
+@@ -919,6 +949,7 @@ static VkPipeline gpl_link(pstate *P, const vka_gkey *k, int mode) {   // PEANUT
+                                           pk.pin[i] = pre[i].pNext ? ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)pre[i].pNext)->requiredSubgroupSize : 0; }
+     VkRenderPass rp = P->ci.renderPass;   // (VK_NULL_HANDLE with dynamic rendering; pstate_fill sets it for classic render passes)
+     pk.layout = P->ci.layout; pk.rp = rp; pk.depth_clamp = (uint8_t)P->rs.depthClampEnable; pk.poly_mode = (uint8_t)P->rs.polygonMode; pk.tess = (uint8_t)P->tess; pk.vin_static = (uint8_t)k->vin_static;
++    pk.patch_cp = P->tess ? (uint8_t)P->ts.patchControlPoints : 0;
+     fskey fk; memset(&fk, 0, sizeof fk);
+     if (fs) { fk.mod = fs->module; fk.afunc = fs->pSpecializationInfo ? P->afunc : 0; fk.pin = fs->pNext ? ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)fs->pNext)->requiredSubgroupSize : 0; }
+     fk.layout = P->ci.layout; fk.rp = rp; fk.samples = (uint8_t)P->ms.rasterizationSamples; fk.a2c = (uint8_t)P->ms.alphaToCoverageEnable; fk.vin_static = (uint8_t)k->vin_static;
+@@ -1530,9 +1561,9 @@ static void *pw_main(void *a) {
+     pthread_mutex_lock(&g_pw_start_mu); pthread_mutex_unlock(&g_pw_start_mu);
+     const size_t *offs = g_pw_offsets;
+     uint32_t n = g_pw_load_n, nm = g_pw_mesh_count, limit = g_pw_limit, me = atomic_fetch_add(&g_pw_tix, 1);
+-    // Every thread but the first waits while the phone has less than DM_VK_PREWARM_MEM_MB (default 2048) available: compiles take the driver hundreds of MB each, and
+-    // with the game's first 3D scene loaded the phone had 1.1-1.9 GB left; four threads then ran it out (Turnip run t-tur1c: MemAvailable 0.38 GB, mprotect failing with
+-    // ENOMEM, a crash at 83 s). The first thread goes on as the frame path would make the same pipelines one at a time anyway
++    // A key on the list may never be drawn. Stop the whole group under the single-worker floor. Waiting
++    // for memory there could block guest entry (join), and the list already keeps unprocessed keys for next time.
++    static _Atomic int low_mem;
+     uint32_t mem_mb = (uint32_t)VKA_ENV("DM_VK_PREWARM_MEM_MB", 2048);
+     // Each build goes through the gate (gate_enter: the frame's compiles first, as many at once as memory allows, a known long one alone) and holds while another build
+     // of the same shader runs (gate_hold)
+@@ -1540,9 +1571,23 @@ static void *pw_main(void *a) {
+     for (;; sw_step(&sw_cur)) {   // PEANUTS: report each processed key while the start waits for them (sw_step, g_pw_counting)
+         pause_point();
+         vka_pwq_worker_yield(&g_pw_quiesce, &g_pp_skip);
+-        if (g_sw_only && mem_mb) { uint64_t av = mem_avail_mb(); if (av && av < mem_mb) { static _Atomic int once; if (!atomic_exchange(&once, 1)) VLOG("Smoother next start: the prewarm stopped at %llu MB available (DM_VK_PREWARM_MEM_MB=%u): this driver holds memory for each pipeline", (unsigned long long)av, mem_mb); break; } }   // PEANUTS: on a driver that does not prewarm, every thread stops (before the wait below, which would wait for a thread that stopped)
+-        if (me > 0 && mem_mb && !g_sw_only) { uint64_t t0 = 0, av; while ((av = mem_avail_mb()) && av < mem_mb && nm < limit && atomic_load(&g_pw_next) < limit - nm) { if (!t0) t0 = now_ns(); usleep(250000); pause_point(); }   // PEANUTS: !g_sw_only
+-                                if (t0) atomic_fetch_add(&g_pw_memwait_ns, now_ns() - t0); }
++        if (mem_mb) {
++            uint64_t t0 = 0;
++            while (!atomic_load(&low_mem) && !atomic_load(&g_pp_skip)) {
++                uint64_t av = mem_avail_mb();
++                enum vkpg_warm_action action = vkpg_warm_memory(av, mem_mb, me == 0, g_sw_only);
++                if (action == VKPG_WARM_STOP) {
++                    if (!atomic_exchange(&low_mem, 1)) VLOG("prewarm: stopped at %llu MiB available, under %u MiB (DM_VK_PREWARM_MEM_MB=%u)",
++                                                             (unsigned long long)av, g_sw_only ? mem_mb : mem_mb / 2, mem_mb);
++                    break;
++                }
++                if (action == VKPG_WARM_RUN || nm >= limit || atomic_load(&g_pw_next) >= limit - nm) break;
++                if (!t0) t0 = now_ns();
++                usleep(250000); pause_point();
++            }
++            if (t0) atomic_fetch_add(&g_pw_memwait_ns, now_ns() - t0);
++            if (atomic_load(&low_mem) || atomic_load(&g_pp_skip)) break;
++        }
+         if (g_sw_tf_n && !atomic_load(&g_pp_skip)) { uint32_t t = atomic_fetch_add(&g_sw_tf_next, 1); if (t < g_sw_tf_n) { if (!vka_pwq_worker_enter(&g_pw_quiesce, &g_pp_skip)) break; sw_tf_make(t); vka_pwq_worker_leave(&g_pw_quiesce); continue; } }   // PEANUTS: Smoother next start's capture pipelines first (sw_tf_make)
+         uint32_t i = me == 0 ? atomic_fetch_add(&g_pw_next_mesh, 1) : nm;   // the mesh thread: the next mesh record while there is one
+         if (i >= nm) { uint32_t q = atomic_fetch_add(&g_pw_next, 1); i = nm + q; }
+@@ -1585,7 +1630,7 @@ static void *pw_main(void *a) {
+         int made = 0;
+         t_sw_h = !bad && sw_on() ? vka_pw_hash(&r, kb) : 0;   // PEANUTS: the entry made from this record notes it (sw_used)
+         if (bad) { atomic_fetch_add(&g_pw_bad, 1); pw_mark_bad(offs[i]); }
+-        else if (!vka_pwq_worker_enter(&g_pw_quiesce, &g_pp_skip)) { gate_leave(tok); break; }
++        else if (atomic_load(&low_mem) || !vka_pwq_worker_enter(&g_pw_quiesce, &g_pp_skip)) { gate_leave(tok); break; }
+         else {
+             if (r.kind == VKA_PW_CS) { uint64_t m5[5] = {0, 0, 0, 0, 0}; if (r.klen == 16 || r.klen == 40) memcpy(m5, kb, r.klen); cs_obtain(sh[5], &lay, 1, &made, m5[0], m5[1], m5[2], m5[3], m5[4], 0); }   // PEANUTS: the retyped variant's masks (40: with float images)
+             else {
+@@ -2153,9 +2198,7 @@ static void pcl_save(int force) {
+         gr = vk.vkGetPipelineCacheData(V.dev, c, &n, d);
+     }
+     if (gr == VK_SUCCESS) {
+-        char tmp[1300], sp[1200], stt[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", path); snprintf(sp, sizeof sp, "%s.done", g_pcl_path); snprintf(stt, sizeof stt, "%s.done.tmp", g_pcl_path);
+-        if (!ig) unlink(sp);   // (a cache file without its stamp is walked again: never a stamp ahead of its file)   // PEANUTS: a delta is written before its stamp instead (an older stamp holds less)
+-        if (pc_write_atomic(path, tmp, d, n) && pc_write_atomic(sp, stt, &st, sizeof st)) {
++        if (pc_write_parts(g_pcl_path, ig ? g_pcd_path : NULL, d, n, &st, sizeof st)) {
+             g_pcl_saved = made;
+             if (!ig) { g_learn_main = ld; if (g_pcd_path[0]) unlink(g_pcd_path); g_pcl_fold = 0; }   // PEANUTS: the main file holds the merged delta now
+             VLOG("shader parts cache: %zu bytes written to %s (%u of the profile's programs and %u of the game's own prepared), %.0f ms", n, path, st.pairs_done, st.learn_done, (now_ns() - t) / 1e6);
+@@ -2486,8 +2529,9 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader
+         pthread_mutex_unlock(&g_mu);
+         return g;
+     }
+-    g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_gfx, fk, h, g);
+-    if (g && prewarm) g->swh = t_sw_h;   // PEANUTS: the record it is made from (Smoother next start)
++    g = calloc(1, sizeof *g); if (!g) { pthread_mutex_unlock(&g_mu); return NULL; }   // (out of memory: no pipeline, the draw is skipped)
++    g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_gfx, fk, h, g);
++    if (prewarm) g->swh = t_sw_h;   // the record it is made from (Smoother next start)
+     pthread_mutex_unlock(&g_mu);
+     uint64_t t_make = now_ns();
+     if (async) {
+@@ -2769,8 +2813,9 @@ static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm,
+         if (g->busy) busy_wait(g);
+         VkPipeline p = g->p; pthread_mutex_unlock(&g_mu); return p;
+     }
+-    g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_cs, &k, h, g);
+-    if (g && prewarm) g->swh = t_sw_h;   // PEANUTS: the record it is made from (Smoother next start)
++    g = calloc(1, sizeof *g); if (!g) { pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE; }   // (out of memory: no pipeline, the dispatch is skipped)
++    g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_cs, &k, h, g);
++    if (prewarm) g->swh = t_sw_h;   // the record it is made from (Smoother next start)
+     pthread_mutex_unlock(&g_mu);
+     *made = 1;
+     if (async) {
+diff --git a/dm/gfx/vk_android/vka_psoguard.h b/dm/gfx/vk_android/vka_psoguard.h
+index ddbce29..6828c98 100644
+--- a/dm/gfx/vk_android/vka_psoguard.h
++++ b/dm/gfx/vk_android/vka_psoguard.h
+@@ -35,4 +35,14 @@ static inline size_t vkpg_absorb(const vkpg_inflight *f, uint64_t *list, size_t
+ }
+ // 1 = stop the step: MemAvailable (MiB; 0 = not known) is under the floor (0 = no check)
+ static inline int vkpg_low_mem(uint64_t avail_mb, uint64_t floor_mb) { return floor_mb && avail_mb && avail_mb < floor_mb; }
++
++// The ordinary list leaves one worker below the parallel threshold. That worker, like the single compute
++// warmer, needs half the threshold. On a driver that only warms learned keys the full floor still applies.
++enum vkpg_warm_action { VKPG_WARM_RUN, VKPG_WARM_WAIT, VKPG_WARM_STOP };
++static inline enum vkpg_warm_action vkpg_warm_memory(uint64_t avail_mb, uint32_t mem_mb, int first, int learned_only) {
++    if (!vkpg_low_mem(avail_mb, mem_mb)) return VKPG_WARM_RUN;
++    if (learned_only || avail_mb < mem_mb / 2) return VKPG_WARM_STOP;
++    return first ? VKPG_WARM_RUN : VKPG_WARM_WAIT;
++}
++
+ #endif
+diff --git a/dm/gfx/vk_android/vka_resscale.inc b/dm/gfx/vk_android/vka_resscale.inc
+index 37d35ea..d7cc125 100644
+--- a/dm/gfx/vk_android/vka_resscale.inc
++++ b/dm/gfx/vk_android/vka_resscale.inc
+@@ -64,6 +64,7 @@ static int rs_can_locked(vka_img *im) {
+     uint32_t lim = V.props.limits.maxImageDimension2D;
+     if (im->mode != ST_ZERO || im->from_mem || im->track || im->vtrack || im->wt || im->is_video || im->rs || im->vpool || im->soft || im->base) no = 1;   // not GPU content alone
+     else if (im->gl_ahb) no = 1;   // a GL texture's image (img_create_gl): its memory is GL's AHardwareBuffer, which GL keeps drawing into; a scaled image made again by img_create would hold one copy of it and never see GL's later frames (NARUTO X BORUTO's menus and text gone at any scale but 1x, #1596 #3364)
++    else if (im->gl_ahb) no = 1;   // a GL texture's image (img_create_gl): its memory is GL's AHardwareBuffer, which GL keeps drawing into; a scaled image made again by img_create would hold one copy of it and never see GL's later frames (NARUTO X BORUTO's menus and text gone at any scale but 1x, #1596 #3364)
+     else if (d->target != NVN_TEXTURE_TARGET_2D || im->layers != 1 || im->levels != 1 || im->samples != 1 || im->depth != 1 || compressed(&im->f)) no = 1;   // PEANUTS: #734
+     else if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) no = 1;
+     else if (!pot && d->width == d->height && !(d->width & (d->width - 1))) no = 1;                      // a power-of-two square
+diff --git a/dm/gfx/vk_android/vka_shader.c b/dm/gfx/vk_android/vka_shader.c
+index 80d51ca..c638abe 100644
+--- a/dm/gfx/vk_android/vka_shader.c
++++ b/dm/gfx/vk_android/vka_shader.c
+@@ -426,9 +426,8 @@ static void sh_put(uint64_t key, const vka_shlib *L, vka_shader *s) {
+ static const char *stage_name(int s) { static const char *n[] = {"vertex", "tess control", "tess evaluation", "geometry", "fragment", "compute", "task", "mesh"}; return s >= 0 && s < 8 ? n[s] : "?"; }
+ // The fallback arrays of dynamic texture handles (DMSH_VK_KIND_TEX_DYN / SAMP_DYN) run only when their handles come from c2's tables, where the replay puts slot
+ // indices (vka_bind.c), decided per shader from its module (vka_dynsrc.h vkds_prove): a handle from the game's own buffers would pick the wrong slot, so such a
+-// shader stays refused, as every one was before. This replaces the profile key tex_dyn_slots, which loaded every such shader of the games that set it (the Metal
+-// host still follows the key: nvn_mtl.m). DM_VK_TEX_DYN: unset = the proof, 1 = load every such shader without it (the key's old on, for every game), 0 = refuse every
+-// one (the key's old off). The loaded ones are logged, the first 16 and then each power of two; the ctl stats line counts both
++// shader stays refused, as every one was before. This replaces the profile key tex_dyn_slots, which loaded every such shader of the games that set it.
++// DM_VK_TEX_DYN: unset = the proof, 1 = load every such shader without it (the key's old on, for every game), 0 = refuse every one (the key's old off). The loaded ones are logged, the first 16 and then each power of two; the ctl stats line counts both
+ static _Atomic unsigned g_dyn_ok, g_dyn_no;
+ unsigned vka_shader_dyn_count(int proven) { return proven ? atomic_load(&g_dyn_ok) : atomic_load(&g_dyn_no); }
+ static const char *dyn_refusal(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_bind *b) {
+@@ -733,6 +732,8 @@ static const csimg_ent *csimg_of(const vka_shlib *L, const dmsh_vk_entry *e) {
+ // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too
+ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
+     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
++    if (w && e && e->stage <= DMSH_VK_STAGE_GS && V.props.limits.maxCombinedClipAndCullDistances == 8)
++        *nb = vka_spv_trim_cull(w, *nb / 4) * 4;
+     const tp_ent *tp = w ? tabpool_of(L, e) : NULL;   // PEANUTS: its arrays over tables of handles read through the pool (above)
+     if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = vka_spv_table_pool(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, &on, &s, e2, sizeof e2);
+               if (o) { free(w); w = o; *nb = on * 4; } }
+@@ -853,8 +854,9 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
+         v->key = s->key ^ 0x52454d41505f5053ull ^ map * 0x9E3779B97F4A7C15ull;   // ("REMAP_PS"): no library key
+         VLOG("pixel shader %016llx for another mesh module: inputs at locations %#x moved, at %#x made (0, 0, 0, 1) (map %016llx)", (unsigned long long)s->key, mv, cs, (unsigned long long)map);
+     } else {
++        static int full;   // past a full cache every call refuses again (no module is read): logged a few times
+         if (mod) vk.vkDestroyShaderModule(V.dev, mod, NULL);
+-        VRED("pixel shader %016llx: its inputs not moved for another mesh module (map %016llx): %s", (unsigned long long)s->key, (unsigned long long)map, err[0] ? err : ncache >= 32 ? "too many such shaders" : "nothing to move");
++        if (ncache < 32 || full++ < 8) VRED("pixel shader %016llx: its inputs not moved for another mesh module (map %016llx): %s", (unsigned long long)s->key, (unsigned long long)map, err[0] ? err : ncache >= 32 ? "too many such shaders" : "nothing to move");
+     }
+     if (ncache < 32) { cache[ncache].s = s; cache[ncache].map = map; cache[ncache++].v = v; }
+     pthread_mutex_unlock(&mu);
+diff --git a/dm/gfx/vk_android/vka_shlib.c b/dm/gfx/vk_android/vka_shlib.c
+index 3118ab6..f2f49bd 100644
+--- a/dm/gfx/vk_android/vka_shlib.c
++++ b/dm/gfx/vk_android/vka_shlib.c
+@@ -52,7 +52,7 @@ int vka_shlib_check(vka_shlib *L, const void *base, size_t size, const char *cha
+         if (i && e->key <= L->ent[i - 1].key) return fail(err, errn, "entry %u (key %016llx) out of order", i, (unsigned long long)e->key);
+         if ((uint64_t)e->bind + e->bind_count > h->bind_count) return fail(err, errn, "entry %016llx: bindings past the table", (unsigned long long)e->key);
+         if ((uint64_t)e->mod + e->mod_count > h->mod_count || !e->mod_count) return fail(err, errn, "entry %016llx: modules past the table", (unsigned long long)e->key);
+-        if (vka_shlib_c1_off(e) + e->c1_len > h->blob_size) return fail(err, errn, "entry %016llx: c1 bytes past the blob", (unsigned long long)e->key);
++        if (vka_shlib_c1_off(e) > h->blob_size || e->c1_len > h->blob_size - vka_shlib_c1_off(e)) return fail(err, errn, "entry %016llx: c1 bytes past the blob", (unsigned long long)e->key);
+         if (e->stage > DMSH_VK_STAGE_MS) return fail(err, errn, "entry %016llx: stage %u", (unsigned long long)e->key, e->stage);
+     }
+     for (uint32_t i = 0; i < h->mod_count; i++) {
+diff --git a/dm/gfx/vk_android/vka_spvpatch.c b/dm/gfx/vk_android/vka_spvpatch.c
+index e026347..8e1f66c 100644
+--- a/dm/gfx/vk_android/vka_spvpatch.c
++++ b/dm/gfx/vk_android/vka_spvpatch.c
+@@ -6,7 +6,6 @@
+ // input only a float, normalized or scaled format, and a USCALED stand-in hands the shader the bits of 5.0 instead of 5. So for a pipeline whose integer attributes feed float
+ // inputs, the vertex module is rewritten: those inputs become uvec4 / ivec4 (Input variables of the integer vector type), and each load of one, or of a component through an
+ // access chain, is followed by an OpBitcast back to the float type the body expects. The bits are then Maxwell's, and the attribute keeps its own integer format.
+-// nvn_mtl.m reaches the same bits by converting such attributes on the CPU into float32 bits (vconv_int); the Apple chain's dmsh_vin is the reverse case (integer inputs fed float formats).
+ // PEANUTS: bit 16 + n of either mask (VKA_VIN_CVT) converts location n's loads to float (OpConvertUToF / OpConvertSToF) instead of bit-casting them: an integer read as float
+ // (NVN *_UI2F / *_I2F) fetched through its integer format where the driver's USCALED / SSCALED vertex formats are not used (vka_draw.c vin_format, DM_VK_VIN_SCALED_CVT).
+ #include "vka_spvpatch.h"
+@@ -273,6 +272,7 @@ uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw,
+         if (i >= first_fn) {
+             if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && bi[w[i + 3]]) {   // a component of a mask
+                 if (len != 5 || w[i + 4] >= bound || cval[w[i + 4]] < 0) FAIL("an access chain into a subgroup mask with a non-constant index");
++                if (w[i + 2] >= bound) FAIL("an access chain's result %u past the bound", w[i + 2]);
+                 int k = bi[w[i + 3]] & 3; chain[w[i + 2]] = (uint8_t)(k == 2 && cval[w[i + 4]] == 0 ? 2 : 1);   // bit 0 only for eq / le / ge
+                 i += len; continue;   // dropped: its loads become constants
+             }
+@@ -1079,13 +1079,15 @@ static int smod_open(spvmod_t *m, const uint32_t *w, size_t n) {
+     if (n < 5 || w[0] != 0x07230203) return 0;
+     m->bound = w[3];
+     if (!(m->op = calloc(m->bound, 4)) || !(m->a1 = calloc(m->bound, 4)) || !(m->a2 = calloc(m->bound, 4)) || !(m->a3 = calloc(m->bound, 4))) return 0;
+-    for (size_t i = 5; i < n;) {
++    for (size_t i = 5, body = 0; i < n;) {
+         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+         if (!len || i + len > n) return 0;
+-        if (op == OpFunction) break;
++        if (op == OpFunction) body = 1;   // the function bodies: only their lengths are checked, for the callers that walk them (gs_link, gs_fill)
++        if (body) { i += len; continue; }
+         // a type: its operands after the result; a variable or constant: its type, then the operands after the result (storage class; value)
+         uint32_t r = 0, a[3] = {0};
+         if (op == OpTypeFloat || op == OpTypeInt || op == OpTypeVector || op == OpTypePointer || op == OpTypeArrayL || op == OpTypeStruct) {
++            if (len < 2) return 0;
+             r = w[i + 1]; for (int k = 0; k < 3; k++) a[k] = 2u + k < len ? w[i + 2 + k] : 0; }
+         else if ((op == OpVariable || op == OpConstant) && len >= 4) { r = w[i + 2]; a[0] = w[i + 1]; a[1] = w[i + 3]; a[2] = len > 4 ? w[i + 4] : 0; }
+         if (r && r < m->bound) { m->op[r] = op; m->a1[r] = a[0]; m->a2[r] = a[1]; m->a3[r] = a[2]; }
+@@ -1094,6 +1096,89 @@ static int smod_open(spvmod_t *m, const uint32_t *w, size_t n) {
+     return 1;
+ }
+ static void smod_close(spvmod_t *m) { free(m->op); free(m->a1); free(m->a2); free(m->a3); }
++// The translator gives gl_PerVertex eight clip distances and a spare cull distance, even without the CullDistance capability. Vulkan counts both declarations
++// against maxCombinedClipAndCullDistances (00710). Keep every clip distance. Only shorten a block whose variable is used exclusively through the first three
++// members, possibly indexed by vertex first. A whole-block copy, an unfamiliar layout or any use of the last member leaves the module alone.
++size_t vka_spv_trim_cull(uint32_t *w, size_t nw) {
++    enum { OpCapability = 17, CapCullDistance = 33, BIClipDistance = 3, BICullDistance = 4 };
++    struct { uint32_t type, var, array_type; int cull; } b[2] = {0};   // input, output
++    int n = 0;
++    spvmod_t m;
++    if (!smod_open(&m, w, nw)) goto done;
++    size_t body = nw;
++    for (size_t i = 5; i < nw;) {
++        const uint32_t *p = w + i; uint32_t op = *p & 0xffff, len = *p >> 16;
++        if (op == OpFunction) { body = i; break; }
++        if (op == OpCapability && len == 2 && p[1] == CapCullDistance) goto done;
++        if (op == OpGroupMemberDecorate) goto done;
++        if (op == OpMemberDecorate && len == 5 && p[2] == 2 && p[3] == DecBuiltIn && p[4] == BIClipDistance) {
++            if (n == 2 || !p[1] || p[1] >= m.bound) goto done;
++            b[n++].type = p[1];
++        }
++        for (int j = 0; j < n; j++) {
++            if (op == OpMemberDecorate && len >= 4 && p[1] == b[j].type && p[2] == 3) {
++                if (len != 5 || p[3] != DecBuiltIn || p[4] != BICullDistance) goto done;
++                b[j].cull = 1;
++            }
++            if (op == OpTypeStruct && p[1] == b[j].type) {
++                if (len != 6 || !b[j].cull) goto done;
++                for (int k = 4; k <= 5; k++) {
++                    if (p[k] >= m.bound || m.op[p[k]] != OpTypeArrayL || m.a1[p[k]] != p[3]) goto done;
++                    uint32_t id = m.a2[p[k]];
++                    if (id >= m.bound || m.op[id] != OpConstant || m.a2[id] != (k == 4 ? 8u : 1u)) goto done;
++                }
++            }
++            if (op == OpVariable && len >= 4 && p[1] < m.bound && m.op[p[1]] == OpTypePointer) {
++                uint32_t t = m.a2[p[1]]; int array = t < m.bound && m.op[t] == OpTypeArrayL;
++                if ((array ? m.a1[t] : t) == b[j].type) {
++                    if (b[j].var || len != 4 || (p[3] != SCInput && p[3] != SCOutput)) goto done;
++                    b[j].var = p[2]; b[j].array_type = array ? t : 0;
++                }
++            }
++        }
++        i += len;
++    }
++    if (!n || body == nw) goto done;
++    for (int j = 0; j < n; j++) {
++        if (!b[j].var || m.op[b[j].type] != OpTypeStruct) goto done;
++        for (size_t i = 5; i < nw;) {
++            const uint32_t *p = w + i; uint32_t op = *p & 0xffff, len = *p >> 16;
++            for (uint32_t k = 1; k < len; k++) {
++                if (i >= body && p[k] == b[j].var && !spv_op_literal(op, k, p, 1)) {
++                    unsigned at = 4 + (b[j].array_type != 0);
++                    if (k != 3 || (op != OpAccessChain && op != OpInBoundsAccessChain) || len <= at) goto done;
++                    uint32_t id = p[at];
++                    if (id >= m.bound || m.op[id] != OpConstant || m.a2[id] >= 3) goto done;
++                }
++                // Refuse aggregates shared with other types or values, for example an OpConstantComposite.
++                if (p[k] != b[j].type && (!b[j].array_type || p[k] != b[j].array_type)) continue;
++                if ((op == OpTypePointer && k == 3) || (op == OpTypeArrayL && p[1] == b[j].array_type && k == 2)) continue;
++                uint32_t ids[64]; size_t count, result, result_type;
++                if (len > sizeof ids / sizeof ids[0]) goto done;
++                vka_spv_ids(p, len, ids, &count, &result, &result_type);
++                for (size_t h = 0; h < count; h++) {
++                    if (ids[h] != k) continue;
++                    if ((op != OpName && op != OpMemberName && !is_annot(op)) || k != 1) goto done;
++                }
++            }
++            i += len;
++        }
++    }
++    size_t out = 5;
++    for (size_t i = 5; i < body;) {
++        uint32_t op = w[i] & 0xffff, len = w[i] >> 16, keep = len;
++        if (len >= 2 && (w[i + 1] == b[0].type || (n == 2 && w[i + 1] == b[1].type))) {
++            if (op == OpTypeStruct) { keep--; w[i] -= 1u << 16; }
++            if ((op == OpMemberName || op == OpMemberDecorate || op == OpMemberDecorateString) && len >= 3 && w[i + 2] == 3) keep = 0;
++        }
++        if (out != i && keep) memmove(w + out, w + i, 4 * keep);
++        out += keep; i += len;
++    }
++    memmove(w + out, w + body, 4 * (nw - body)); nw -= body - out;
++done:
++    smod_close(&m);
++    return nw;
++}
+ // A type's signature: kind (1 float, 2 int, 3 uint, all 32-bit) << 4 | components; 0 = not a 32-bit scalar or vector
+ static uint32_t smod_sig(const spvmod_t *m, uint32_t t) {
+     if (t >= m->bound) return 0;
+@@ -1628,7 +1713,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
+         else if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32 && !t_f32) t_f32 = w[i + 1];
+         else if (op == OpTypeVector && len >= 4 && w[i + 2] == t_f32 && t_f32 && w[i + 3] == 4 && !t_v4f) t_v4f = w[i + 1];
+         else if (op == OpTypePointer && len >= 4 && w[i + 1] < bound) { ptr_sc[w[i + 1]] = w[i + 2]; ptr_to[w[i + 1]] = w[i + 3]; }
+-        else if (op == OpVariable && len >= 4 && w[i + 2] < bound && w[i + 3] == SCInput) var_ty[w[i + 2]] = w[i + 1];
++        else if (op == OpVariable && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] == SCInput) var_ty[w[i + 2]] = w[i + 1];
+         i += len;
+     }
+     uint16_t taken = 0;
+@@ -1650,6 +1735,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
+     for (size_t i = 5; i < nw; i += w[i] >> 16) {
+         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+         if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && (kind[w[i + 3]] & 4)) {
++            if (w[i + 1] >= bound || w[i + 2] >= bound) { snprintf(e, errn, "access chain at word %zu: an id past the bound", i); goto fail; }
+             if (ptr_sc[w[i + 1]] != SCInput) { snprintf(e, errn, "access chain %u into a constant input with a pointer of another storage class", w[i + 2]); goto fail; }
+             kind[w[i + 2]] |= 4;
+             continue;
+@@ -1668,7 +1754,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
+     }
+     for (size_t i = 5; i < nw; i += w[i] >> 16) {
+         uint32_t op = w[i] & 0xffff;
+-        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && w[i + 2] < bound && (kind[w[i + 2]] & 4)) {
++        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && w[i + 1] < bound && w[i + 2] < bound && (kind[w[i + 2]] & 4)) {
+             uint32_t pt = ptr_to[w[i + 1]]; int f = 0;
+             for (uint32_t k = 0; k < npriv; k++) f |= priv_of[k][0] == pt;
+             if (!f) { if (npriv == 8) { snprintf(e, errn, "too many pointee types"); goto fail; } priv_of[npriv][0] = pt; priv_of[npriv++][1] = nb++; }
+@@ -1692,7 +1778,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
+             /* dropped: a Private variable takes no interface decoration */
+         } else if (op == OpDecorate && len >= 4 && w[i + 2] == DecLocation && w[i + 1] < bound && (kind[w[i + 1]] & 8)) {
+             if (!put_n(&o, w + i, 3) || !put(&o, loc[w[i + 1]])) goto oom;
+-        } else if (op == OpVariable && len >= 4 && w[i + 2] < bound && (kind[w[i + 2]] & 4) && var_ty[w[i + 2]]) {
++        } else if (op == OpVariable && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && (kind[w[i + 2]] & 4) && var_ty[w[i + 2]]) {
+             if (!decl_done) {   // the new types and constants, before the first constant input (its pointee types are declared before it)
+                 for (uint32_t k = 0; k < npriv; k++) { uint32_t x[] = {4u << 16 | OpTypePointer, priv_of[k][1], SCPrivate, priv_of[k][0]}; if (!put_n(&o, x, 4)) goto oom; }
+                 uint32_t x[] = {4u << 16 | OpConstant, t_f32, c0, 0, 4u << 16 | OpConstant, t_f32, c1, 0x3f800000u, 7u << 16 | OpConstantComposite, t_v4f, cc, c0, c0, c0, c1};
+@@ -1702,7 +1788,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
+             uint32_t pp = 0; for (uint32_t k = 0; k < npriv; k++) if (priv_of[k][0] == ptr_to[w[i + 1]]) pp = priv_of[k][1];
+             uint32_t x[] = {5u << 16 | OpVariable, pp, w[i + 2], SCPrivate, cc};
+             if (!put_n(&o, x, 5)) goto oom;
+-        } else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 2] < bound && (kind[w[i + 2]] & 4)) {
++        } else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && (kind[w[i + 2]] & 4)) {
+             uint32_t pp = 0; for (uint32_t k = 0; k < npriv; k++) if (priv_of[k][0] == ptr_to[w[i + 1]]) pp = priv_of[k][1];
+             if (!put(&o, w[i]) || !put(&o, pp) || !put_n(&o, w + i + 2, len - 2)) goto oom;
+         } else if (!put_n(&o, w + i, len)) goto oom;
+diff --git a/dm/gfx/vk_android/vka_spvpatch.h b/dm/gfx/vk_android/vka_spvpatch.h
+index 5f8a86b..3f5cd78 100644
+--- a/dm/gfx/vk_android/vka_spvpatch.h
++++ b/dm/gfx/vk_android/vka_spvpatch.h
+@@ -2,6 +2,8 @@
+ #pragma once
+ #include <stddef.h>
+ #include <stdint.h>
++// Remove the translator's unused trailing CullDistance from per-vertex blocks in place. Returns the new word count, unchanged if it may be read or written.
++size_t vka_spv_trim_cull(uint32_t *w, size_t nw);
+ // The vertex module w (nw words) with the vec4 float Input variables at the locations of umask retyped as uvec4 and those of smask as ivec4, every load of them bit-cast back
+ // to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err.
+ // PEANUTS: bit VKA_VIN_CVT + n of either mask: location n (also in the low bits) is converted to float instead (an integer read as float, fetched as integers)
+diff --git a/dm/gfx/vk_android/vka_tex.c b/dm/gfx/vk_android/vka_tex.c
+index 8d19ca0..fe1bf4b 100644
+--- a/dm/gfx/vk_android/vka_tex.c
++++ b/dm/gfx/vk_android/vka_tex.c
+@@ -1174,6 +1174,10 @@ int vka_tex_gw_tbuf_pending(uint64_t addr, uint64_t n) {
+     // (none kept: nothing to look for. Most games never store through a texel buffer, and this is asked for every read-only texel buffer of every draw. The stores
+     // are recorded by the thread that asks, so a count read as 0 here is 0)
+     if (!atomic_load_explicit(&g_gw_tb, memory_order_relaxed)) return 0;
++    // All of memory: whether any such store is pending anywhere, answered by the count (every entry left after a prepare has fence 0 or a fence after g_gw_done).
++    // The callers ask this once per stage's bindings and once per draw's images: walking the whole address table for it was tens of microseconds a draw with
++    // thousands of pending writes (Marvel Ultimate Alliance 3: 10 fps instead of 30 on an Adreno 740)
++    if (addr == 0 && n == UINT64_MAX) return 1;
+     if (!gwf_may_hit(&g_gwtbf, addr, n)) return 0;   // PEANUTS: lock-free chunk filter
+     pthread_mutex_lock(&g_tmu);
+     // The newest completed fence as this submission's prepare read it (g_gw_done), not as it is now: the fence watcher raises it at any moment, and an answer that
+@@ -1367,6 +1371,7 @@ void vka_tex_gw_commit(uint64_t fence) {   // the writes recorded since the last
+     for (int i = 0; i < GML_N; i++) if (g_gml[i].used && !g_gml[i].fence) g_gml[i].fence = fence;
+     pthread_mutex_unlock(&g_tmu);
+ }
++static void gw_put(const gw_t *w, uint8_t *c, uint64_t a, uint64_t lo, uint64_t hi);
+ // The storage [mem, mem + n) as the GPU sees it after the writes recorded so far: NULL = memory as it is (no pending write over it), else a malloc'd copy with the pending writes
+ // applied in order. *seen = the newest write the content includes with every older one (the writes not done and not applied, opaque ones, cap it). Caller holds g_tmu
+ static uint8_t *gw_content(const uint8_t *mem, uint64_t n, uint64_t *seen) {
+@@ -1382,12 +1387,11 @@ static uint8_t *gw_content(const uint8_t *mem, uint64_t n, uint64_t *seen) {
+         if (w->kind == GW_FILL) { for (uint64_t k = lo; k < hi; k++) { uint32_t v = w->value; c[k - a] = ((const uint8_t *)&v)[(k - w->lo) & 3]; } }
+         else if (w->kind == GW_UPDATE) memcpy(c + (lo - a), w->data + (lo - w->lo), hi - lo);
+         else {   // a copy: its source as the GPU will read it, which an earlier pending write over the source would change (then the write lands later: re-uploaded)
+-            const uint8_t *s = (const uint8_t *)(uintptr_t)(w->src + (lo - w->lo));
+             const uint64_t *before = gwix_query(GWIX_ALL, 1, w->src + (lo - w->lo), w->src + (hi - w->lo));   // PEANUTS: (gwix)
+             for (int j = vksx_next(before, i, 0); j >= 0; j = vksx_next(before, i, j + 1)) { const gw_t *x = &g_gw[j]; if ((!x->fence || x->fence > done) && x->lo < w->src + (hi - w->lo) && x->hi > w->src + (lo - w->lo)) { if (w->seq - 1 < cap) cap = w->seq - 1; break; } }
+             // PEANUTS(upstream-candidate): its source maybe moved on already by a later write on the GPU: left as memory holds it, and uploaded again once the copy is done
+             if (gw_src_overwritten(i, w->src + (lo - w->lo), hi - lo, done)) { if (w->seq - 1 < cap) cap = w->seq - 1; continue; }
+-            memmove(c + (lo - a), s, hi - lo);
++            gw_put(w, c, a, lo, hi);   // (the source is a GPU address: a virtual pool's is not readable where it points)
+         }
+     }
+     *seen = cap;
+@@ -2885,8 +2889,9 @@ void vka_tex_drop_pool(const void *pool) {
+         // capture) is not given up here. The count forced below freed it at its fence while the holder still had the pointer, and the holder's vka_tex_drop then
+         // ran on freed memory (or on the image that had taken it: one reference too few there, a second img_destroy later): a game that makes its window textures
+         // and their pool again, as some do at a change of console mode, finalizes the pool with those holds standing. Skipped, it is an image of a finalized pool
+-        // like any other (img_pool_dead): it goes with its last reference, or is evicted once nothing holds it
+-        if (im->pool == pool && !im->holds) {
++        // like any other (img_pool_dead): it goes with its last reference, or is evicted once nothing holds it.
++        // + !im->nkids: a level child (level_child, not on this list) holds a reference on its parent and lets it go at its own release; freed here, that release wrote into freed memory
++        if (im->pool == pool && !im->holds && !im->nkids) {
+             bytes_dropped += im->m.size;
+             ndrop++;
+             wb_cancel_locked(im);
+@@ -3559,12 +3564,12 @@ void vka_tex_writeback(VkCommandBuffer cb) {
+             unref_locked(im);
+             continue;
+         }
+-        uint32_t bpb = im->f.bpb, h = im->h; size_t row = im->d.stride ? im->d.stride : (size_t)im->w * bpb;
++        uint32_t bpb = im->f.bpb, h = im->h; size_t row = nvn_tex_linear_stride(&im->d, &im->L, (size_t)im->w * bpb);   // the pitch the layout and the upload use
+         // The copy needs the storage in one buffer per region, and a row must not be split: a pool placed by parts, a part joined or given back, or any other split of the run leaves the
+         // storage in several segments. Ask per contiguous run of rows (vka_addr_run answers for the segment that holds the address) and copy each run into its own buffer: a run that
+         // ends inside a row, or a row not in placed memory at all, is the only case left to refuse.
+         size_t align = bpb % 4 ? 4 * (size_t)bpb : bpb;
+-        VkBufferImageCopy cs[8]; VkBuffer cbuf[8]; int nrun = 0, bad = (im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || row % bpb;
++        VkBufferImageCopy cs[8]; VkBuffer cbuf[8]; int nrun = 0, bad = (im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || row % bpb || row < (size_t)im->w * bpb;   // (a row shorter than the copy's would overlap the next)
+ #ifdef PEANUTS_LINUX
+         int pnl_pool = im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen, pnl_row = -1; uint64_t pnl_got = 0, pnl_off = 0;   // PNL (scripts/patch_upstream.py)
+         if (pnl_pool && im->refs > 1 && !im->linger && !(row % bpb)) bad = 0;   // (one reference is this queue's: another is a texture's the game still holds)
+@@ -3886,7 +3891,9 @@ void mtl_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
+     // (an image from a finer texture level, a soft or sparse texture's: im->base, its levels are not the texture's; the whole re-upload maps them)
+     if (f->kind >= 3 || im->m.z || im->is_video || im->par || im->base || im->rsc /* PEANUTS: a scaled image (DM_RES_SCALE): the region is the texture's pixels; the whole upload makes it 1x first */ || level >= im->levels || r->zoffset < 0 || nz < 0 || layer0 + (unsigned)r->zoffset + (unsigned)nz > im->layers ||
+         r->xoffset < 0 || r->yoffset < 0 || r->width <= 0 || r->height <= 0 ||
+-        (uint64_t)r->xoffset + (uint64_t)r->width > lw || (uint64_t)r->yoffset + (uint64_t)r->height > lh) {
++        (uint64_t)r->xoffset + (uint64_t)r->width > lw || (uint64_t)r->yoffset + (uint64_t)r->height > lh ||
++        // a compressed copy (Vulkan): offsets on block corners, an extent of whole blocks or one reaching the level's edge
++        r->xoffset % f->bw || r->yoffset % f->bh || (r->width % f->bw && (uint32_t)(r->xoffset + r->width) != lw) || (r->height % f->bh && (uint32_t)(r->yoffset + r->height) != lh)) {
+         rw_fallback_whole_locked(im);   // PEANUTS(upstream-candidate)
+         pthread_mutex_unlock(&g_tmu);
+         return;
+@@ -5872,17 +5879,29 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     int nz = r->depth > 0 ? r->depth : 1, is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+     if (!bpb || r->width <= 0) return;
+-    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)((r->height > 0 ? r->height : 1) + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = (size_t)r->yoffset / bh;
+-    vka_img *im = vka_ok() ? vka_tex_acquire(t->serial) : NULL;
++    int rh = r->height > 0 ? r->height : 1;
++    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(rh + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = (size_t)r->yoffset / bh;
++    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
++    size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
++    // The region in whole blocks must lie inside the level, its depth or the texture's layers (as WriteTexels); summed in 64 bits, so a huge size cannot wrap. Outside: zeros
++    int inside = r->xoffset >= 0 && r->yoffset >= 0 && r->zoffset >= 0 && r->height >= 0 && r->depth >= 0 &&
++                 (uint64_t)r->xoffset / bw + ((uint64_t)r->width + bw - 1) / bw <= lp / bpb && (uint64_t)r->yoffset / bh + ((uint64_t)rh + bh - 1) / bh <= lr &&
++                 (is3d ? (uint64_t)r->zoffset + nz <= lz : (uint64_t)layer0 + r->zoffset + nz <= t->L.layers);
++    vka_img *im = inside && vka_ok() ? vka_tex_acquire(t->serial) : NULL;
+     int gpu = im && im->gpu_owned, done = 0; const char *how = "storage";
+-    if (gpu) { done = rt_gpu(im, level, layer0, r, dst, row, img, wb, hb, nz); how = done ? "image (GPU-written)" : "storage (the GPU-written image could not be copied back)"; }
+-    if (!done && t->mem) {   // from guest storage
++    // Vulkan's copy takes offsets on block corners and an extent of whole blocks or one reaching the level's edge, no larger than the level in texels; else the storage is read
++    if (gpu && !(r->xoffset % bw) && !(r->yoffset % bh) && (!(r->width % bw) || (uint64_t)r->xoffset + r->width >= lw) && (!(rh % bh) || (uint64_t)r->yoffset + rh >= lh)) {
++        NVNcopyRegion g = *r;
++        if ((uint64_t)g.xoffset + g.width > lw) g.width = (int)(lw - (uint32_t)g.xoffset);
++        g.height = (uint64_t)g.yoffset + rh > lh ? (int)(lh - (uint32_t)g.yoffset) : rh;
++        done = rt_gpu(im, level, layer0, &g, dst, row, img, wb, hb, nz);
++    }
++    if (gpu) how = done ? "image (GPU-written)" : "storage (the GPU-written image could not be copied back)";
++    if (!done && inside && t->mem) {   // from guest storage
+         const uint8_t *mem = t->mem; uint8_t *part = NULL;
+         if (t->pool && pool_sparse(t->pool)) {   // through the page table, unmapped pages as 0 (the range itself may be inaccessible)
+             if ((part = malloc(t->L.size ? t->L.size : 1))) { nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); mem = part; }
+         }
+-        uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
+-        size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
+         if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {   // rows at the texture's pitch (level 0, as the uploads take it)
+             size_t pitch = nvn_tex_linear_stride(&t->d, &t->L, lp);
+             if (level == 0 && !is3d && pitch >= lp) {
+diff --git a/dm/host/crash.c b/dm/host/crash.c
+index 372bd09..6e432e4 100644
+--- a/dm/host/crash.c
++++ b/dm/host/crash.c
+@@ -539,16 +539,19 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
+         fputc('\n', stderr);
+     }
+     dm_backtrace(PLAT_UC_FP(uc));
++    // Both read the stack through the kernel, a word at a time: a stack overflow's sp lies at the end of its mapping, and a fault here would end the report before the thread dump
+     // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
+     {   uint64_t sp = PLAT_UC_SP(uc);   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
+         fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)PLAT_UC_FP(uc));
+-        for (int i = -32; i < 0 && sp && !(sp & 7); i++) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)((uint64_t *)sp)[i]);
++        for (int i = -32; i < 0 && sp && !(sp & 7); i++) { uint64_t v;
++            if (plat_mem_read(sp + (uint64_t)(int64_t)i * 8, &v, 8)) fprintf(stderr, "%s?", (i + 32) % 4 ? " " : "\n[dm]   ");
++            else fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)v); }
+         fputc('\n', stderr); }
+     {   uint64_t sp = PLAT_UC_SP(uc); int n = 0;
+         fprintf(stderr, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
+         for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
+-            uint64_t v = ((uint64_t *)sp)[i]; Dl_info di;
+-            if (v < 0x100000000ull || (v & 3)) continue;
++            uint64_t v; Dl_info di;
++            if (plat_mem_read(sp + (uint64_t)(int64_t)i * 8, &v, 8) || v < 0x100000000ull || (v & 3)) continue;
+             int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
+             if (mod >= 0) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
+             else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+index 2b81e09..a47f2b1 100644
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -9,7 +9,7 @@ typedef struct aa_out *au_t; typedef int32_t au_status_t;   // an AAudio stream
+ #include <stdatomic.h>
+ #include <unistd.h>
+ 
+-enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000 };
++enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000, AO_MAXCH = 8 };   // AO_MAXCH: the most channels an AudioOut takes (the silent sink's scratch holds that many)
+ enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
+ 
+ typedef struct { void *ptr; uint64_t cap, size; } gbuf;     // The first 24 bytes written into the guest AudioOutBuffer
+@@ -334,7 +334,7 @@ static void au_open(aout *a) {
+ // making it up would pull hundreds of times in one go (seconds' worth), releasing all of the game's buffers and logging hundreds of underruns; a suspended console does not play that stretch either
+ __attribute__((weak)) int dm_guest_suspended(void) { return 0; }   // hle_os.c's; the audio unit tests link this file without it
+ static void *null_sink(void *p) {
+-    aout *a = p; uint8_t scratch[RATE / 200 * 2 * 8]; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // paces the game's audio in real time
++    aout *a = p; uint8_t scratch[RATE / 200 * 2 * AO_MAXCH]; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // paces the game's audio in real time
+     uint64_t bytes = (uint64_t)RATE / 200 * 2 * a->ch, t = now_ns();
+     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
+         // The app suspended (dm_guest_suspend): its audio threads stand still and nothing needs pacing; a pull every 5 ms would wake this thread 200 times a second for
+@@ -450,6 +450,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
+     static _Atomic int nopen;
+     int ch = *(const uint16_t *)(param + 4); int rate = *(const int32_t *)param;
+     if (!ch) ch = 2;
++    if (ch > AO_MAXCH) { LOG("[RED] AudioOut channel count %d: not supported (%d at most), the open fails", ch, AO_MAXCH); return RES_FAIL; }
+     if (rate && rate != RATE) die("AudioOut sample rate %d not supported (48 kHz only)", rate);
+     aout *a = calloc(1, sizeof *a);
+     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch;
+@@ -660,7 +661,8 @@ static Result os_open(void *g, void *ev, const int32_t *fmt, int frames, void *l
+     int f = fmt[0], ch = fmt[1], rate = fmt[2];
+     if (f != OS_FLOAT && f != OS_PCM16) { LOG("[RED] OutputStream sample format %d: not supported, the open fails", f); return RES_FAIL; }
+     if (rate && rate != RATE) { LOG("[RED] OutputStream sample rate %d: not supported (48 kHz only), the open fails", rate); return RES_FAIL; }
+-    if (ch <= 0 || frames <= 0) return RES_FAIL;
++    if (ch <= 0 || ch > AO_MAXCH) { LOG("[RED] OutputStream channel count %d: not supported (1 to %d), the open fails", ch, AO_MAXCH); return RES_FAIL; }
++    if (frames <= 0) return RES_FAIL;
+     ostream *o = calloc(1, sizeof *o); if (!o) die("OutputStream calloc");
+     pthread_mutex_init(&o->m, NULL); o->ch = ch; o->fmt = f; o->cap = frames; o->state = OS_STOPPED;
+     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;
+diff --git a/dm/host/hle_codec_video.c b/dm/host/hle_codec_video.c
+index c4f50d0..766348a 100644
+--- a/dm/host/hle_codec_video.c
++++ b/dm/host/hle_codec_video.c
+@@ -232,7 +232,9 @@ HLE_FORCE("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecod
+ }
+ static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
+ static Result cv_pool_init(void *t, void *mem, uint64_t size, const cv_pref *p, uint32_t n) {
+-    cv_pool *o = calloc(1, sizeof *o); o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = calloc(o->count, sizeof *o->img); o->mem = mem; o->size = size;
++    cv_pool *o = calloc(1, sizeof *o); vpx_image_t **img = o ? calloc(n ? n : 1, sizeof *img) : NULL;
++    if (!img) { free(o); *(cv_pool **)t = NULL; LOG("[RED] nn::codec: no memory for an image pool of %u pictures, the pool is not made", n); return RES_FAIL; }   // n is the game's
++    o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = img; o->mem = mem; o->size = size;
+     *(cv_pool **)t = o;
+     pthread_mutex_lock(&g_active_pools_mu);
+     for (int i = 0; i < 64; i++) {
+@@ -265,7 +267,7 @@ HLE_FORCE("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTy
+ }
+ HLE_FORCE("_ZN2nn5codec36GetDecoderImagePoolNativeImageHandleEPKNS0_25VideoDecoderImagePoolTypeEj", "a handle the host's nvnNativeImage knows; the pool keeps its pictures as RGBA from now on",
+           uint32_t, h_cv_native, const void *t, uint32_t i) {
+-    cv_pool *p = pool_of(t); if (!p || i >= p->count) return 0;
++    cv_pool *p = pool_of(t); if (!p || i >= p->count || i > 0xff) return 0;   // the handle keeps the picture in its low 8 bits
+     pthread_mutex_lock(&g_cv_mu);
+     if (!p->slot) for (int k = 0; k < 256; k++) if (!g_cv_pools[k]) { g_cv_pools[k] = p; p->slot = k + 1; break; }
+     pthread_mutex_unlock(&g_cv_mu);
+@@ -384,7 +386,9 @@ HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoo
+     if (x || y || ystride != w || uvstride != w || ysize < (uint64_t)w * h || uvsize < (uint64_t)w * h / 2) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole tight pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
+     if (!im) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
+     if ((uint8_t *)uvdst == (uint8_t *)ydst + (size_t)w * h) { md_nv12(im, ydst, w, h); return 0; }
+-    uint8_t *tmp = malloc((size_t)w * h * 3 / 2); md_nv12(im, tmp, w, h);
++    uint8_t *tmp = malloc((size_t)w * h * 3 / 2);
++    if (!tmp) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }   // no memory: black, as for a buffer with no picture
++    md_nv12(im, tmp, w, h);
+     memcpy(ydst, tmp, (size_t)w * h); memcpy(uvdst, tmp + (size_t)w * h, (size_t)w * h / 2); free(tmp);
+     return 0;
+ }
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 6f9d689..a0c9b3d 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -27,6 +27,7 @@
+ #define RES_DIR_NOT_EMPTY  0x1002u     // fs module 2, description 8 (ResultDirectoryNotEmpty)
+ #define RES_MOUNT_NAME_EXISTS 0x7802u  // PEANUTS: fs module 2, description 60 (ResultMountNameAlreadyExists)
+ #define RES_TARGET_NOT_FOUND 0x7D402u   // fs module 2, description 1002
++#define RES_INVALID_MOUNT_NAME 0x2F6202u   // fs module 2, description 6065 (ResultInvalidMountName)
+ enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
+ enum { ENT_DIR = 0, ENT_FILE = 1 };
+ enum { DIRMODE_DIR = 1, DIRMODE_FILE = 2 };
+@@ -131,7 +132,7 @@ static int save_txn_from_path(const char *hp) {
+     }
+     return best;
+ }
+-// The default weak implementation only logs (Mac); the iOS front end provides a strong implementation of the same name that shows a native alert. Called on the game thread, the front end switches to the main thread itself
++// The default weak implementation only logs; a front end that shows the player a notice defines a strong one of the same name (front.h). Called on the game thread, the front end switches to the main thread itself
+ __attribute__((weak)) void front_save_failed(int err) { LOG("front_save_failed(errno=%d): no front end attached (default weak implementation)", err); }
+ // DM_FSLOG=<file>: each ReadFile logs one TSV line "seconds since boot\tguest path\toffset\tlength\tguest buffer address" (which bytes boot read, for offline reverse lookup against the manifest)
+ static FILE *g_fslog; static char *g_fdpath[4096]; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -323,7 +324,7 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
+ // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
+ // PEANUTS begin: img_path_ref acquires an image slot reference and returns (si, gen) so callers can use g_imgs[si].img safely after releasing PATH_LOCK()
+ static int img_path_ex(const char *p, int *mi, int64_t *k, int hold_ref, int *si_out, uint16_t *gen_out) {
+-    PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
++    PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c || c == p) return 0;   // no mount name: an entry an Unmount freed has the empty name
+     size_t ln = c - p;
+     for (int i = 0; i < g_nmnt; i++) {
+         if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln)) continue;
+@@ -348,11 +349,18 @@ static int img_path_ex(const char *p, int *mi, int64_t *k, int hold_ref, int *si
+ static int img_path(const char *p, int *mi, int64_t *k) { return img_path_ex(p, mi, k, 0, NULL, NULL); }
+ static int img_path_ref(const char *p, int *mi, int64_t *k, int *si, uint16_t *gen) { return img_path_ex(p, mi, k, 1, si, gen); }
+ // PEANUTS end
++// the commit folder is mid-update while a failed commit's journal (.pend1 / .pend2) is pending: recover it, then say whether a marker remains (a clone of it would be a mix)
++static int save_journal_pending(const char *dir) {
++    plat_swap_recover(dir);
++    char pm[1200]; snprintf(pm, sizeof pm, "%s.pend1", dir); if (!access(pm, F_OK) || (errno != ENOENT && errno != ENOTDIR)) return 1;
++    snprintf(pm, sizeof pm, "%s.pend2", dir); return !access(pm, F_OK) || (errno != ENOENT && errno != ENOTDIR);
++}
+ // soft: game files that cannot be opened answer "target not found" with a [RED] line instead of stopping the host (add-on content: the game runs without that DLC)
+ // PEANUTS: the RomFS overlay is attached inside the RomFS mount
+ // rom: the game's own RomFS (nn::fs::MountRom, under whatever name the game gives it: "rom", Trinity's "data", ...): the mods' folders (DM_ROMFS_OVERLAY) attach to it
+ // PEANUTS: rom 2 is the SD card (h_fs_MountSdCard): the mods' SD card folders (DM_SDCARD_OVERLAY) attach to it the same way
+ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, int soft, int rom, int scratch) {
++    if (!name || !*name) return RES_INVALID_MOUNT_NAME;   // an empty name would match an entry an Unmount freed
+     pthread_once(&g_txn_lock_once, txn_locks_init);
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+     for (int i = 0; i < g_nmnt; i++)
+@@ -407,13 +415,13 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
+         g_mnt[s].txn_root = g_mnt[k].txn_root;
+     } else if (txn) {
+         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
+-        plat_swap_recover(dir);   // a commit killed inside the file-level swap (plat_rename_swap on Android: the save folder is updated in place) is finished
++        // a commit killed inside the file-level swap (plat_rename_swap on Android: the save folder is updated in place) is finished. A journal that recovery could not finish
++        // (a full disk, an I/O error) still needs its .new: keep it, and the save, for the next mount
++        int pend = save_journal_pending(dir);
+         {   // PEANUTS: a stopped reclone's journal on the work directory goes with it: the work directory is made again below
+             char wj[1200]; snprintf(wj, sizeof wj, "%s.pend1", work); unlink(wj); snprintf(wj, sizeof wj, "%s.pend2", work); unlink(wj);
+             snprintf(wj, sizeof wj, "%s.re", work); if (!access(wj, F_OK)) rm_tree(wj);
+         }
+-        // PEANUTS: a journal the recovery above could not finish (a full disk, an I/O error) still needs its .new: keep it, and the save, for the next mount
+-        int pend = 0; { char pj[1200]; snprintf(pj, sizeof pj, "%s.pend1", dir); pend = !access(pj, F_OK); snprintf(pj, sizeof pj, "%s.pend2", dir); pend |= !access(pj, F_OK); }
+         mkdir(dir, 0755);
+         const char *why = NULL;
+         int fresh = !pend && !access(work, F_OK) && !plat_update_tree(dir, work);   // PEANUTS: !pend
+@@ -563,7 +571,7 @@ static int path_component(char *parent, size_t n, const char *name, int create,
+     if (len + k + 2 > n) { errno = ENAMETOOLONG; return 0; }
+     parent[len] = '/'; memcpy(parent + len + 1, physical, k + 1); return 1;
+ }
+-static int root_path(const char *root, const char *rest, char *out, size_t n) {
++static int root_path(const char *root, const char *rest, char *out, size_t n, int ro) {   // ro: the folder never changes, so its name index may be used
+     strlcpy(out, root, n);
+     while (*rest) {
+         while (*rest == '/') rest++;
+@@ -573,12 +581,13 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
+         if (k >= sizeof part) { errno = ENAMETOOLONG; return 0; }
+         memcpy(part, rest, k); part[k] = 0;
+         if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
+-        if (strcmp(part, ".") && !path_component(out, n, part, 0, 1)) return 0;   // overlay roots are all RomFS, read-only
++        if (strcmp(part, ".") && !path_component(out, n, part, 0, ro)) return 0;
+         rest = end;
+     }
+     return 1;
+ }
+ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
++    if (!m->ro && !m->img && root_path(m->dir, rest, out, n, 0) && !access(out, F_OK)) return 1;   // the SD card: what the game wrote itself comes before the mods' copies
+     char *roots = strdup(m->overlay);
+     if (!roots) die("rom overlay path allocation failed");
+     char *save = NULL;
+@@ -588,17 +597,17 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
+         if (!alt_roots) die("rom overlay path allocation failed");
+         for (char *root = strtok_r(alt_roots, ":", &alt_save); root; root = strtok_r(NULL, ":", &alt_save)) {
+             char candidate[1024];
+-            if (root_path(root, alt, candidate, sizeof candidate) && !access(candidate, F_OK)) { strlcpy(out, candidate, n); free(alt_roots); free(roots); return 1; }
++            if (root_path(root, alt, candidate, sizeof candidate, 1) && !access(candidate, F_OK)) { strlcpy(out, candidate, n); free(alt_roots); free(roots); return 1; }
+         }
+         free(alt_roots);
+     }   // PEANUTS end
+     for (char *root = strtok_r(roots, ":", &save); root; root = strtok_r(NULL, ":", &save)) {
+         char candidate[1024];
+-        if (root_path(root, rest, candidate, sizeof candidate) && !access(candidate, F_OK)) {
++        if (root_path(root, rest, candidate, sizeof candidate, 1) && !access(candidate, F_OK)) {
+             strlcpy(out, candidate, n); free(roots); return 1;
+         }
+     }
+-    int found = !m->img && root_path(m->dir, rest, out, n) && !access(out, F_OK);   // an image base is looked up by img_path
++    int found = !m->img && root_path(m->dir, rest, out, n, m->ro) && !access(out, F_OK);   // an image base is looked up by img_path
+     free(roots);
+     if (found) return 1;
+     errno = ENOENT; return 0;
+@@ -625,17 +634,18 @@ static int norm_rest(const char *rest, char *out, size_t n) {
+     }
+     return 1;
+ }
+-// create only allows the last component to not exist yet; intermediate directories still need an exact match.
++// create 1 only allows the last component to not exist yet; intermediate directories still need an exact match.
++// create 2, a write to an entry that exists: on a writable mount with an overlay (the SD card) only the game's own folder, so a mod's copy is never changed
+ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create) {
+     char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':');
+-    if (!c) { errno = ENOENT; return 0; }
++    if (!c || c == p) { errno = ENOENT; return 0; }   // no mount name: an entry an Unmount freed has the empty name
+     size_t ln = c - p;
+     for (int i = 0; i < g_nmnt; i++) {
+         if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln)) continue;
+         if (ro) *ro = g_mnt[i].ro;
+         char normed[1024]; const char *rest = c + 1;
+         if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) return 0; rest = normed; }   // only paths with "." components are normalized; the rest walk component by component as before
+-        if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
++        if (g_mnt[i].overlay[0] && (!create || (create == 2 && g_mnt[i].ro))) return rom_overlay_path(&g_mnt[i], rest, out, n);
+         strlcpy(out, g_mnt[i].dir, n);
+         while (*rest) {
+             while (*rest == '/') rest++;
+@@ -646,7 +656,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
+             memcpy(part, rest, k); part[k] = 0;
+             if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
+             const char *next = end; while (*next == '/') next++;
+-            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].ro)) return 0;
++            if (strcmp(part, ".") && !path_component(out, n, part, create == 1 && !*next, g_mnt[i].ro)) return 0;
+             rest = end;
+         }
+         return 1;
+@@ -681,6 +691,34 @@ static int set_guest_name(const char *hp, const char *path) {
+     if (!plat_removexattr(hp, FS_GUEST_NAME) || errno == PLAT_ENOATTR) return 0;
+     return -1;
+ }
++// A write-open of an SD card file only a mod has: the game gets its own copy in its folder, as it reads now, and the mod's file stays as installed
++static int sd_copy_up(const char *path, char *out, size_t n) {
++    char src[1024]; struct stat st;
++    if (!host_path(path, src, sizeof src, NULL) || stat(src, &st)) return 0;
++    if (!S_ISREG(st.st_mode)) { errno = EISDIR; return 0; }
++    if (!host_path_ex(path, out, n, NULL, 1)) return 0;   // its folders are there: the mods' folders are made in the card's own folder at mount (mount_sd)
++    // copied under a temporary name and renamed: a process killed mid-copy never leaves a cut-off copy that hides the mod's file
++    char tmp[1100]; if (snprintf(tmp, sizeof tmp, "%s.dm-copy", out) >= (int)sizeof tmp) { errno = ENAMETOOLONG; return 0; }
++    unlink(tmp);
++    int in = open(src, O_RDONLY), o = in < 0 ? -1 : open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644), rc = o < 0 ? -1 : 0;
++    char b[65536]; ssize_t k = 0;
++    while (!rc && (k = read(in, b, sizeof b)) > 0) for (ssize_t w = 0, d; w < k && !rc; w += d) if ((d = write(o, b + w, (size_t)(k - w))) <= 0) rc = -1;
++    if (k < 0) rc = -1;
++    int e = errno; if (in >= 0) close(in); if (o >= 0 && close(o) && !rc) { rc = -1; e = errno; }
++    if (!rc && (rename(tmp, out) || set_guest_name(out, path))) { rc = -1; e = errno; unlink(out); }
++    if (rc && o >= 0) unlink(tmp);
++    errno = e; if (!rc) LOG("fs %s: the game's own copy of the mod's file %s", path, src);
++    return !rc;
++}
++// An entry the game sees on the SD card, a mod's too: creating it answers "already exists", as on a console
++static int sd_view_has(const char *path) {
++    const char *c = strchr(path, ':'); char v[1024];
++    if (!c) return 0;
++    for (int i = 0; i < g_nmnt; i++)
++        if (g_mnt[i].overlay[0] && !g_mnt[i].ro && strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, (size_t)(c - path)))
++            return host_path(path, v, sizeof v, NULL) && !access(v, F_OK);
++    return 0;
++}
+ static Result err_res(const char *op, const char *path) {
+     if (errno == ENOENT || errno == ENOTDIR) { if (g_flag.fs) LOG("fs %s not found: %s", op, path); return RES_PATH_NOT_FOUND; }   // Logged under DM_FS=1 (the game often probes with "not found", not logged by default)
+     if (errno == EEXIST) return RES_PATH_EXISTS;
+@@ -858,7 +896,7 @@ HLE_FORCE("_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm", "fsp-srv; s
+ // IsMounted: the original SDK checks its own mount table, which stays empty because the host takes over mounting. Engage (IL2CPP) uses it to check whether "rom:" is mounted before opening a file; a "no" fails with an invalid-parameter error (0x57) and global-metadata.dat cannot be opened
+ HLE_FORCE("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsMounted, const char *name) {   // bool in w0: 1 / 0
+     PATH_LOCK();
+-    for (int i = 0; name && i < g_nmnt; i++) if (!strcmp(g_mnt[i].name, name)) return 1;
++    for (int i = 0; name && *name && i < g_nmnt; i++) if (!strcmp(g_mnt[i].name, name)) return 1;
+     return 0;
+ }
+ // IsPathMounted / GetPathLengthMax: the SDK's C library (nnmusl) checks every path with them before it calls nn::fs (sdk+0x8ef50, under open / stat / opendir), and the original SDK answers from
+@@ -867,7 +905,7 @@ HLE_FORCE("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table", i
+ HLE_FORCE("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsPathMounted, const char *path) {   // bool in w0: 1 / 0
+     const char *c = path ? strchr(path, ':') : NULL;
+     PATH_LOCK();
+-    for (int i = 0; c && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, c - path)) return 1;
++    for (int i = 0; c && c != path && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, c - path)) return 1;
+     if (g_flag.fs) LOG("fs path not mounted: %s", path ? path : "(null)");
+     return 0;
+ }
+@@ -886,7 +924,9 @@ HLE_FORCE("_ZN2nn2fs26GetUtf16EntryNameLengthMaxEPbPmPKc", "fsp-srv; host mounts
+ }
+ // PEANUTS begin: the SD card. Mods with code use it: Cobalt (Fire Emblem Engage, an exlaunch module) reads its mods from sd:/engage/mods and writes sd:/engage/config,
+ // Skyline mounts it for its log. DM_SDCARD is the game's own folder for it and takes the writes; the enabled mods' SD card files are read first (DM_SDCARD_OVERLAY,
+-// ':'-separated, first folder with the file wins, as the RomFS overlay). A write to a file a mod has changes the mod's copy, as on a console's card
++// ':'-separated, first folder with the file wins, as the RomFS overlay). Writes go to the game's own folder only: a write-open of a file only a mod has copies it there
++// first (sd_copy_up) and the game reads its copy from then on, so an installed mod never changes. Creating an entry the game sees, a mod's too, answers "already exists"
++// (sd_view_has); deleting or renaming a file only a mod has answers "not found"
+ // The mods' folders are made in the card's own folder too (folders only): a path the game creates is looked up there, and its parent folder may be a mod's
+ // (Cobalt writes sd:/engage/config/..., where sd:/engage comes from Cobalt's own SD card files)
+ static void sd_mirror_dirs(const char *from, const char *to) {
+@@ -1102,12 +1142,6 @@ static void *save_watch_main(void *arg) {
+ static pthread_once_t g_save_watch_once = PTHREAD_ONCE_INIT;
+ static void save_watch_start(void) { pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_create(&t, &at, save_watch_main, NULL); pthread_attr_destroy(&at); }
+ uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
+-// PEANUTS: the commit folder is mid-update while a failed commit's journal (.pend1 / .pend2) is pending: recover it, then say whether a marker remains (a clone of it would be a mix)
+-static int save_journal_pending(const char *dir) {
+-    plat_swap_recover(dir);
+-    char pm[1200]; snprintf(pm, sizeof pm, "%s.pend1", dir); if (!access(pm, F_OK)) return 1;
+-    snprintf(pm, sizeof pm, "%s.pend2", dir); return !access(pm, F_OK);
+-}
+ // The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, so the clone taken under them is one whole committed version
+ int dm_fs_clone_committed(const char *dir, const char *to) {
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+@@ -1181,6 +1215,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
+     return r;
+ }
+ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv; transactional save: the whole work directory tree is cloned, then swapped atomically with the committed directory (renamex_np RENAME_SWAP)", Result, h_fs_Commit, const char *name) { dm_thread_service_request();
++    if (!name || !*name) return RES_INVALID_MOUNT_NAME;   // an empty name would match an entry an Unmount freed
+     dm_thread_save_request();   // PEANUTS: #299
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
+@@ -1203,7 +1238,7 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKPKci", "fsp-srv; commit a validated mount list sha
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+     int target = -1, notify_error = 0; Result r = RES_FAIL;
+     for (int k = 0; k < count; k++) {
+-        if (!names[k] || strnlen(names[k], sizeof g_mnt[0].name) == sizeof g_mnt[0].name) goto out;
++        if (!names[k] || !*names[k] || strnlen(names[k], sizeof g_mnt[0].name) == sizeof g_mnt[0].name) goto out;
+         int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, names[k])) i++;
+         if (i == g_nmnt || g_mnt[i].ro) goto out;
+         if (!g_mnt[i].commit[0]) continue;
+@@ -1383,8 +1418,10 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
+     }
+ // PEANUTS end
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: save mounts only, after RomFS/image fast path (#299)
+-    HP(path);
+-    if (mode & (MODE_WRITE | MODE_APPEND)) RW();
++    int w = mode & (MODE_WRITE | MODE_APPEND);
++    PATH_LOCK(); char hp[1024]; int ro = 0;
++    if (!host_path_ex(path, hp, sizeof hp, &ro, w ? 2 : 0) && !(w && !ro && errno == ENOENT && sd_copy_up(path, hp, sizeof hp))) return err_res("path", path);
++    if (w) RW();
+     int fd = open(hp, (mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
+     if (fd < 0) return err_res("open", hp);
+     struct stat st; fstat(fd, &st);
+@@ -1684,18 +1721,6 @@ static int labels_on(void) {
+     return on;
+ }
+ static __thread int g_labels_busy;
+-// An anonymous file for the patched archive: a memfd on Linux and Android; elsewhere (the Mac host has no memfd_create) an unlinked temporary file
+-static int lb_anon_fd(void) {
+-#ifdef __linux__
+-    return memfd_create("xbox-labels", MFD_CLOEXEC);
+-#else
+-    const char *td = getenv("TMPDIR"); char t[1024];
+-    if (snprintf(t, sizeof t, "%s/xbox-labels-XXXXXX", td && *td ? td : "/tmp") >= (int)sizeof t) return -1;
+-    int fd = mkstemp(t); if (fd < 0) return -1;
+-    unlink(t); fcntl(fd, F_SETFD, FD_CLOEXEC);
+-    return fd;
+-#endif
+-}
+ static int labels_open(const char *path, int mode) {
+     if (g_labels_busy || !labels_on() || (mode & (MODE_WRITE | MODE_APPEND))) return -1;
+     size_t pl = strlen(path); if (pl < 9 || strcmp(path + pl - 9, ".bfarc.zs") || !strstr(path, "/Font/")) return -1;   // content:/Font/Font.Nin_Ounce_NVN2.bfarc.zs
+@@ -1717,7 +1742,7 @@ static int labels_open(const char *path, int mode) {
+         size_t len = dn - b * 131072 < 131072 ? dn - b * 131072 : 131072; uint32_t hd = (uint32_t)(len << 3) | (b + 1 == nb ? 1u : 0u);
+         o[w++] = (uint8_t)hd; o[w++] = (uint8_t)(hd >> 8); o[w++] = (uint8_t)(hd >> 16); memcpy(o + w, a + b * 131072, len); w += len;
+     }
+-    fd = lb_anon_fd();
++    fd = memfd_create("xbox-labels", MFD_CLOEXEC);   // an anonymous file for the patched archive
+     if (fd < 0 || fd >= (int)sizeof g_fmode) { if (fd >= 0) close(fd); fd = -1; goto out; }
+     for (size_t put = 0; put < w;) { ssize_t k = write(fd, o + put, w - put); if (k <= 0) { close(fd); fd = -1; goto out; } put += (size_t)k; }
+     LOG("Xbox button labels: %s served with %s swapped in %d font(s)", path, labels_on() == 2 ? "X/Y" : "A/B and X/Y", nf);
+@@ -1734,6 +1759,7 @@ HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftrunc
+     int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;   // as RW_CREATE answers on a read-only folder
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+     HP_EX(path, 1); RW_CREATE();
++    if (sd_view_has(path)) return RES_PATH_EXISTS;
+     int fd = open(hp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+     if (fd < 0) return err_res("create", hp);
+     int rc = ftruncate(fd, sz); int e = errno; close(fd);
+@@ -1741,11 +1767,12 @@ HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftrunc
+     if (rc) unlink(hp);
+     errno = e; return rc ? err_res("create", hp) : RES_OK;
+ }
+-HLE_FORCE("_ZN2nn2fs10DeleteFileEPKc", "fsp-srv → unlink(2)", Result, h_fs_DeleteFile, const char *path) { dm_thread_service_request(); if (is_save_path(path)) dm_thread_save_request(); HP(path); RW(); return unlink(hp) ? err_res("unlink", hp) : RES_OK; }   // PEANUTS: #299
++HLE_FORCE("_ZN2nn2fs10DeleteFileEPKc", "fsp-srv → unlink(2)", Result, h_fs_DeleteFile, const char *path) { dm_thread_service_request(); if (is_save_path(path)) dm_thread_save_request(); HP_EX(path, 2); RW(); return unlink(hp) ? err_res("unlink", hp) : RES_OK; }   // #299
+ HLE_FORCE("_ZN2nn2fs15CreateDirectoryEPKc", "fsp-srv → mkdir(2)", Result, h_fs_CreateDirectory, const char *path) { dm_thread_service_request();
+     int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+     HP_EX(path, 1); RW_CREATE();
++    if (sd_view_has(path)) return RES_PATH_EXISTS;
+     if (mkdir(hp, 0755)) return err_res("mkdir", hp);
+     if (set_guest_name(hp, path)) { int e = errno; rmdir(hp); errno = e; return err_res("mkdir name", hp); }
+     return RES_OK; }
+@@ -1786,12 +1813,12 @@ static int rm_guest_tree(const char *hp) {
+ }
+ HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+-    HP(path); RW(); return rm_guest_tree(hp) ? err_res("rmtree", hp) : RES_OK;
++    HP_EX(path, 2); RW(); return rm_guest_tree(hp) ? err_res("rmtree", hp) : RES_OK;
+ }
+ // empty a directory and keep the directory itself (13 Sentinels)
+ HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+-    HP(path); RW();
++    HP_EX(path, 2); RW();
+     return empty_dir(hp) ? err_res("cleandir", hp) : RES_OK;
+ }
+ // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
+@@ -1805,7 +1832,7 @@ HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache;
+ // SDK 11 (Metroid Dread): delete an empty directory
+ HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
+     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
+-    HP(path); RW();
++    HP_EX(path, 2); RW();
+     if (mount_root(hp)) {   // stays (above): an empty one is as good as deleted
+         DIR *d = opendir(hp); if (!d) return err_res("rmdir", hp);
+         int n = 0; while (n < 3 && readdir(d)) n++;   // "." and ".."
+@@ -1816,10 +1843,10 @@ HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory
+     return errno == ENOTEMPTY || errno == EEXIST ? RES_DIR_NOT_EMPTY : err_res("rmdir", hp);   // POSIX allows either for a directory with entries
+ }
+ static Result rename_entry(const char *from, const char *to) {
+-    HP(from); RW(); char hp2[1024];
++    HP_EX(from, 2); RW(); char hp2[1024];
+     if (mount_root(hp)) { errno = EBUSY; return err_res("rename a mount's root", hp); }
+     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return err_res("rename path", to);
+-    if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
++    if (!access(hp2, F_OK) || sd_view_has(to)) return RES_PATH_EXISTS;
+     if (rename(hp, hp2)) return err_res("rename", hp);
+     if (dm_fs_test_fail("guestname") || set_guest_name(hp2, to)) { int e = errno ? errno : EIO;
+         if (dm_fs_test_fail("renameback") || rename(hp2, hp)) {   // the rollback fails too: the file stays at the new path with wrong guest-name metadata; do not exit -- inside a transactional save, this transaction's commit is refused (committed version unchanged; recloning restores it)
+@@ -1865,7 +1892,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
+     char *save = NULL;
+     for (char *root = strtok_r(roots, ":", &save); root && nr < 65; root = strtok_r(NULL, ":", &save)) all[nr++] = root;
+     for (int ri = nr - 1; ri >= 0; ri--) {
+-        if (!root_path(all[ri], rest, parent, 1024)) continue;
++        if (!root_path(all[ri], rest, parent, 1024, ri ? 1 : m->ro)) continue;
+         DIR *x = opendir(parent); if (!x) continue;   // an image base is no folder: its names are added below
+         struct dirent *e;
+         while ((e = readdir(x))) {
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index d697311..3648fa3 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -214,7 +214,7 @@ void hid_keys_init(void) {
+ }
+ 
+ // DM_CTL=<file> (for driving a game step by step from a shell): the host reads the lines appended to the file (polled every 100 ms) and acts on each at once:
+-//   "key[+key][~hold]" presses as a DM_KEYS step does (hold 0.15 s by default), "shot <path>" saves the next presented frame as a PNG (dm_gfx_shot_at), "env KEY=VALUE" sets a switch read at the time of use, "cvarf <main offset> <value>" sets an Unreal float console variable
++//   "key[+key][~hold]" presses as a DM_KEYS step does (hold 0.15 s by default), "shot <path>" saves the next presented frame as a PNG (dm_gfx_shot_at), "env KEY=VALUE" sets a switch in the environment and for the replay (dm_gfx_ctl_env, below), "cvarf <main offset> <value>" sets an Unreal float console variable
+ //   (hle_fpslock.c dm_ctl_cvar_f32; "cvari" an int one), "peek <address> <count>" logs that many floats of guest memory, "memdump <address> <bytes> <path>" saves guest memory
+ //   to a file (a buffer texture's storage, which the pass dump's tbuf lines print, holds what the GPU wrote: buffer textures are views of the pool), "drag <x0> <y0> <x1> <y1> [seconds=0.3]" moves one finger in a straight line between the two normalized picture
+ //   points over that time and lifts it (the touch screen's pans and swipes, hle_touch.c gesture_sample), "dump" logs what each guest thread waits on and the graphics wait points
+@@ -259,7 +259,6 @@ static void *ctl_main(void *arg) {
+                 if (!strncmp(line, "env ", 4)) { char *eq = strchr(line + 4, '='); if (eq) { *eq = 0; dm_gfx_ctl_env(line + 4, eq + 1); } continue; }
+                 if (dm_gfx_ctl(line)) continue;
+ #endif
+-                if (!strncmp(line, "env ", 4)) { char *eq = strchr(line + 4, '='); if (eq) { *eq = 0; setenv(line + 4, eq + 1, 1); LOG("DM_CTL: env %s=%s", line + 4, eq + 1); } continue; }
+                 if (!strncmp(line, "drag ", 5)) {   // one finger, a step every 8 ms
+                     float x0, y0, x1, y1, s = 0.3f; if (sscanf(line + 5, "%f %f %f %f %f", &x0, &y0, &x1, &y1, &s) < 4) { LOG("[RED] DM_CTL drag wants x0 y0 x1 y1 [seconds]"); continue; }
+                     int n = (int)(s / 0.008f); if (n < 2) n = 2;
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index 9c1113c..3b24af6 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -1079,7 +1079,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+         if (g_hook_pack) { regs[0] = num == 0x73 ? process_perm(regs) : process_view(num, regs); return 0; }
+         __attribute__((fallthrough));
+     default:
+-        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
++        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("[RED] SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
+         regs[0] = 0; return 0;
+     }
+ }
+diff --git a/dm/host/hle_swkbd.c b/dm/host/hle_swkbd.c
+index 5d51d07..673977b 100644
+--- a/dm/host/hle_swkbd.c
++++ b/dm/host/hle_swkbd.c
+@@ -113,7 +113,7 @@ static void swkbd_put(void *out, const uint8_t *arg, int32_t maxlen, const char
+     memset(buf, 0, cap);
+     uint16_t u16[1003]; size_t n = swkbd_u8_to_u16(text, maxlen > 0 ? (size_t)maxlen : 1002, u16, 1003);
+     if (arg[ARG_UTF8]) swkbd_u16_to_u8(u16, n, (char *)buf, cap);   // String's +8 stays the game's capacity: ReadCloseResultAndString only reads it (Pikmin 4's sdk+0x39b81c)
+-    else memcpy(buf, u16, (n + 1) * 2 <= cap ? n * 2 : (cap / 2 - 1) * 2);
++    else { size_t u = cap / 2, k = n < u ? n : (u ? u - 1 : 0); memcpy(buf, u16, k * 2); }   // whole units with room for the terminator; a 1-byte String takes none
+ }
+ // The text check (SetTextCheckCallback). On hardware, when the player presses OK, the applet sends the text to the application, and the SDK's ShowKeyboard calls the game's callback
+ // while the keyboard stays up (SDK 18.3.5 GetInteractiveOutStorageCallback, sdk+0x3e2740): the text in the String the game gave ShowKeyboard, its +8 set to the text's size for
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+index 38d0e96..0ae961d 100644
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -25,6 +25,9 @@
+ #define R_BAD_HANDLE  0xE401u   // 114
+ #define R_BAD_STATE   0xFA01u   // 125
+ #define R_OUT_OF_RES  0xCE01u   // 103
++#define R_BAD_CORE    0xE201u   // 113 InvalidCoreId
++#define R_BAD_COMBO   0xE801u   // 116 InvalidCombination
++#define PROC_CORES    7ull      // the process's cores, as GetInfo CoreMask reports them (hle_svc.c)
+ #define WAITERS_BIT   0x40000000u
+ #define H_CUR_THREAD  0xFFFF8000u
+ 
+@@ -77,6 +80,7 @@ typedef struct thr {
+     struct thr *all;           // All-threads chain (for the state dump)
+     int last_svc; uint64_t last_lr;
+     uint8_t svcs[8]; unsigned nsvcs;   // PEANUTS: the last eight SVCs of any kind, for the crash dump's thread line (svc_thread_crashed)
++    int pins;                  // SetThreadActivity waits on pcv: until it is done neither CloseHandle nor the exit frees the object (under G)
+     int closed;                // Handle closed: the object is freed only when this holds together with exited (Horizon: the thread object goes away with the last reference)
+     uint64_t nsvc;             // SVC count (for the state dump)
+     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
+@@ -714,7 +718,6 @@ static void qos_map_init(void) {
+     if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
+     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
+ }
+-int dm_qos_map_on(void) { return g_qos_map; }
+ static plat_qos_t prio_qos(int prio) {
+     if (!g_qos_map) return PLAT_QOS_USER_INTERACTIVE;
+     return prio <= g_qos_e1 ? PLAT_QOS_USER_INTERACTIVE : prio <= g_qos_e2 ? PLAT_QOS_USER_INITIATED : PLAT_QOS_UTILITY;
+@@ -787,6 +790,7 @@ static void core_lock_give(thr_t *t) {
+     int c = t->clk; t->clk = -1;
+     pthread_mutex_lock(&g_core_lk[c].m); g_core_lk[c].owner = NULL; g_core_lk[c].serving++; pthread_cond_broadcast(&g_core_lk[c].c); pthread_mutex_unlock(&g_core_lk[c].m);
+ }
++static void thr_free(thr_t *t);
+ static void *thread_main(void *p) {
+     thr_t *t = p;
+     pthread_setspecific(g_keythr, t);
+@@ -800,7 +804,9 @@ static void *thread_main(void *p) {
+     guest_thread_init(); guest_thread_set_id(t->id);
+     t->clk = -1;   // PEANUTS: core lock, no core lock held yet
+     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
+-    pthread_mutex_lock(&G); while (!t->started) pthread_cond_wait(&t->cv, &G); t->entered = 1; pthread_mutex_unlock(&G);
++    pthread_mutex_lock(&G); while (!t->started && !t->exited) pthread_cond_wait(&t->cv, &G);
++    if (!t->started) { pthread_setspecific(g_keythr, NULL); thr_free(t); pthread_mutex_unlock(&G); return NULL; }   // closed before StartThread (CloseHandle)
++    t->entered = 1; pthread_mutex_unlock(&G);
+     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); plat_thread_set_name(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+     core_lock_take(t);   // PEANUTS: core lock
+     if (guest_thread_enter_hook) guest_thread_enter_hook(t->entry, t->arg, t->stack_top);   // a 32-bit game's thread (dm/host/a32)
+@@ -822,12 +828,15 @@ static void thread_exit(thr_t *t) {
+     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
+     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
+     pthread_mutex_lock(&G);
++    // a paused thread does not exit until it is resumed, as on Horizon (the resume of an exited thread is InvalidState, which nn::os aborts on); as thr_svc_leave
++    while (atomic_load(&t->pause_req)) { t->paused = 1; pthread_cond_broadcast(&t->pcv); pthread_cond_wait(&t->pcv, &G); }
+     t->exited = 1;
+     if (t->lstk) { t->lstk->done = 1; t->lstk = NULL; }   // 3DECKER-NX: the next CreateThread joins this pthread and reuses its stack
+     main_handoff_notify(t);   // PEANUTS
+     wake_sync_waiters(t);   // Synchronization waiters on this thread re-check
++    atomic_store(&t->svc_regs, NULL);   // the gate frame is on this pthread's stack, which goes away
+     pthread_setspecific(g_keythr, NULL);
+-    if (t->closed) thr_free(t);
++    if (t->closed && !t->pins) thr_free(t);
+     pthread_mutex_unlock(&G);
+     pthread_exit(NULL);
+ }
+@@ -1230,14 +1239,6 @@ int dm_guest_wait_take(uint64_t *total_ns, uint64_t *max_ns, uint64_t *sleep_ns,
+     pthread_mutex_unlock(&G);
+     return 1;
+ }
+-// All live guest threads (used by the sampler DM_SAMPLE=ms:*): fill the pthreads into out, return the count
+-int thr_list(pthread_t *out, int max) {
+-    int n = 0;
+-    pthread_mutex_lock(&G);
+-    for (thr_t *t = g_all; t && n < max; t = t->all) if (!t->exited && t->started) out[n++] = t->pt;
+-    pthread_mutex_unlock(&G);
+-    return n;
+-}
+ // Soak readings (DM_SOAK): handle table usage, live guest threads, total thread objects (including exited but not yet freed)
+ void thr_counts(int *handles, int *live, int *objs) {
+     int nh = 0, nl = 0, no = 0;
+@@ -1256,23 +1257,7 @@ int thr_limit_used(void) {
+     pthread_mutex_unlock(&G);
+     return n;
+ }
+-// Get the guest thread name by pthread (used by per-thread CPU sampling DM_THRCPU, memstat.m): returns 0 if not a guest thread
+-int thr_name_of(pthread_t pt, char *out, size_t n) {
+-    int ok = 0; char nb[64];
+-    pthread_mutex_lock(&G);
+-    for (thr_t *t = g_all; t; t = t->all) if (t->pt == pt && !t->exited) { snprintf(out, n, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); ok = 1; break; }
+-    pthread_mutex_unlock(&G);
+-    return ok;
+-}
+ uint32_t thr_cur_handle(void) { thr_t *t = pthread_getspecific(g_keythr); return t ? t->handle : 0; }   // Only reads TSD, usable in a signal handler
+-// Find a live guest thread by thread name (used by the sampler); returns 0 if not found
+-int thr_find_by_name(const char *name, pthread_t *out) {
+-    char nb[32]; int ok = 0;
+-    pthread_mutex_lock(&G);
+-    for (thr_t *t = g_all; t; t = t->all) if (!t->exited && !strcmp(thr_name(t, nb, sizeof nb), name)) { *out = t->pt; ok = 1; break; }
+-    pthread_mutex_unlock(&G);
+-    return ok;
+-}
+ // State dump (called from crash.c on watchdog / crash; read-only, takes no lock): what each guest thread is waiting on and where its most recent SVC was issued from
+ // During a state dump, take the backtrace of other guest threads: suspend → read registers → walk the frame pointer chain (both guest code and gate blocks keep the x29 chain) → resume; only main / sdk frames are printed
+ static void thr_bt(thr_t *t) {
+@@ -1674,11 +1659,20 @@ static int64_t poll_wait_begin(int64_t ns) {
+     me->nyield++; me->nbackoff++;   // counted as a yield that backed off (the power line)
+     return (int64_t)bo;
+ }
+-// After the wait (ns: the guest's timeout): a signalled wait ends the run, the loop moves on
++// After the wait (ns: the guest's timeout): a signalled wait ends the run, the loop moves on.
++// Zero-timeout waits (WaitForAddress, WaitSynchronization, WaitProcessWideKeyAtomic with timeout 0) return R_TIMEOUT immediately without entering g_wait;
++// a tight loop of them (for example LucaSystem's TimedWaitLightEvent(0) polling at millions of SVCs/s, #4001) backs off here after the 2 ms threshold.
+ static void poll_wait_end(int64_t ns, int64_t r) {
+-    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled()) return;
++    if (ns < 0 || ns >= 20000 || dm_detclock_enabled()) return;
+     thr_t *me = pthread_getspecific(g_keythr); if (!me) return;
+-    if (r == R_TIMEOUT) me->poll_ret = now_ns(); else me->yrun_svc = 0;
++    if (r != R_TIMEOUT) { me->yrun_svc = 0; return; }
++    if (ns > 0) { me->poll_ret = now_ns(); return; }
++    uint64_t now = now_ns();
++    if (me->yrun_svc + 1 != me->nsvc || now < me->poll_ret || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;
++    me->yrun_svc = me->nsvc;
++    uint64_t bo = yield_backoff_ns(now - me->yrun_t0);
++    if (bo) { me->nyield++; yield_sleep(me, bo); }
++    me->poll_ret = now_ns();
+ }
+ // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
+ // N the yields (spin wait passes that yielded among them), with the spin wait passes and the last one's site ("; spin passes K, last at main+0x…")
+@@ -1785,12 +1779,14 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
+     switch (num) {
+     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
++        int core = (int)regs[5] == -2 ? 0 : (int)regs[5];
++        if (core < 0 || core > 3 || !(PROC_CORES >> core & 1)) { regs[0] = R_BAD_CORE; return 1; }   // Horizon: -1 and -3 too
+         thr_t *t = calloc(1, sizeof *t);
+         wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);   // PEANUTS: wait_cv_init (WAIT_CLOCK)
+         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
+         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
+         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
+-        t->prio = (int)regs[4]; t->core = (int)regs[5] >= 0 ? (int)regs[5] : 0; t->mask = 1ull << t->core;
++        t->prio = (int)regs[4]; t->core = core; t->mask = 1ull << t->core;
+         t->born_ns = now_ns(); t->born_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
+         pthread_mutex_lock(&G); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; pthread_mutex_unlock(&G);
+         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+@@ -1838,15 +1834,24 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+     case 0x0D: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
+         if (t) { t->prio = (int)regs[1]; if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+         regs[0] = t ? 0 : R_BAD_HANDLE; pthread_mutex_unlock(&G); return 1; }
+-    case 0x0E: { thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
+-                 regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)(uint32_t)t->core : 0; regs[2] = t ? t->mask : 0; return 1; }
++    case 0x0E: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
++                 regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)(uint32_t)t->core : 0; regs[2] = t ? t->mask : 0; pthread_mutex_unlock(&G); return 1; }
+     case 0x0F: {  // SetThreadCoreMask(w0, w1 ideal core, x2 mask): -2 = use the process default (ideal core 0, mask of just that core), -1 = don't care, -3 = leave the ideal core unchanged (as in the Horizon kernel); the host only keeps the bookkeeping
+-        thr_t *t = h_get((uint32_t)regs[0], O_THREAD);
+-        if (t) { int c = (int)regs[1]; if (c >= 0) t->core = c; if (c == -2) { t->core = 0; t->mask = 1; } else if (regs[2]) t->mask = regs[2];
++        // Refused as Horizon does: a mask outside the process's cores or a core that is none of 0-3, -1, -3 (InvalidCoreId); an empty mask or one without its ideal core (InvalidCombination)
++        pthread_mutex_lock(&G);
++        thr_t *t = h_get((uint32_t)regs[0], O_THREAD); int c = (int)regs[1]; uint64_t m = regs[2]; int64_t r = 0;
++        if (c == -2) { c = 0; m = 1; }
++        if (!t) r = R_BAD_HANDLE;
++        else if (m & ~PROC_CORES) r = R_BAD_CORE;
++        else if (!m) r = R_BAD_COMBO;
++        else if (c > 3 || c < -3) r = R_BAD_CORE;
++        else if (c >= 0 && !(m >> c & 1)) r = R_BAD_COMBO;
++        else { if (c >= 0) t->core = c; t->mask = m;
+             // The ideal core is not in the new mask (-2/-3 keep the ideal core but pin the thread to other cores): as in Horizon, move the ideal core to the lowest core in the mask.
+             // Otherwise GetCurrentProcessorNumber reports core 0 even for threads pinned to cores 1 / 2, and a job system with per-core queues (SMBW's BaseProcExecutor) takes core 0's work while nobody drains the queues of cores 1 / 2
+-            if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask); }
+-        regs[0] = t ? 0 : R_BAD_HANDLE; return 1;
++            if (t->core < 0 || !(t->mask >> t->core & 1)) t->core = __builtin_ctzll(t->mask); }
++        pthread_mutex_unlock(&G);
++        regs[0] = (uint64_t)r; return 1;
+     }
+     case 0x10: { thr_t *t = cur(); int c = t->core;   // The current core number is always 0..2 (never negative); a thread with no ideal core reports the lowest core its mask allows, not core 0 outside it
+                  regs[0] = (uint64_t)(uint32_t)(c >= 0 ? c : t->mask ? __builtin_ctzll(t->mask) : 0); return 1; }
+@@ -1855,7 +1860,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+         pthread_mutex_lock(&G);
+         thr_t *t = h_get((uint32_t)regs[0], O_THREAD); int64_t r = 0;
+         if (!t) r = R_BAD_HANDLE;
+-        else if (t == me) r = R_BAD_STATE;
++        else if (t == me || !t->started || t->exited) r = R_BAD_STATE;   // Horizon: only a runnable or waiting thread
+         else if (act == 1) {
+             atomic_store(&t->pause_req, 1);
+             t->world = 0;   // PEANUTS: the game's own pause takes the thread over from a stop of all threads under way (dm_guest_stop_all), whose end then leaves it paused
+@@ -1864,15 +1869,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+             // PEANUTS(upstream-candidate): the flag is set from what holds now, not left as an earlier pause had it. An SVC's exit clears it only on its slow path
+             // (thr_svc_leave), so after "paused inside an SVC, resumed before the SVC ended" it stayed 1 and the next pause took a running thread for a stopped one.
+             // ctx_ok: still held in the pause signal's handler (a stop of all threads that is ending, or one that just handed the thread over)
+-            t->paused = !t->started || t->exited || (st & 1) || t->ctx_ok || (t->native_wait > 0 && t->nat_ctx_ok);   // PEANUTS(upstream-candidate): a native wait with an exact (big-stack) context counts as paused
++            t->paused = (st & 1) || t->ctx_ok || (t->native_wait > 0 && t->nat_ctx_ok);   // a native wait with an exact (big-stack) context counts as paused
+             uint64_t t0 = now_ns(); int warned = 0;
++            t->pins++;
+             while (!t->paused && !t->exited) {
+-                pthread_mutex_unlock(&G); pthread_kill(t->pt, SIGUSR2); pthread_mutex_lock(&G);
+-                if (t->paused || t->exited) break;
++                pthread_kill(t->pt, SIGUSR2);   // holding G: a thread not yet exited under G is still there to signal (as dm_guest_stop_all)
+                 struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+                 pthread_cond_timedwait(&t->pcv, &G, &dl);
+                 if (!warned && now_ns() - t0 > 1000000000ull) { warned = 1; LOG("[RED] thread %#x still not suspended after more than 1 second (stuck in host code?)", t->handle); }
+             }
++            if (!--t->pins && t->closed && t->exited) thr_free(t);
+         } else { atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); if (!t->ctx_ok) t->paused = 0; pthread_cond_broadcast(&t->pcv); }   // PEANUTS(upstream-candidate): clear paused for SVC/native-wait threads on resume
+         pthread_mutex_unlock(&G);
+         { static int n; if (n++ < 4) LOG("SetThreadActivity %#x → %s (%s)", (uint32_t)regs[0], act ? "pause" : "resume", r ? "failed" : "ok"); }
+@@ -1882,12 +1888,12 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+         pthread_mutex_lock(&G);
+         thr_t *t = h_get((uint32_t)regs[1], O_THREAD); int64_t r = 0;
+         if (!t) r = R_BAD_HANDLE;
+-        else if (!t->paused) r = R_BAD_STATE;
++        else if (!t->paused || !t->started || t->exited) r = R_BAD_STATE;
+         else ctx_fill(t, (hz_ctx_t *)regs[0]);
+         pthread_mutex_unlock(&G);
+         regs[0] = (uint64_t)r; return 1;
+     }
+-    case 0x25: { thr_t *t = h_get((uint32_t)regs[1], O_THREAD); regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? t->id : 0; return 1; }
++    case 0x25: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[1], O_THREAD); regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? t->id : 0; pthread_mutex_unlock(&G); return 1; }
+ 
+     case 0x1A: {  // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
+         thr_t *t = cur(); uint64_t addr = regs[1];
+@@ -2039,7 +2045,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+             thr_t *t = g_h[i].obj;
+             g_h[i].type = O_FREE; g_h[i].obj = NULL;
+             t->closed = 1;
+-            if (t->exited) thr_free(t);
++            if (t->exited) { if (!t->pins) thr_free(t); }
++            else if (!t->started) { t->exited = 1; pthread_cond_signal(&t->cv); }   // never started: its pthread frees it (thread_main)
+         }
+         pthread_mutex_unlock(&G);
+         regs[0] = 0; return 1;
+diff --git a/dm/host/plat/plat_android.c b/dm/host/plat/plat_android.c
+index 7095ecb..e80a183 100644
+--- a/dm/host/plat/plat_android.c
++++ b/dm/host/plat/plat_android.c
+@@ -495,6 +495,13 @@ static void note_report(const char *a, const char *b) {
+ }
+ // PEANUTS end
+ static int file_same(const char *x, const struct stat *sx, const char *y);   // PEANUTS
++// A partial listing can delete unlisted saves. Only a clean EOF ends a successful walk.
++static struct dirent *save_next(DIR *d, int *r) {
++    errno = 0;
++    struct dirent *e = readdir(d);
++    if (!e && errno) *r = -1;
++    return e;
++}
+ // PEANUTS: base (a commit's full copy, #1270): a file whose content differs from base's is written without its old time, so it has the time of this
+ // write. Its .work time is no proof of a change: a write through Android's shared storage (FUSE) can leave it as it was, and the new save kept the old one's
+ static int clone_tree(const char *from, const char *base, const char *to) {
+@@ -507,7 +514,7 @@ static int clone_tree(const char *from, const char *base, const char *to) {
+     if (mkdir(to, st.st_mode & 07777)) return -1;
+     DIR *d = opendir(from); if (!d) return -1;
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char a[4096], b[4096], c[4096];
+         if (snprintf(a, sizeof a, "%s/%s", from, e->d_name) >= (int)sizeof a || snprintf(b, sizeof b, "%s/%s", to, e->d_name) >= (int)sizeof b
+@@ -621,13 +628,16 @@ static int clone_changed(const char *from, const char *base, const char *to, con
+     if (clash) { char db[4200]; snprintf(db, sizeof db, "%s%s%s", base, *rel ? "/" : "", rel); if (names_load(db, &bn)) return -1; }
+     DIR *d = opendir(df); if (!d) { names_free(&bn); return -1; }
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char rr[4096], pf[4200], pb[4200], pt[4200]; struct stat st, sb;
+         if (snprintf(rr, sizeof rr, "%s%s%s", rel, *rel ? "/" : "", e->d_name) >= (int)sizeof rr) { errno = ENAMETOOLONG; r = -1; break; }
+         snprintf(pf, sizeof pf, "%s/%s", from, rr); snprintf(pb, sizeof pb, "%s/%s", base, rr); snprintf(pt, sizeof pt, "%s/%s", to, rr);
+         if (lstat(pf, &st)) { r = -1; break; }
+-        if (clash && !names_has(&bn, e->d_name) && !lstat(pb, &sb)) { *clash = 1; errno = EEXIST; r = -1; break; }   // PEANUTS: the old copy has it only in another case
++        if (clash && !names_has(&bn, e->d_name)) {
++            if (!lstat(pb, &sb)) { *clash = 1; errno = EEXIST; r = -1; break; }   // the old copy has it only in another case
++            if (errno != ENOENT && errno != ENOTDIR) { r = -1; break; }
++        }
+         if (S_ISDIR(st.st_mode)) {
+             if (keep_add(k, rr, 1)) { r = -1; break; }
+             if ((lstat(pb, &sb) || !S_ISDIR(sb.st_mode) || (st.st_mode & 07777) != (sb.st_mode & 07777) || !xattrs_same(pf, pb)) && mkdirs_like(from, to, rr)) { r = -1; break; }   // a folder whose mode or guest name changed goes too: stage 2 gives the save's folder those
+@@ -642,14 +652,14 @@ static int clone_changed(const char *from, const char *base, const char *to, con
+     }
+     int er = errno; closedir(d); names_free(&bn); errno = er; return r;
+ }
+-// Whether the folder's volume folds case (shared storage, SD cards, picked folders): create .DmCase, look it up as .dmcase. Such a volume gets a full copy, since the delta
++// Whether the folder's volume folds case (shared storage, SD cards, picked folders): create .DmCase, look it up as .dmcase. Such a volume needs exact name checks, since the delta
+ // compares names exactly (lstat of the old copy's path) but a case-folding volume finds "save.dat" for "SAVE.DAT", so the entry would be kept in .dm-keep and deleted by stage 1
+ static int fs_case_insensitive(const char *dir) {
+     char p[4200], q[4200]; struct stat st;
+     snprintf(p, sizeof p, "%s/.DmCase", dir); snprintf(q, sizeof q, "%s/.dmcase", dir);
+-    int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); if (fd < 0) return 1;   // cannot probe: the safe answer is a full copy
++    int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); if (fd < 0) return 1;   // cannot probe: check exact names
+     close(fd);
+-    int r = !lstat(q, &st); unlink(p); return r;
++    int r = !lstat(q, &st) || (errno != ENOENT && errno != ENOTDIR); unlink(p); return r;
+ }
+ int plat_clone_changed(const char *from, const char *base, const char *to) {
+     snprintf(g_note.root, sizeof g_note.root, "%s", to); g_note.n = g_note.more = 0;   // PEANUTS: #1270
+@@ -682,16 +692,17 @@ int plat_clone_changed(const char *from, const char *base, const char *to) {
+ static int update_tree(const char *from, const char *to) {
+     DIR *d = opendir(to); if (!d) return -1;
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char pf[4200], pt[4200]; struct stat sf, st;
+         snprintf(pf, sizeof pf, "%s/%s", from, e->d_name); snprintf(pt, sizeof pt, "%s/%s", to, e->d_name);
+-        if (lstat(pt, &st)) continue;
+-        if (lstat(pf, &sf) || S_ISDIR(sf.st_mode) != S_ISDIR(st.st_mode) || (S_ISDIR(st.st_mode) && !xattrs_same(pf, pt))) r = swap_rm_tree(pt);
++        if (lstat(pt, &st)) { if (errno != ENOENT && errno != ENOTDIR) r = -1; continue; }
++        if (lstat(pf, &sf)) { r = (errno == ENOENT || errno == ENOTDIR) ? swap_rm_tree(pt) : -1; continue; }
++        if (S_ISDIR(sf.st_mode) != S_ISDIR(st.st_mode) || (S_ISDIR(st.st_mode) && !xattrs_same(pf, pt))) r = swap_rm_tree(pt);
+     }
+-    closedir(d);
++    int e = errno; closedir(d); errno = e;
+     if (r || !(d = opendir(from))) return -1;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char pf[4200], pt[4200]; struct stat sf, st;
+         snprintf(pf, sizeof pf, "%s/%s", from, e->d_name); snprintf(pt, sizeof pt, "%s/%s", to, e->d_name);
+@@ -749,20 +760,20 @@ static int swap_keep_has(const swap_keep *k, const char *rel) { const char *p =
+ static int swap_stage1(const char *a, const char *b, const swap_keep *k, const char *rel) {   // remove from b what a does not have
+     DIR *d = opendir(b); if (!d) return errno == ENOENT ? 0 : -1;
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char pa[4096], pb[4096], rr[4096];
+         if (snprintf(pa, sizeof pa, "%s/%s", a, e->d_name) >= (int)sizeof pa || snprintf(pb, sizeof pb, "%s/%s", b, e->d_name) >= (int)sizeof pb
+             || snprintf(rr, sizeof rr, "%s%s%s", rel, *rel ? "/" : "", e->d_name) >= (int)sizeof rr - 1) { r = -1; errno = ENAMETOOLONG; break; }
+         struct stat sa, sb;
+-        if (lstat(pb, &sb)) continue;
++        if (lstat(pb, &sb)) { if (errno != ENOENT && errno != ENOTDIR) r = -1; continue; }
+         if (k->v) {
+             if (!S_ISDIR(sb.st_mode)) { if (!swap_keep_has(k, rr)) r = swap_rm_tree(pb); continue; }
+             size_t l = strlen(rr); rr[l] = '/'; rr[l + 1] = 0;
+             int kept = swap_keep_has(k, rr); rr[l] = 0;
+             r = kept ? swap_stage1(pa, pb, k, rr) : swap_rm_tree(pb);
+         }
+-        else if (lstat(pa, &sa)) r = swap_rm_tree(pb);
++        else if (lstat(pa, &sa)) r = (errno == ENOENT || errno == ENOTDIR) ? swap_rm_tree(pb) : -1;
+         else if (S_ISDIR(sb.st_mode) && S_ISDIR(sa.st_mode)) r = swap_stage1(pa, pb, k, rr);
+         else if (S_ISDIR(sb.st_mode) != S_ISDIR(sa.st_mode)) r = swap_rm_tree(pb);   // a file where a directory is or the reverse
+     }
+@@ -792,25 +803,26 @@ static void settle_aside(const char *d) {
+         if (S_ISDIR(st.st_mode)) { settle_aside(p); continue; }
+         if (strncmp(e->d_name, SWAP_ASIDE, sizeof SWAP_ASIDE - 1) || !S_ISREG(st.st_mode) || !e->d_name[sizeof SWAP_ASIDE - 1]) continue;
+         if (snprintf(q, sizeof q, "%s/%s", d, e->d_name + sizeof SWAP_ASIDE - 1) >= (int)sizeof q) continue;
+-        if (lstat(q, &sq)) { if (rename(p, q)) LOG("[RED] save swap: %s could not go back to %s (errno=%d)", p, q, errno); else LOG("save swap: %s back to its name (its new version was missing)", p); }
++        if (lstat(q, &sq)) { if (errno != ENOENT) continue;   // unreadable is not missing: the old file would replace the new one
++            if (rename(p, q)) LOG("[RED] save swap: %s could not go back to %s (errno=%d)", p, q, errno); else LOG("save swap: %s back to its name (its new version was missing)", p); }
+         else if (S_ISREG(sq.st_mode)) unlink(p);
+     }
+     closedir(dd);
+ }
+ static void swap_settle_aside(const char *b) {
+     char m[4200]; struct stat st;
+-    for (int k = 1; k <= 2; k++) { snprintf(m, sizeof m, "%s.pend%d", b, k); if (!lstat(m, &st)) return; }
++    for (int k = 1; k <= 2; k++) { snprintf(m, sizeof m, "%s.pend%d", b, k); if (!lstat(m, &st) || errno != ENOENT) return; }
+     settle_aside(b);
+ }
+ // PEANUTS end
+ static int swap_stage2(const char *a, const char *b, int top) {   // move a's files over b's (PEANUTS: top skips .dm-keep)
+     DIR *d = opendir(a); if (!d) return errno == ENOENT ? 0 : -1;
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || (top && !strcmp(e->d_name, ".dm-keep"))) continue;
+         char pa[4096], pb[4096];
+         if (snprintf(pa, sizeof pa, "%s/%s", a, e->d_name) >= (int)sizeof pa || snprintf(pb, sizeof pb, "%s/%s", b, e->d_name) >= (int)sizeof pb) { r = -1; errno = ENAMETOOLONG; break; }
+-        struct stat sa, sb; if (lstat(pa, &sa)) continue;
++        struct stat sa, sb; if (lstat(pa, &sa)) { if (errno != ENOENT && errno != ENOTDIR) r = -1; continue; }
+         if (S_ISDIR(sa.st_mode)) {
+             if (!lstat(pb, &sb) && !S_ISDIR(sb.st_mode) && swap_rm_tree(pb)) r = -1;
+             else if (mkdir(pb, sa.st_mode & 07777) && errno != EEXIST) r = -1;
+@@ -836,12 +848,13 @@ static void swap_dir_sync(const char *b) {
+ }
+ // Whether a folder holds a file anywhere below it (folders alone do not count): stage 2 leaves a as empty folders
+ static int swap_has_files(const char *a) {
+-    DIR *d = opendir(a); if (!d) return 0;
++    DIR *d = opendir(a); if (!d) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+     int r = 0;
+-    for (struct dirent *e; !r && (e = readdir(d));) {
++    for (struct dirent *e; !r && (e = save_next(d, &r));) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char p[4096]; struct stat st;
+-        if (snprintf(p, sizeof p, "%s/%s", a, e->d_name) >= (int)sizeof p || lstat(p, &st)) { r = 1; break; }   // cannot tell: count it as a file
++        if (snprintf(p, sizeof p, "%s/%s", a, e->d_name) >= (int)sizeof p) { r = 1; break; }
++        if (lstat(p, &st)) { r = (errno == ENOENT || errno == ENOTDIR) ? 1 : -1; break; }
+         r = S_ISDIR(st.st_mode) ? swap_has_files(p) : 1;
+     }
+     closedir(d); return r;
+@@ -902,15 +915,22 @@ void plat_swap_recover(const char *b) {
+     }
+     for (int k = 2; k >= 1; k--) {
+         snprintf(m, sizeof m, "%s.pend%d", b, k);
+-        int fd = open(m, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
++        int fd = open(m, O_RDONLY | O_CLOEXEC); if (fd < 0) { if (errno == ENOENT || errno == ENOTDIR) continue; return; }
+         ssize_t n = read(fd, a, sizeof a - 1); close(fd);
+-        if (n <= 0) { unlink(m); continue; }   // written but empty: that stage had not started; the other marker may still hold the swap
++        if (n < 0) return;   // unreadable is not empty: keep the marker
++        if (!n) { unlink(m); continue; }   // written but empty: that stage had not started; the other marker may still hold the swap
+         a[n] = 0;
+         while (n > 0 && (a[n - 1] == '\n' || a[n - 1] == '\r' || a[n - 1] == ' ')) a[--n] = 0;
+         struct stat st;
+         if (!swap_marker_ok(a, b)) { LOG("[RED] save swap journal %s names %s, not %s.new / .re / .restore: refused, the save is left as it is", m, a, b); return; }
+         if (k == 1 && (lstat(a, &st) || !S_ISDIR(st.st_mode))) { LOG("[RED] save swap journal %s names %s, which is gone: stage 1 refused (it would empty the save), the save is left as it is", m, a); return; }
+-        if (k == 1 && !swap_has_files(a) && swap_has_files(b)) {   // a .pend1 left by an older recovery after its stage 2 emptied a: the swap was done, b is the new version
++        int stale = 0;
++        if (k == 1) {
++            int staged = swap_has_files(a);
++            if (staged < 0) return;
++            if (!staged && (stale = swap_has_files(b)) < 0) return;
++        }
++        if (stale) {   // a .pend1 left by an older recovery after its stage 2 emptied a: the swap was done, b is the new version
+             LOG("[RED] save swap journal %s names %s, which holds no files while %s does: stage 1 refused (it would empty the save); the marker and the empty folder go, the save stays", m, a, b);
+             unlink(m); swap_dir_sync(b); swap_rm_tree(a); return;
+         }
+diff --git a/dm/peanuts/import/nx_nca.c b/dm/peanuts/import/nx_nca.c
+index 8e9f866..6b4e1cc 100644
+--- a/dm/peanuts/import/nx_nca.c
++++ b/dm/peanuts/import/nx_nca.c
+@@ -507,8 +507,8 @@ int nx_sec_read_raw(NxNca *n, int s, uint64_t off, void *buf, size_t len) {
+ // NcaFsHeader.CompressionInfo @0x178: table offset (8), table size (8), BucketTree header (0x10: "BKTR", version 1, entry count). The layer sits above the
+ // hash layer (Atmosphère's CreateStorageByRawStorage: hash, then compression), so the table offset and the entries' physical offsets count from the data
+ // level (S->data_off: the IVFC data level or the PFS0), and the decompressed bytes are the RomFS/PFS0 itself. The table is a bucket tree of 16 KiB nodes:
+-// the root node (index, count = entry sets, offset = the virtual end), then the entry sets (index, count, offset = the set's virtual end, entries 0x18 each:
+-// virtual offset, physical offset, type (0 none, 1 zeros, 3 LZ4), physical size).
++// the root node (index, count = entry sets, or L2 nodes when there are any, offset = the virtual end), then the L2 nodes of a table too large for the root, then
++// the entry sets (index, count, offset = the set's virtual end, entries 0x18 each: virtual offset, physical offset, type (0 none, 1 zeros, 3 LZ4), physical size).
+ static int cmp_comp(const void *a, const void *b) { const NxCompEntry *x = a, *y = b; return x->virt < y->virt ? -1 : x->virt > y->virt; }
+ 
+ static int comp_load(NxNca *n, int s) {
+@@ -516,16 +516,22 @@ static int comp_load(NxNca *n, int s) {
+     uint64_t toff = u64(ci), tsize = u64(ci + 8); uint32_t cnt = u32(ci + 0x18);
+     if (memcmp(ci + 0x10, "BKTR", 4) || u32(ci + 0x14) != 1) NX_FAIL("%s: section %d: bad compression table header", n->id, s);
+     const uint32_t per = (0x4000 - 0x10) / 0x18, sets = cnt ? (cnt + per - 1) / per : 0;
+-    if (!cnt || sets > (0x4000 - 0x10) / 8) NX_FAIL("%s: section %d: %u compression entries (not supported)", n->id, s, cnt);   // more than 1.39 M entries would need L2 nodes
+-    uint64_t need = (uint64_t)0x4000 * (1 + sets);
++    // The root names up to 2046 entry sets (1.39 M entries). A larger table has L2 nodes between the root and the sets, and the root's slots they leave free name
++    // the first sets (Atmosphère's BucketTree::GetNodeL2Count): with l2 of them the root names sets for its other slots, the L2 nodes the rest. The sets lie in
++    // order after the nodes either way. The Witcher 3's Hong Kong edition has 2,216,718 entries: 3,251 sets, one L2 node
++    const uint32_t fan = (0x4000 - 0x10) / 8; uint32_t l2 = 0;
++    if (sets > fan) { const uint32_t rough = (sets + fan - 1) / fan; if (rough <= fan) l2 = (sets - (fan - (rough - 1)) + fan - 1) / fan; }
++    if (!cnt || (sets > fan && !l2)) NX_FAIL("%s: section %d: %u compression entries (not supported)", n->id, s, cnt);
++    const uint32_t root = l2 ? l2 : sets;
++    uint64_t need = (uint64_t)0x4000 * (1 + (uint64_t)l2 + sets);
+     if (tsize < need || tsize > (256u << 20) || toff > UINT64_MAX - tsize) NX_FAIL("%s: section %d: compression table out of bounds", n->id, s);
+     if (!(tb = malloc((size_t)need)) || !(c = calloc(1, sizeof *c))) NX_FAIL("out of memory");
+     if (nx_sec_read_raw(n, s, S->data_off + toff, tb, (size_t)need)) goto fail;
+-    if (u32(tb + 4) != sets) NX_FAIL("%s: section %d: compression table root has %u entry sets, expected %u", n->id, s, u32(tb + 4), sets);
++    if (u32(tb + 4) != root) NX_FAIL("%s: section %d: compression table root has %u %s, expected %u", n->id, s, u32(tb + 4), l2 ? "L2 nodes" : "entry sets", root);
+     c->total = u64(tb + 8); c->table_off = toff; c->cache.comp = c; c->cache.cached = UINT32_MAX;
+     if (!(c->e = malloc(sizeof *c->e * cnt))) NX_FAIL("out of memory");
+     for (uint32_t i = 0; i < sets; i++) {
+-        const uint8_t *bk = tb + 0x4000 * (i + 1); uint32_t ne = u32(bk + 4); uint64_t vend = u64(bk + 8);
++        const uint8_t *bk = tb + (size_t)0x4000 * (1 + l2 + i); uint32_t ne = u32(bk + 4); uint64_t vend = u64(bk + 8);
+         if (ne != (i + 1 < sets ? per : cnt - per * i)) NX_FAIL("%s: section %d: bad compression entry set %u", n->id, s, i);
+         for (uint32_t j = 0; j < ne; j++) {
+             const uint8_t *e = bk + 0x10 + 0x18 * j; NxCompEntry *x = &c->e[c->n++];
+diff --git a/dm/peanuts/reuse/rewrite_reuse.py b/dm/peanuts/reuse/rewrite_reuse.py
+index 765a34e..8c6d8a6 100644
+--- a/dm/peanuts/reuse/rewrite_reuse.py
++++ b/dm/peanuts/reuse/rewrite_reuse.py
+@@ -244,7 +244,7 @@ def record(name, src, out, g, rewriter_files):
+     if os.environ.get('PN_REUSE') == '0': return
+     rp = _record_path(name)
+     kf, pb = Path(out) / f'{name}.android.key', Path(out) / f'{name}.patched.bin'
+-    if rp is None or not kf.is_file() or not pb.is_file(): return
++    if rp is None or not kf.is_file() or not pb.is_file() or not (Path(out) / f'{name}.fixups.tsv').is_file(): return   # no layout: not a whole rewrite (#2080)
+     try:
+         b = src.read_bytes()
+         pt = part(name, b, g, rewriter_files)
+@@ -268,6 +268,7 @@ def restore(name, src, out, g, key, rewriter_files):
+     try:
+         rec, files = _read(rp)
+         if rec.get('format') != FORMAT or f'{name}.patched.bin' not in files or files[f'{name}.patched.bin'] != rec.get('bin'): return False
++        if f'{name}.fixups.tsv' not in files: return False   # a copy an earlier version took from a pack without the module's layout: every new build got it back without (#2080)
+         pt = part(name, src.read_bytes(), g, rewriter_files)
+         if pt is None or pt != rec.get('part'): return False
+         if any(_sha(keep / f) != h for f, h in files.items()): return False
+@@ -288,7 +289,7 @@ def keep(name, src, out, g, key, rewriter_files):
+     if os.environ.get('PN_REUSE') == '0': return False   # env.txt PN_REUSE=0: off, as for the shaders (and no record or copy is written)
+     rp = _record_path(name)
+     kf, pb = Path(out) / f'{name}.android.key', Path(out) / f'{name}.patched.bin'
+-    if rp is None or not rp.is_file() or not kf.is_file() or not pb.is_file(): return False
++    if rp is None or not rp.is_file() or not kf.is_file() or not pb.is_file() or not (Path(out) / f'{name}.fixups.tsv').is_file(): return False   # no layout: rewritten (#2080)
+     try:
+         rec = _read(rp)[0]
+         if rec.get('format') != FORMAT or rec.get('key') != kf.read_text().strip(): return False

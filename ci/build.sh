@@ -127,6 +127,7 @@ for f in (b.build_unoodle, b.build_nxaes, b.build_nxyaz0):
     print(f.__name__, r)
 EOF
 "$PY/bin/python3" "$HERE/tests/split.py" "$W/pn" "$HERE/builder" | tail -1   # Try it anyway: one shader search a build, with the same result as two
+"$PY/bin/python3" "$HERE/tests/unreal.py" "$W/pn" "$HERE/builder" > "$W/unreal.log" 2>&1 || { tail -40 "$W/unreal.log"; exit 1; }; tail -1 "$W/unreal.log"   # Unreal shader archives without a pc_build.tsv (a build kit's game)
 mkdir -p "$W/prebuilt"
 cp "$W/pn/peanuts/.build/ooz/unoodle" "$W/pn/peanuts/.build/pymod/"_nx*.so "$W/prebuilt/"
 

@@ -9,8 +9,10 @@ ENGINE = Path(__file__).resolve().parent
 FEED = 'https://github.com/davdxpx/peanuts-kits/releases/latest/download'
 FILES = 'https://github.com/davdxpx/peanuts-kits/releases/download/'
 ROOT_KEYS = {'4a264e92aec74b19': 'm1SfvQaoOdRbCh+xG7WIG0TtqNrXZ9RhaQgYAOpOvlk='}   # peanuts-root (peanuts-kits trust/public/root_keys.toml)
-# What this engine can use of a kit's [abi]: core API and shader chain as the kits', the default-gate epochs up to BASELINE (dm/gfx/vk_android/vka_dgates.h), no named feature
-CORE_API, SCHEMA, CHAIN, BASELINE, FEATURES = 2, 8, 2, 3, frozenset()
+# What this engine can use of a kit's [abi]: core API and shader chain as the kits', the default-gate epochs up to BASELINE (dm/gfx/vk_android/vka_dgates.h), and the
+# named features in FEATURES, each with the row that turns it on in game.tsv (a kit may ask for it without having the row: Spyro Reignited Trilogy)
+CORE_API, SCHEMA, CHAIN, BASELINE = 2, 8, 2, 3
+FEATURES = {'movies.eos-last-time': 'movie_eos_last_time\ton'}
 MAX_KIT = 64 << 20
 
 
@@ -67,7 +69,7 @@ def _fetch(url, dst, most, tries=1):
 
 
 def _why_not(k):
-    need = set(k.get('needs') or []) - FEATURES
+    need = set(k.get('needs') or []) - set(FEATURES)
     if need or int(k.get('core_api') or 0) != CORE_API or int(k.get('engine_baseline') or 0) > BASELINE: return 'new'
     return ''
 
@@ -157,7 +159,10 @@ def kit_get(tid, ver, url, sha, dest):
                 if rel:
                     (files / rel).parent.mkdir(exist_ok=True)
                     with a.open(i) as r, open(files / rel, 'wb') as w: shutil.copyfileobj(r, w, 1 << 20)
-        _own_edits(tid, files)
+        _own_edits(tid, files); gt = files / 'game.tsv'
+        for row in (FEATURES[n] for n in abi.get('needs') or []):
+            s = gt.read_text(encoding='utf-8')
+            if not re.search('^' + row.split('\t')[0] + '\t', s, re.M): gt.write_text(s.rstrip('\n') + '\n\n# what the kit asks for (kit.toml needs)\n' + row + '\n', encoding='utf-8')
         keys = {l.split('\t')[0].strip() for l in (files / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.strip() and l[:1] != '#'}; odd = sorted(keys - _known_keys())
         # The engine must read it: the profile header, made from the kit's settings
         env = dict(os.environ, DM_GAMES_FIRST='1', DM_GAMES_DIR=str(tmp / 'try')); (tmp / 'try').mkdir(); shutil.copytree(files, tmp / 'try' / tid)

@@ -53,12 +53,13 @@ bool kits_check(std::string *why) {
     run_capture({P.python, P.engine + "/pnl_kits.py", "list", table()}, tool_env(), out);
     for (auto &l : split(out, '\n')) { if (l.rfind("state=", 0) == 0) state = trim(l.substr(6)); if (l.rfind("why=", 0) == 0) w = trim(l.substr(4)); }
     if (state != "ok") { if (why) *why = w.empty() ? trim(out).substr(0, 300) : w; return false; }
+    write_file(P.cache + "/kits.app", P.version + "\n");   // the version of this app that read the list: a newer one may use kits an older one marked as too new
     std::lock_guard<std::mutex> l(g_mu); g_at = -1; load(); return true;
 }
 long long kits_checked() { std::lock_guard<std::mutex> l(g_mu); load(); return g_at; }
 void kits_watch() {
     g_on = C.get("kit_updates", "1") == "1";
-    std::thread([] { for (;;) { bool due = g_on && time(nullptr) - kits_checked() > 12 * 3600; sleep(due && !kits_check() ? 3600 : 60); } }).detach();
+    std::thread([] { for (;;) { bool due = g_on && (time(nullptr) - kits_checked() > 12 * 3600 || trim(read_file(P.cache + "/kits.app")) != P.version); sleep(due && !kits_check() ? 3600 : 60); } }).detach();
 }
 std::string kit_get(const KitVersion &v, bool chosen) {
     std::string out, why; int rc = run_capture({P.python, P.engine + "/pnl_kits.py", "get", v.tid, v.version, v.url, v.sha, root()}, tool_env(), out); bool ok = false;
