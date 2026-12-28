@@ -414,7 +414,7 @@ bool fps_limit_of(const Game &g) {   // (its game.tsv's "fps_limit <rate>", as p
     if (tid == g.tid && pack == g.pack_dir) return yes;
     std::string t = read_file(P.engine + "/dm/games/" + g.tid + "/game.tsv"); if (t.empty()) t = read_file(g.pack_dir + "/game.tsv");
     t = "\n" + t; size_t p = t.find("\nfps_limit\t"); tid = g.tid; pack = g.pack_dir;
-    return yes = p != std::string::npos && atoi(t.c_str() + p + 11) > 0;
+    return yes = (p != std::string::npos && atoi(t.c_str() + p + 11) > 0) || (aw_mode(g) && t.find("\nfps_decouple\tsead") != std::string::npos);   // (or its speed follows the rate)
 }
 // Game settings > 60 fps patch, turned on: the patch of FPSLocker's collection for this build, fetched. "ok"; "own": the game's profile has a 60 fps unlock already;
 // "none": no patch for this version; "error" (why)
@@ -1363,6 +1363,14 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     { long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
       if (pages > 0 && psz > 0 && (double)pages * psz < 14.0 * 1073741824.0) env.push_back("DM_VK_IMG_LIMIT_MB=2300"); }
     env.push_back("DM_VK_PRUNE_MS=3");
+    // Splatoon Raiders, as Alpine sets it (ci/aw/patch_raiders.py): render target caches held by the picture and not its address, images drawn over let go with a limit on the time
+    // that takes, small submissions while the GPU waits, a short wait at a contended lock, and its cheaper descriptor and view bookkeeping. The game's own extra settings win
+    if (g.tid == "0400380020056000") env.insert(env.end(), {"DM_VK_RT_SERIAL=1", "DM_VK_IMG_SUPERSEDE=1", "DM_VK_IMG_SUP_MS=2", "DM_VK_CRUMBS=1", "DM_VK_CHUNK_DRY=48", "DM_OOT_SHORT_YIELD=1", "DM_VK_REPLAY_HOT=1", "DM_VK_TEX_SCOPED=1", "DM_VK_PUSH_DELTA=1", "DM_QOS_MAP=1", "DM_VK_IMG_LIMIT_WS=30",
+        // a GPU reset is gone past as on Android (ci/aw/pnl_gpureset.c); Mesa picks tiles or memory for each pass by the time both take; one frame in 900 timed by pass for the log
+        "PNL_RESET_GO_ON=4", "TU_AUTOTUNE_ALGO=profiled", "DM_VK_GPUPROF=900"});
+    // A game whose speed follows its measured frame rate (Donkey Kong Bananza, Splatoon Raiders), as Asterwake's own launcher starts it: shown on the screen's own tick, up to 60. Without
+    // these the game waits out its own longer interval when a frame comes late
+    if (("\n" + read_file(g.pack_dir + "/game.tsv")).find("\nfps_decouple\tsead") != std::string::npos) env.insert(env.end(), {"PNL_PACED=1", "DM_PRESENT_INTERVAL=display", "DM_PRESENT_HZ=60", "DM_FPS_TARGET=0", "DM_FPS_LIMIT=60"});
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     // Game resolution: a Switch 2 game that sizes its scenes by the console's graphics scale; its size sets the scale and the mode together (over Console mode)
     { std::string want = C.game(g.tid, "graphics_scale", "");
@@ -1380,8 +1388,8 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     { bool on = C.game(g.tid, "bottom_screen", "1") == "1"; std::string why;
       if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); 
           if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }   // (the stats page when it does not load)
-      else if (on && own_companion(g.tid)) {   // the port's own page (ci/aw/pnl_starfox.c); the stats page should it not start
-          mkdirs(P.data + "/companion-data"); env.push_back("PNL_COMPANION=starfox"); env.push_back("PNL_STARFOX_SAVE=" + P.data + "/companion-data/starfox.txt"); env.push_back("NX_COMPANION_PANEL=auto");
+      else if (on && own_companion(g.tid)) {   // the port's own page (ci/aw/pnl_starfox.c, pnl_raiders.cpp); the stats page should it not start
+          mkdirs(P.data + "/companion-data"); bool ra = g.tid == "0400380020056000"; env.push_back(ra ? "PNL_COMPANION=raiders" : "PNL_COMPANION=starfox"); env.push_back((ra ? "PNL_RAIDERS_SAVE=" : "PNL_STARFOX_SAVE=") + P.data + "/companion-data/" + (ra ? "raiders.txt" : "starfox.txt")); env.push_back("NX_COMPANION_PANEL=auto");
           if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }
       else if (on && C.get("bottom_stats", "1") == "1") { env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("NX_COMPANION_PANEL=auto"); }   // no companion: the stats page there, as on Peanuts (ci/aw/pnl_aw_stats.c)
       else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
@@ -1569,6 +1577,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
     // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
     if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
+    // Bayonetta 3 on the Thor (Turnip): a grid of light dots on every second pixel over characters, their hair and railings. The engine makes warp shuffles inside a quad quad
+    // operations on Turnip (it cured Luigi's Mansion 3's coloured lines), also in this game's FilterShaderResolveWithHalf, which lays the half-size picture over the scene.
+    // Left as they are here, the grid is gone. "DM_VK_QUAD_SHFL=1" in the game's extra environment turns the rewrite back on
+    if (!aw && g.tid == "01004A4010FEA000") env.push_back("DM_VK_QUAD_SHFL=0");
     // Every game: buffer and image accesses past their end as on the Switch (a read gives 0, a write is dropped: scripts/patch_upstream.py, vka_dev.c). Without them
     // Turnip reads whatever follows (FINAL FANTASY RESONANCE: text and models thrown across the screen), and an access far past the end can stop the GPU: the driver
     // loses the device and the game closes (Yoshi's Crafted World after 4 minutes, "GPU hang ... the device is lost"). "PNL_ROBUST_BUF=0" / "PNL_ROBUST_IMG=0" in
@@ -1866,7 +1878,7 @@ std::string companion_label(const Game &g) {
     if (!cs[i].fits) l += " (made for another update of the game)";
     return l;
 }
-bool own_companion(const std::string &tid) { return tid == "0400E88025B1A000"; }   // Star Fox
+const char *own_companion(const std::string &tid) { return tid == "0400E88025B1A000" ? "Star Fox companion" : tid == "0400380020056000" ? "Splatoon Raiders companion" : nullptr; }
 bool companion_install(const Game &g, std::string *why) {
     std::string src = companion_source(g);
     if (src.empty()) { if (why) *why = "no companion package for this game"; return false; }

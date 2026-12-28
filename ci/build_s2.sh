@@ -159,6 +159,8 @@ python3 "$HERE/ci/aw/patch_vkbuild.py" "$C" "$HERE/ci/aw" || echo "(Asterwake's 
 # Shader translator fixes from S2Arm (github.com/jhaizhou-ops/S2Arm; as patches/s2arm_shader_fixes.diff in Peanuts, and UBMSK, WARPSYNC, F2I to 64 bits of Switch 2 code)
 # (after the worker processes, whose step compares the library version with the hosts' header)
 git -C "$C" apply -p1 "$HERE/ci/aw/s2arm_xlate.diff"
+# Splatoon Raiders: Alpine's rendering fixes, each behind a switch the launcher sets for that game, and its companion on the bottom screen (ci/aw/patch_raiders.py)
+python3 "$HERE/ci/aw/patch_raiders.py" "$C" "$HERE"
 echo "Switch 2 engine: $URL $SHA"
 CACHE=$W/s2cache/$SHA-$(cat "$0" "$HERE/scripts/patch_upstream.py" "$HERE"/ci/aw/* "$HERE/ci/s2_cherry.txt" "$HERE/ci/s2_banana.txt" "$HERE/runtime/src/pnl_aaudio.c" "$HERE"/runtime/src/pnl_menu.[ch] "$HERE/runtime/src/pnl_amiibo.h" "$HERE/runtime/src/pnl_stats.c" "$HERE/runtime/src/pnl_mediacodec.c" | sha1sum | cut -c1-8); mkdir -p "$CACHE"   # (a change of this script's patches builds again)
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$W/s2b"

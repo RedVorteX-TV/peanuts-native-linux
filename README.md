@@ -124,6 +124,9 @@ rest from your save, so nothing of the game comes with it and it does not depend
 **Buttons:** Game settings → *Change buttons* gives any button another job, for that game only. *Press by itself* there makes a button turbo (again and again while held) or keeps it pressed until
 the next press (Peanuts engine).
 
+**Splatoon Raiders** has its own page there: where to go next, who waits in each raid and how to beat them, what to save up for, where each material drops and where relics, scrolls and
+compasses hide. Your progress and what you carry come from the running game, names and pictures from your own copy, and later islands stay hidden until you get there (choose how much it helps under the screw).
+
 **Without a companion** the bottom screen shows the stats page, with touch buttons for a screenshot, power, the frame rate cap and cheats.
 
 **Report a problem** on a game's page packs its newest game, bottom screen and build logs and its settings into one small `.zip` in Downloads, with account names, online codes and

@@ -1032,7 +1032,7 @@ static void screen_game() {
     if (g.cat) {
         info_row("Supported", g.supported_versions().empty() ? "base game" : "update " + g.supported_versions());
         info_row("Builds with", version_label(g, g.version) + (g.version_supported ? "" : "  (not a supported update: it may not work)"), g.version_supported ? C_TEXT : C_WARN);
-        { std::string lab = companion_label(g); if (lab.empty() && own_companion(g.tid)) lab = "Star Fox companion";
+        { std::string lab = companion_label(g); if (lab.empty() && own_companion(g.tid)) lab = own_companion(g.tid);
           if (!lab.empty()) info_row("Bottom screen", C.game(g.tid, "bottom_screen", "1") == "1" ? lab : lab + " (off in Game settings)", C.game(g.tid, "bottom_screen", "1") == "1" ? C_OK : C_DIM);
           else if (g.cat->companion) info_row("Bottom screen", "Has an Eden Duo companion that can be downloaded: Settings, Companions", C_DIM); }
         if (g.cat->unlisted) info_row("Profile", "New: Peanuts Native has a setup for this game but has not released it yet. It may not run right.", C_WARN);
@@ -2097,7 +2097,7 @@ static void screen_game_settings() {
       if (choice_row("CRT filter", "An old TV's scanlines, a handheld's dots or an LCD's stripes over the picture", {{"0", "Off"}, {"1", "Scanlines"}, {"2", "CRT"}, {"3", "Curved CRT"}, {"4", "Dot matrix"}, {"5", "LCD3x"}}, v, w)) C.set(key("crt"), v); }
     { std::string v = power_of(g.tid); if (choice_row("Power", POWER_TEXT, {{"full", "Full power"}, {"balanced", "Balanced"}, {"saver", "Battery saver"}}, v, w)) power_set(g.tid + ".", v); }
     { std::string lab = companion_label(g); bool own = lab.empty() && own_companion(g.tid);
-      std::string d = own ? "Star Fox companion: mission briefings, the Lylat map, medals, challenges and records, on the Thor's bottom screen" : lab.empty() ? (C.on("bottom_stats", true) ? "No companion yet (import one below): the bottom screen shows the stats page" : "No companion package for this game yet (import one below)") : lab + ", on the Thor's bottom screen";
+      std::string d = own ? own_companion(g.tid) + std::string(g.tid == "0400380020056000" ? ": where to go next, how to beat the Salmonids, what to build and where everything is, on the Thor's bottom screen" : ": mission briefings, the Lylat map, medals, challenges and records, on the Thor's bottom screen") : lab.empty() ? (C.on("bottom_stats", true) ? "No companion yet (import one below): the bottom screen shows the stats page" : "No companion package for this game yet (import one below)") : lab + ", on the Thor's bottom screen";
       if (toggle_row("Bottom screen companion", d.c_str(), gv("bottom_screen", "1") == "1", w)) C.set(key("bottom_screen"), gv("bottom_screen", "1") == "1" ? "0" : "1");
       if (!own && gv("bottom_screen", "1") == "1" && toggle_row("Fast companion", "Reads the game's memory directly: a smooth bottom screen. Turn off if the game crashes only with it on", gv("companion_fast", "1") == "1", w)) C.set(key("companion_fast"), gv("companion_fast", "1") == "1" ? "0" : "1");
       // a companion made for another update of the game: off unless turned on (core.cpp play_start, PNL_COMPANION_ANY_BUILD)
@@ -2788,7 +2788,7 @@ static void screen_companions() {
     Game one; const bool single = !g_co_tid.empty(); if (single && !find_game(g_co_tid, one)) { back(); return; }
     topbar(single ? ("Companion · " + one.name).c_str() : "Companions"); float w = page_begin("companions"); if (const char *sy = getenv("PNL_DEMO_SCROLL")) ImGui::SetScrollY(px((float)atof(sy)));
     if (g_co_read) { g_co_read = false; g_co.clear();
-        for (auto &g : LIB.snapshot()) if (!single || g.tid == g_co_tid) { CompanionRow r; r.g = g; r.n = companion_news(g); r.label = companion_label(g); if (r.label.empty() && own_companion(g.tid)) r.label = "Star Fox companion"; if (single || !r.label.empty() || !r.n.all.empty()) g_co.push_back(r); }
+        for (auto &g : LIB.snapshot()) if (!single || g.tid == g_co_tid) { CompanionRow r; r.g = g; r.n = companion_news(g); r.label = companion_label(g); if (r.label.empty() && own_companion(g.tid)) r.label = own_companion(g.tid); if (single || !r.label.empty() || !r.n.all.empty()) g_co.push_back(r); }
         std::stable_sort(g_co.begin(), g_co.end(), [](const CompanionRow &a, const CompanionRow &b) { return a.n.update > b.n.update; }); }
     const bool busy = g_cog.state != 0; std::vector<CompanionVersion> news; for (auto &r : g_co) if (r.n.update) news.push_back(r.n.all[r.n.newest]);
     ImDrawList *dl = ImGui::GetWindowDrawList(); const long long at = companions_checked();
