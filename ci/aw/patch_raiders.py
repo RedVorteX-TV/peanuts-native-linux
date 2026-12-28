@@ -6,7 +6,8 @@ Every group goes in whole or not at all, with a line that says so."""
 import os, shutil, sys
 C, H = sys.argv[1], sys.argv[2]
 G = 'dm/gfx/vk_android/'
-DRAW, EXEC, TEX, VKA, CTL = (G + f for f in ('vka_draw.c', 'vka_exec.c', 'vka_tex.c', 'vka.h', 'vka_ctl.c'))
+DRAW, EXEC, TEX, VKA, CTL, TL = (G + f for f in ('vka_draw.c', 'vka_exec.c', 'vka_tex.c', 'vka.h', 'vka_ctl.c', 'vka_texlimit.h'))
+LOCK, NVN = 'dm/host/hle_fpslock.c', 'dm/gfx/nvn/hle_nvn.c'
 CM, STATS = 'linux/host/CMakeLists.txt', 'linux/host/pnl_aw_stats.c'
 BEGIN = '    if (!rp_begin(rt, has_rt && !capture, sc, has_sc, d, capture)) { g_skipped++; return; }\n'
 GROUPS = [
@@ -112,6 +113,60 @@ GROUPS = [
    '    int rd = prune_ids_gather(c, nc); uint32_t at = 0; uint64_t t0 = now_ns(), most = (uint64_t)VKA_ENV("DM_VK_IMG_SUP_MS", 0) * 1000000ull;   // PNL\n'
    '    for (int k = 0; k < nc; k++) {\n        if (most && k >= 2 && now_ns() - t0 >= most) { last = cur - EVERY + 1; break; }   // (looked at anew in the next frame)\n'
    '        while (rd && at < g_nrdp && g_rdp[at].k < (uint32_t)k) at++;\n        for (; rd && at < g_nrdp && g_rdp[at].k == (uint32_t)k; at++) redirty_id((int)g_rdp[at].id);\n        vka_img *im = c[k].im;\n'),
+ ]),
+ # DM_VK_IMG_LIMIT_WS=<frames> (0: off), with DM_VK_IMG_LIMIT_MB: that limit is where the cache starts, not where it ends. A pinned limit has no working set in this engine
+ # (vktl_ws_active), so what a scene used a few frames ago went out for what it needs now, and images the GPU wrote, which cannot be evicted, count in it too: Splatoon Raiders at
+ # 1600 MiB made 195 images and uploaded 96 MiB again in every frame of a raid (25-35 ms of the replay thread's 50). With this the working set stays as with a measured limit, and
+ # the limit follows what was used in the last <frames> frames plus what the GPU wrote, as far as MemAvailable stays over 768 MiB (vktl_pinned_ws). One line every 10 s says what
+ # was made, and what of it was made again after an eviction or after the game itself had let its texture go
+ ('the picture cache keeps what the scene uses (DM_VK_IMG_LIMIT_WS)', [
+  (TL, '// Images the saver evicted that come back',
+   '// PNL (DM_VK_IMG_LIMIT_WS): a pinned limit that follows the scene: need (in use or GPU-written) and an eighth, never under the pinned one, and grown only out of memory over the floor\n'
+   'static inline uint64_t vktl_pinned_ws(uint64_t pinned, uint64_t need, uint64_t img_bytes, uint64_t mem_avail) {\n'
+   '    uint64_t want = need + need / 8, most = img_bytes + vktl_sub(mem_avail, 768 * VKTL_MIB);\n'
+   '    if (!mem_avail || want <= pinned) return pinned;\n    if (most < want) want = most;\n    return want > pinned ? want : pinned;\n}\n'
+   '// Images the saver evicted that come back'),
+  (TEX, 'static vktl_gone g_gpu_gone[VKTL_GONE_N];',
+   '// PNL (DM_VK_IMG_LIMIT_WS, its line): images evicted [0] or let go with their texture [1], and how many were made again within 120 frames (under g_tmu)\n'
+   'static vktl_gone g_lw_gone[2][VKTL_GONE_N]; static int g_lw_ev; static uint64_t g_lw_n[2], g_lw_again[2], g_lw_againb[2];\n'
+   'static int lw_frames(void) { int n = VKA_ENV("DM_VK_IMG_LIMIT_WS", 0); return n > 0 && VKA_ENV("DM_VK_IMG_LIMIT_MB", 0) > 0 ? n : 0; }\n'
+   'static void lw_gone(const vka_img *im) { if (!lw_frames() || !im->mem) return; int k = !g_lw_ev; g_lw_n[k]++; vktl_gone_note(g_lw_gone[k], vktl_gone_key(im->mem, im->d.width, im->d.height, im->d.format), vka_frame()); }\n'
+   'static void lw_made(const tex_t *t, uint64_t bytes) {\n    if (!lw_frames() || !t->mem) return;\n    uint64_t key = vktl_gone_key(t->mem, t->d.width, t->d.height, t->d.format);\n'
+   '    for (int k = 0; k < 2; k++) if (vktl_gone_take(g_lw_gone[k], key, vka_frame(), 120)) { g_lw_again[k]++; g_lw_againb[k] += bytes; return; }\n}\n'
+   'static vktl_gone g_gpu_gone[VKTL_GONE_N];'),
+  (TEX, '    if (rc_on()) rc_note(im);\n    live_del(im);\n', '    if (rc_on()) rc_note(im);\n    lw_gone(im);   // PNL\n    live_del(im);\n'),
+  (TEX, '    made_note((uint64_t)(uintptr_t)t->mem,', '    lw_made(t, mr.size);   // PNL\n    made_note((uint64_t)(uintptr_t)t->mem,'),
+  (TEX, '    vksm_release_image(&g_smap, im, unref_locked);\n}\nstatic void img_evict_locked(', '    g_lw_ev = 1; vksm_release_image(&g_smap, im, unref_locked); g_lw_ev = 0;   // PNL\n}\nstatic void img_evict_locked('),
+  (TEX, 'static uint64_t img_ws_bytes(uint64_t cur_frame) {',
+   'static uint64_t img_need_bytes(uint64_t cur, uint64_t frames, uint64_t *gpu) {   // PNL: what was used within frames, and what the GPU wrote (gpu: its part)\n'
+   '    uint64_t b = 0; *gpu = 0;\n    for (int i = 0; i < g_nlive; i++) {\n        const vka_img *im = g_live[i];\n        if (im->gpu_owned) *gpu += im->bytes;\n'
+   '        if (im->gpu_owned || (im->last_frame && cur >= im->last_frame && cur - im->last_frame <= frames)) b += im->bytes;\n    }\n    return b;\n}\n'
+   'static uint64_t img_ws_bytes(uint64_t cur_frame) {'),
+  (TEX, '    g_img_pinned = env > 0;\n', '    int lws = lw_frames();   // PNL\n    g_img_pinned = env > 0 && !lws;\n'),
+  (TEX, 'cur_frame < g_lim_frame + (g_psi.pressed || g_img_load.frame ? 15 : 60)', 'cur_frame < g_lim_frame + (g_psi.pressed || g_img_load.frame || lws ? 15 : 60)'),
+  (TEX, '    if (env <= 0 || saver) in.ws_bytes = img_ws_bytes(cur_frame);\n', '    if (env <= 0 || saver || lws) in.ws_bytes = img_ws_bytes(cur_frame);\n'),
+  (TEX, '    // DM_VK_IMG_HOLD=1 (live, default 0 = off): while MemAvailable is under',
+   '    if (lws) {   // PNL\n        uint64_t avail = 0, gpu = 0, need = img_need_bytes(cur_frame, (uint64_t)lws, &gpu);\n'
+   '        int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);\n'
+   '        if (fd >= 0) { char buf[2048]; ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; avail = meminfo_kb(buf, "MemAvailable:") << 10; } }\n'
+   '        lim = vktl_pinned_ws(lim, need, imgs, avail);\n'
+   '        static uint64_t t0, f0, mn, mb, gn[2], an[2], ab[2]; uint64_t t = now_ns();\n'
+   '        if (!t0 || t - t0 >= 10000000000ull) {\n            uint64_t fr = cur_frame > f0 ? cur_frame - f0 : 1;\n'
+   '            if (t0) VLOG("picture cache: limit %.0f MiB, %.0f MiB in %d pictures (used in the last %d frames or drawn by the GPU %.0f, drawn by the GPU %.0f, the last 8 frames %.0f), %.0f MiB of memory free; in %llu frames %llu made (%.0f MiB), %llu evicted, %llu let go by the game; made again: %llu (%.0f MiB) after an eviction, %llu (%.0f MiB) after the game let them go",\n'
+   '                lim / 1048576.0, imgs / 1048576.0, g_nlive, lws, need / 1048576.0, gpu / 1048576.0, in.ws_bytes / 1048576.0, avail / 1048576.0, (unsigned long long)fr, (unsigned long long)(g_img_made_n - mn), (g_img_made_b - mb) / 1048576.0,\n'
+   '                (unsigned long long)(g_lw_n[0] - gn[0]), (unsigned long long)(g_lw_n[1] - gn[1]), (unsigned long long)(g_lw_again[0] - an[0]), (g_lw_againb[0] - ab[0]) / 1048576.0, (unsigned long long)(g_lw_again[1] - an[1]), (g_lw_againb[1] - ab[1]) / 1048576.0);\n'
+   '            t0 = t; f0 = cur_frame; mn = g_img_made_n; mb = g_img_made_b; for (int k = 0; k < 2; k++) { gn[k] = g_lw_n[k]; an[k] = g_lw_again[k]; ab[k] = g_lw_againb[k]; }\n        }\n    }\n'
+   '    // DM_VK_IMG_HOLD=1 (live, default 0 = off): while MemAvailable is under'),
+  (TEX, '    g_img_keep = env <= 0 ? vktl_keep_set(&in, &cfg) : 0;\n', '    g_img_keep = env <= 0 || lws ? vktl_keep_set(&in, &cfg) : 0;\n'),
+ ]),
+ # PNL_PACED=1, which the launcher sets with DM_PRESENT_INTERVAL=display for a game whose speed follows its measured frame rate (its game.tsv's fps_decouple): only a build whose code
+ # has the gate for that rate is presented so (without it the game would step by its own interval, at up to twice the speed). Its first line and its check of the speed always reach the log
+ ('the game keeps its speed at any frame rate (PNL_PACED)', [
+  (NVN, '    const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;\n',
+   '    const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;\n'
+   '    if (g_display_mode && getenv("PNL_PACED") && !gate_obs_present(OBS_SEAD_RATE)) { g_display_mode = 0; LOG("[RED] full speed at low frame rates: this build of the game lacks the gate for it: build the game again"); }   // PNL\n'),
+  (LOCK, '    if (!nlog++) LOGQ(perf, "main: frame rate decoupled', '    if (!nlog++) LOG("main: frame rate decoupled'),
+  (LOCK, '        LOGQ(perf, "main: sead rate: ', '        LOG("main: sead rate: '),
  ]),
  # The companion, for this game's program alone
  ('the companion on the bottom screen', [
