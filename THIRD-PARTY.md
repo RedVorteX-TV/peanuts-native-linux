@@ -31,11 +31,12 @@ Peanuts Native for Linux is licensed **GPL-3.0-or-later** (LICENSE), as Peanuts 
 | .NET 10 runtime | conda-forge dotnet-runtime | MIT |
 | SPIRV-Tools | conda-forge spirv-tools | Apache-2.0 |
 | Star Fox's companion page (ci/aw/pnl_starfox.c, pnl_starfox_goals.h, game_area.h): rules, texts, layout and level log from Alpine 2.0.744 | github.com/AlpineBuilds/alpine-releases | MIT, Copyright (c) 2026 seedds, Swap2-Native contributors |
+| Splatoon Raiders' companion page (ci/aw/pnl_raiders.cpp, pnl_raiders_data.hpp, spl_companion.c): rules, texts, look and the reader of the progress, and the rendering fixes of ci/aw/patch_raiders.py, pnl_dsplanes.h, from Alpine 2.0.875. Names, pictures and letters come from the player's own copy; none is part of this repository or the AppImage | github.com/AlpineBuilds/alpine-releases | GPL-3.0-or-later |
 | DRAGON BALL XENOVERSE 2's companion (companions/Xenoverse2): the layouts of the game's files and save were learned from eternity_common, XV2-Tools and xv2savdec_switch (no code of theirs) | github.com/eterniti/eternity_common, github.com/LazyBone152/XV2-Tools, github.com/mineminemine/xv2savdec_switch | - |
 | The versions of Switch games (versions.json), fetched by the launcher; none of it is part of this repository or the AppImage | github.com/borntohonk/titledb, else github.com/blawar/titledb | see those repositories |
 | Cheats (a game's page), fetched from the collection when the player asks for them; none is part of this repository or the AppImage | github.com/HamletDuFromage/switch-cheats-db, from GBAtemp and NX-60FPS-RES-GFX-Cheats | no license named; their authors' |
 | 60 fps patches (Game settings), fetched from the collection when the player turns one on; none is part of this repository or the AppImage | github.com/masagrator/FPSLocker-Warehouse | no license named; its authors' |
-| Exo 2, Barlow Semi Condensed (Star Fox's and Xenoverse 2's companion pages: assets/starfox-fonts) | github.com/googlefonts/Exo-2.0, github.com/jpt/barlow | SIL OFL 1.1 (assets/starfox-fonts/OFL.txt) |
+| Exo 2, Barlow Semi Condensed (Star Fox's, Splatoon Raiders' and Xenoverse 2's companion pages: assets/starfox-fonts) | github.com/googlefonts/Exo-2.0, github.com/jpt/barlow | SIL OFL 1.1 (assets/starfox-fonts/OFL.txt) |
 | Inter (launcher font) | rsms.me/inter | SIL OFL 1.1 |
 | Noto Sans subset (stand-in game font) | dm/third_party/fonts | SIL OFL 1.1 |
 

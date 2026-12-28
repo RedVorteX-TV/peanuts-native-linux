@@ -244,7 +244,7 @@ std::string game_main_build(const Game &g);
 std::string companion_source(const Game &g);
 std::string companion_label(const Game &g);   // "Persona 5 Royal companion 1.2.0 (imported)" and so on
 // Puts the package where the game's host looks (builds/<id>/<id>-work/peanuts/DualScreen-<id>), when it is missing or different. false: no package
-bool own_companion(const std::string &tid);   // a companion page of the port's own is built into the game's host (Star Fox: ci/aw/pnl_starfox.c), used when no package is there
+const char *own_companion(const std::string &tid);   // the name of the companion page of the port's own in the game's host (ci/aw/pnl_starfox.c, pnl_raiders.cpp), used when no package is there; null: none
 bool companion_install(const Game &g, std::string *why = nullptr);
 // Build kits from the peanuts-kits project's list (kits.cpp). A game's versions, newest first
 struct KitVersion { std::string tid, version, date, sha, url, status, builds, name; long long size = 0; bool too_new = false; std::vector<std::pair<std::string, std::string>> changes; };   // changes: on the newest, "<version> · <day>" and a line

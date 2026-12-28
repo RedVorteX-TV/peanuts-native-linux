@@ -58,24 +58,36 @@ static void on_touch(const struct dsl_touch_point *p, void *data) {   // its but
 int pnl_starfox_init(void);
 int pnl_starfox_frame(uint32_t *px, int w, int h);
 void pnl_starfox_touch(int down, float x, float y);
+#ifdef PNL_RAIDERS   // in Splatoon Raiders' program alone (ci/aw/pnl_raiders.cpp)
+int pnl_raiders_init(void);
+int pnl_raiders_frame(uint32_t *px, int w, int h);
+void pnl_raiders_touch(int down, float x, float y);
+#endif
+struct own_page { const char *name, *title; int (*init)(void), (*frame)(uint32_t *, int, int); void (*touch)(int, float, float); };
+static const struct own_page g_own[] = {
+    {"starfox", "Star Fox", pnl_starfox_init, pnl_starfox_frame, pnl_starfox_touch},
+#ifdef PNL_RAIDERS
+    {"raiders", "Splatoon Raiders", pnl_raiders_init, pnl_raiders_frame, pnl_raiders_touch},
+#endif
+};
 static int g_sf_w, g_sf_h, g_sf_rot;
 static void on_sf_touch(const struct dsl_touch_point *p, void *data) {
-    (void)data; float u, v; dsl_touch_to_upright(p, g_sf_rot, &u, &v);
-    pnl_starfox_touch(p->down, u * (float)g_sf_w, v * (float)g_sf_h);
+    const struct own_page *o = data; float u, v; dsl_touch_to_upright(p, g_sf_rot, &u, &v);
+    o->touch(p->down, u * (float)g_sf_w, v * (float)g_sf_h);
 }
-static void *starfox_thread(void *arg) {
-    (void)arg;
-    pthread_setname_np(pthread_self(), "pnl-starfox");
+static void *own_thread(void *arg) {
+    const struct own_page *o = arg;
+    pthread_setname_np(pthread_self(), "pnl-companion");
     for (int i = 0; i < 600; i++) { pthread_mutex_lock(&g_ft_mu); unsigned n = g_ft_n; pthread_mutex_unlock(&g_ft_mu); if (n >= 2) break; struct timespec s = {0, 100000000}; nanosleep(&s, NULL); }
     const char *want = getenv("NX_COMPANION_PANEL");
-    if (!drmlease_open(want && *want ? want : "auto", &g_sf_w, &g_sf_h)) { fprintf(stderr, "[companion] Star Fox: no lower panel leased\n"); return NULL; }
+    if (!drmlease_open(want && *want ? want : "auto", &g_sf_w, &g_sf_h)) { fprintf(stderr, "[companion] %s: no lower panel leased\n", o->title); return NULL; }
     g_sf_rot = drmlease_rotation();
     uint32_t *pic = calloc((size_t)g_sf_w * g_sf_h, 4);
     if (!pic) { drmlease_close(); return NULL; }
     const char *touch = getenv("NX_COMPANION_TOUCH");
-    struct dsl_touch_thread *touches = dsl_touch_thread_start(touch && *touch ? touch : "bottom_touchscreen", on_sf_touch, NULL);
-    fprintf(stderr, "[companion] Star Fox: its companion is on the leased panel, %dx%d\n", g_sf_w, g_sf_h);
-    while (drmlease_alive()) { drmlease_present(pic, g_sf_w, pnl_starfox_frame(pic, g_sf_w, g_sf_h)); struct timespec s = {0, 16000000}; nanosleep(&s, NULL); }
+    struct dsl_touch_thread *touches = dsl_touch_thread_start(touch && *touch ? touch : "bottom_touchscreen", on_sf_touch, (void *)o);
+    fprintf(stderr, "[companion] %s: its companion is on the leased panel, %dx%d\n", o->title, g_sf_w, g_sf_h);
+    while (drmlease_alive()) { drmlease_present(pic, g_sf_w, o->frame(pic, g_sf_w, g_sf_h)); struct timespec s = {0, 16000000}; nanosleep(&s, NULL); }
     if (touches) dsl_touch_thread_stop(touches);
     drmlease_close(); free(pic);
     return NULL;
@@ -115,7 +127,11 @@ static void *stats_thread(void *arg) {
 
 void pnl_aw_stats_start(void) {
     const char *on = getenv("PNL_BOTTOM_STATS"), *want = getenv("NX_COMPANION_PANEL"), *own = getenv("PNL_COMPANION");
-    if (own && !strcmp(own, "starfox") && !(want && !strcmp(want, "0")) && pnl_starfox_init()) { pthread_t s; if (pthread_create(&s, NULL, starfox_thread, NULL) == 0) pthread_detach(s); return; }
+    if (own && !(want && !strcmp(want, "0"))) for (size_t i = 0; i < sizeof g_own / sizeof *g_own; i++) if (!strcmp(own, g_own[i].name)) {
+        if (!g_own[i].init()) break;   // (no letters: the stats page)
+        pthread_t s; if (pthread_create(&s, NULL, own_thread, (void *)&g_own[i]) == 0) pthread_detach(s);
+        return;
+    }
     if (!on || atoi(on) != 1 || (want && !strcmp(want, "0"))) return;
     pthread_t t;
     if (pthread_create(&t, NULL, stats_thread, NULL) == 0) pthread_detach(t);

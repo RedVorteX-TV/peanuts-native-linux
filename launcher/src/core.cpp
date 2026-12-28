@@ -1312,6 +1312,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     { long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
       if (pages > 0 && psz > 0 && (double)pages * psz < 14.0 * 1073741824.0) env.push_back("DM_VK_IMG_LIMIT_MB=2300"); }
     env.push_back("DM_VK_PRUNE_MS=3");
+    // Splatoon Raiders, as Alpine sets it (ci/aw/patch_raiders.py): render target caches held by the picture and not its address, images drawn over let go with a limit on the time
+    // that takes, small submissions while the GPU waits, a short wait at a contended lock, and its cheaper descriptor and view bookkeeping. The game's own extra settings win
+    if (g.tid == "0400380020056000") env.insert(env.end(), {"DM_VK_RT_SERIAL=1", "DM_VK_IMG_SUPERSEDE=1", "DM_VK_IMG_SUP_MS=2", "DM_VK_CRUMBS=1", "DM_VK_CHUNK_DRY=48", "DM_OOT_SHORT_YIELD=1", "DM_VK_REPLAY_HOT=1", "DM_VK_TEX_SCOPED=1", "DM_VK_PUSH_DELTA=1", "DM_QOS_MAP=1"});
     std::string mode = C.game(g.tid, "console_mode", "auto"); if (mode == "handheld") env.push_back("DM_OPMODE=0"); else if (mode == "docked") env.push_back("DM_OPMODE=1");
     // Game resolution: a Switch 2 game that sizes its scenes by the console's graphics scale; its size sets the scale and the mode together (over Console mode)
     { std::string want = C.game(g.tid, "graphics_scale", "");
@@ -1329,8 +1332,8 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     { bool on = C.game(g.tid, "bottom_screen", "1") == "1"; std::string why;
       if (on && companion_install(g, &why)) { env.push_back("NX_COMPANION=" + g.build_dir + "/" + g.tid + "-work/peanuts/DualScreen-" + g.tid); env.push_back("NX_COMPANION_PANEL=auto"); 
           if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }   // (the stats page when it does not load)
-      else if (on && own_companion(g.tid)) {   // the port's own page (ci/aw/pnl_starfox.c); the stats page should it not start
-          mkdirs(P.data + "/companion-data"); env.push_back("PNL_COMPANION=starfox"); env.push_back("PNL_STARFOX_SAVE=" + P.data + "/companion-data/starfox.txt"); env.push_back("NX_COMPANION_PANEL=auto");
+      else if (on && own_companion(g.tid)) {   // the port's own page (ci/aw/pnl_starfox.c, pnl_raiders.cpp); the stats page should it not start
+          mkdirs(P.data + "/companion-data"); bool ra = g.tid == "0400380020056000"; env.push_back(ra ? "PNL_COMPANION=raiders" : "PNL_COMPANION=starfox"); env.push_back((ra ? "PNL_RAIDERS_SAVE=" : "PNL_STARFOX_SAVE=") + P.data + "/companion-data/" + (ra ? "raiders.txt" : "starfox.txt")); env.push_back("NX_COMPANION_PANEL=auto");
           if (C.get("bottom_stats", "1") == "1") env.push_back("PNL_BOTTOM_STATS=1"); }
       else if (on && C.get("bottom_stats", "1") == "1") { env.push_back("PNL_BOTTOM_STATS=1"); env.push_back("NX_COMPANION_PANEL=auto"); }   // no companion: the stats page there, as on Peanuts (ci/aw/pnl_aw_stats.c)
       else { env.push_back("NX_COMPANION_PANEL=0"); if (on) fprintf(stderr, "[launcher] %s: no companion on Asterwake: %s\n", g.tid.c_str(), why.c_str()); } }
@@ -1808,7 +1811,7 @@ std::string companion_label(const Game &g) {
     if (!cs[i].fits) l += " (made for another update of the game)";
     return l;
 }
-bool own_companion(const std::string &tid) { return tid == "0400E88025B1A000"; }   // Star Fox
+const char *own_companion(const std::string &tid) { return tid == "0400E88025B1A000" ? "Star Fox companion" : tid == "0400380020056000" ? "Splatoon Raiders companion" : nullptr; }
 bool companion_install(const Game &g, std::string *why) {
     std::string src = companion_source(g);
     if (src.empty()) { if (why) *why = "no companion package for this game"; return false; }
