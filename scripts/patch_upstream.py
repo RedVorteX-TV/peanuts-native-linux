@@ -1418,6 +1418,32 @@ EDITS += [
      "            if pid: subprocess.call([sys.executable, str(REPO / 'pnl_tool.py'), 'after-pack', str(pack_dir), pid, os.environ['PNL_NEW_PROFILE']], env=ENV)\n"),
 ]
 
+# Which games' Unreal shader archives (and Oodle streams) this computer decodes comes from dm/games/<title ID>/pc_build.tsv, which is not part of a build kit, and 13 of upstream's own
+# profiles with /ue_shaders/ rows have none either: Spyro Reignited Trilogy, Crash Bandicoot 4, Minecraft Dungeons, Sifu, Bloodstained and some 35 more stopped with "needs a step this
+# computer cannot run" (build log 2026-12-27), though the split reads them here. Without the file they are decoded like the listed ones, for profiles with such rows and for games only a kit
+# brought. The shaders must still be all of the profile's (a key is the hash of the shader's bytes); more than those do no harm, the library is the profile's
+EDITS += [
+    ('peanuts/scripts/peanuts_build.py',
+     "    decode = pc_build(app)[0]\n    if not given",
+     "    decode = pc_build(app)[0]\n    auto = decode is None and pnl_auto_decode(app)   # PNL\n    if auto: decode = 'oodle' if build_unoodle()[0] else 'unreal'\n    if not given"),
+    ('peanuts/scripts/peanuts_build.py',
+     "        env['DM_OODLE_OOZ'] = str(exe)\n",
+     "        env['DM_OODLE_OOZ'] = str(exe)\n        if auto: env['PNL_OOZ_AUTO'] = '1'   # PNL: pack_android.py ooz_split_checked\n"),
+    ('peanuts/scripts/peanuts_build.py',
+     "def pc_decode(app, name=None):\n",
+     "def pnl_auto_decode(app):\n"
+     "    \"\"\"PNL: a game without pc_build.tsv whose shaders may need decoding: its map has /ue_shaders/ rows, or only a build kit brought it (pnl_kits.py kit_place)\"\"\"\n"
+     "    k = REPO / 'pnl-kit-base'\n"
+     "    return profile_has(app, '/ue_shaders/') or (k / f'{app}.kit').is_file() and not (k / app).exists() and (REPO / 'dm' / 'games' / app / 'shader_map.tsv').is_file()\n\n\n"
+     "def pc_decode(app, name=None):\n"),
+    ('scripts/pack_android.py',
+     "    if lost or (more and not os.environ.get('PNL_NEW_PROFILE')):   # PNL: a provisional profile's own tables came from the same decoder\n",
+     "    if lost or (more and not os.environ.get('PNL_NEW_PROFILE') and not os.environ.get('PNL_OOZ_AUTO')):   # PNL: a provisional profile's own tables came from the same decoder\n"),
+    ('scripts/pack_android.py',
+     "+ ' and no other', flush=True)\n",
+     "+ (f' and {len(more):,} more, which are not built' if more else ' and no other'), flush=True)\n"),
+]
+
 # DRAGON BALL Xenoverse 2 aborts at its title screen (nn::diag abort, Result 0x2a2, main+0x93a188) when nn::friends::UserPresence::Initialize or Commit fails: it
 # checks both. A console offline still takes a presence (it is kept until the next connection), so the offline host takes it too and sends it nowhere, as
 # dm/peanuts/net/pn_friends.c does online. SetDescription likewise. No game was seen to need the failure
