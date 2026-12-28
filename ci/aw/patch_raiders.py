@@ -168,6 +168,54 @@ GROUPS = [
   (LOCK, '    if (!nlog++) LOGQ(perf, "main: frame rate decoupled', '    if (!nlog++) LOG("main: frame rate decoupled'),
   (LOCK, '        LOGQ(perf, "main: sead rate: ', '        LOG("main: sead rate: '),
  ]),
+ # The gate went silent in play and the game ran slow: the watch over it (ci/aw/pnl_sead.h)
+ ('the speed gate is watched (PNL_PACED)', [
+  (LOCK, 'static _Atomic uint32_t g_presents;', 'static _Atomic uint32_t g_pnl_sr_calls, g_pnl_sr_at; static _Atomic int g_pnl_pin_off;   // PNL (pnl_sead.h): the gate\'s calls, the present of its last one, the pin let go\nstatic _Atomic uint32_t g_presents;'),
+  (LOCK, '    if (!g_sead_display || dm_fps_target() != 0) return 0;\n', '    if (!g_sead_display || dm_fps_target() != 0 || atomic_load(&g_pnl_pin_off)) return 0;   // PNL\n'),
+  (LOCK, '    sead_rate_gate(r, param, now);\n}\n__attribute__((constructor))',
+   '    if (!atomic_fetch_add(&g_pnl_sr_calls, 1) && getenv("PNL_PACED")) { int c = (param >> 10) & 31; int32_t v[2] = {0, 0}; if (c <= 28) rd(r[c], v, sizeof v); LOG("main: speed gate: first called at frame %u, the controller picks from %d to %d", atomic_load(&g_presents), v[0], v[1]); }   // PNL\n'
+   '    atomic_store(&g_pnl_sr_at, atomic_load(&g_presents));\n    sead_rate_gate(r, param, now);\n}\n__attribute__((constructor))'),
+  (LOCK, 'void dm_fps_lock_tick(void) {\n', '#include <dirent.h>\n#include "pnl_sead.h"   // PNL\nvoid dm_fps_lock_tick(void) {\n'),
+  (LOCK, "   // sead_rate's frame count\n", "   // sead_rate's frame count\n    pnl_sead_tick();   // PNL\n"),
+ ]),
+ # A GPU reset: the game goes on (ci/aw/pnl_gpureset.c), and the log names what the kernel left out: at DM_VK_CRUMBS=1 the CPU notes each part's passes (their first pixel shaders) and
+ # dispatches, nothing for the GPU (Alpine 2.0.875)
+ ('a GPU reset does not end the game (PNL_RESET_GO_ON)', [
+  (VKA, 'int vka_crumbs_level(void);\n', 'int vka_crumbs_level(void);\nvoid vka_crumb_pass(void); void vka_crumb_draw(uint64_t fs); void vka_crumbs_skipped(uint64_t fence);   // PNL\n'),
+  (EXEC, 'int vka_crumbs_level(void) {\n',
+   '// PNL (Alpine): what each part has in it, kept on the CPU alone, and the pixel shaders of the pass being recorded\n'
+   'enum { CNOTE_N = 8192 }; typedef struct { uint64_t key, fs[3]; uint32_t after, draws; uint8_t kind, nfs; } cnote_t;\nstatic cnote_t g_cnote[CNOTE_N]; static uint32_t g_cnote_n;\n'
+   'static struct { uint32_t nfs, draws; uint64_t fs[3]; } g_crumb_ps;\nint vka_crumbs_level(void) {\n'),
+  (EXEC, 'void vka_crumb(VkCommandBuffer cb, int kind, uint64_t key) {   // outside a render pass (a fill may not be in one)\n',
+   'void vka_crumb_pass(void) { g_crumb_ps.nfs = g_crumb_ps.draws = 0; }\n'
+   'void vka_crumb_draw(uint64_t fs) {\n    if (vka_crumbs_level() < 1) return;\n    g_crumb_ps.draws++;\n    uint32_t n = g_crumb_ps.nfs < 3 ? g_crumb_ps.nfs : 3;\n'
+   '    for (uint32_t i = 0; i < n; i++) if (g_crumb_ps.fs[i] == fs) return;\n    if (n < 3) g_crumb_ps.fs[g_crumb_ps.nfs++] = fs;\n}\n'
+   'void vka_crumb(VkCommandBuffer cb, int kind, uint64_t key) {   // outside a render pass (a fill may not be in one)\n'
+   '    if (cb && !vka_hung() && vka_crumbs_level() == 1 && (kind == CR_DISPATCH || kind == CR_PASS_END)) {\n'
+   '        cnote_t *n = &g_cnote[g_cnote_n++ % CNOTE_N]; *n = (cnote_t){.key = key, .after = g_crumb_id, .kind = (uint8_t)kind};\n'
+   '        if (kind == CR_PASS_END) { n->draws = g_crumb_ps.draws; n->nfs = (uint8_t)g_crumb_ps.nfs; memcpy(n->fs, g_crumb_ps.fs, sizeof n->fs); }\n        return;\n    }\n'),
+  (EXEC, 'void vka_crumbs_dump(void) {\n',
+   'static void crumb_part(uint32_t id) {   // PNL: what was recorded after that crumb and before the next\n'
+   '    char b[1400]; size_t o = 0; uint32_t n = 0, end = g_cnote_n, first = end > CNOTE_N - 64 ? end - (CNOTE_N - 64) : 0;\n'
+   '    for (uint32_t i = first; i < end; i++) {\n        const cnote_t c = g_cnote[i % CNOTE_N]; if (c.after != id) continue; n++;\n'
+   '        if (c.kind == CR_DISPATCH) o += (size_t)snprintf(b + o, sizeof b - o, "%s dispatch %016llx", o ? ";" : "", (unsigned long long)c.key);\n'
+   '        else { o += (size_t)snprintf(b + o, sizeof b - o, "%s pass %ux%u, %u draws", o ? ";" : "", (unsigned)(c.key >> 32), (unsigned)c.key, c.draws);\n'
+   '               for (uint32_t k = 0; k < 3 && k < c.nfs; k++) o += (size_t)snprintf(b + o, sizeof b - o, " %016llx", (unsigned long long)c.fs[k]); }\n'
+   '        if (o > sizeof b - 200) { VRED("GPU hang: after breadcrumb %u:%s", id, b); o = 0; }\n    }\n'
+   '    if (o) VRED("GPU hang: after breadcrumb %u:%s", id, b);\n    VRED("GPU hang: %u passes and dispatches after breadcrumb %u, in their order", n, id);\n}\n'
+   'void vka_crumbs_skipped(uint64_t fence) {   // PNL (Alpine): a reset gone past: the numbers in the commands the kernel left out never land\n'
+   '    if (g_crumb_lv <= 0 || !g_crumb_id) return;\n'
+   '    const volatile uint32_t *m = (const volatile uint32_t *)g_crumb_buf.ptr; uint32_t end = g_crumb_id, lo = end > CRUMB_N - 256 ? end - (CRUMB_N - 256) : 1, n = 0, seen = 0;\n'
+   '    for (uint32_t i = lo; i <= end; i++) {\n        const crumb_t *c = &g_crumb[i % CRUMB_N]; if (c->fence > fence || c->fence + 12 < fence) continue;\n'
+   '        seen++; if (m[i % CRUMB_N] != i && n++ < 8) { crumb_line("never written", i); if (n == 1 && c->kind == CR_PART_END && g_crumb_lv == 1) crumb_part(i - 1); }\n    }\n'
+   '    VRED("GPU reset: %u of the %u breadcrumbs of submissions %llu to %llu were never written", n, seen, (unsigned long long)(fence > 12 ? fence - 12 : 0), (unsigned long long)fence);\n}\n'
+   'void vka_crumbs_dump(void) {\n'),
+  (EXEC, 'if (i >= lo) crumb_line(i == last ? "the last written" : "written", i);\n', 'if (i >= lo) crumb_line(i == last ? "the last written" : "written", i);\n    if (last && g_crumb_lv == 1) crumb_part(last);   // PNL\n'),
+  (DRAW, '    R.on = 1; vka_n_rp++; ', '    R.on = 1; vka_n_rp++; vka_crumb_pass(); '),
+  (DRAW, "    if (vka_gp_active) vka_gp_note(mesh ? 'm' : 'v', ", "    vka_crumb_draw(sh[1] ? sh[1]->key : 0);   // PNL\n    if (vka_gp_active) vka_gp_note(mesh ? 'm' : 'v', "),
+  (CM, 'target_link_libraries(nxhost PRIVATE aw_companion ',
+   'if(GAME STREQUAL "0400380020056000")   # PNL (ci/aw/pnl_gpureset.c)\n  target_sources(nxhost PRIVATE ${ROOT}/linux/raiders/pnl_gpureset.c)\nendif()\ntarget_link_libraries(nxhost PRIVATE aw_companion '),
+ ]),
  # The companion, for this game's program alone
  ('the companion on the bottom screen', [
   (CM, 'target_link_libraries(nxhost PRIVATE aw_companion ',
@@ -196,6 +244,7 @@ for name, edits in GROUPS:
 for f, s in src.items(): open(f'{C}/{f}', 'w', encoding='utf-8').write(s)
 here = f'{H}/ci/aw/'
 shutil.copy(here + 'pnl_dsplanes.h', f'{C}/{G}pnl_dsplanes.h')
+shutil.copy(here + 'pnl_sead.h', f'{C}/dm/host/pnl_sead.h')
 os.makedirs(f'{C}/linux/raiders', exist_ok=True)
-for f in ('pnl_raiders.cpp', 'pnl_raiders_data.hpp', 'pnl_raiders_draw.hpp', 'pnl_raiders_rom.c', 'spl_companion.c'): shutil.copy(here + f, f'{C}/linux/raiders/{f}')
+for f in ('pnl_raiders.cpp', 'pnl_raiders_data.hpp', 'pnl_raiders_draw.hpp', 'pnl_raiders_rom.c', 'spl_companion.c', 'pnl_gpureset.c'): shutil.copy(here + f, f'{C}/linux/raiders/{f}')
 sys.exit(red)

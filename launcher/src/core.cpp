@@ -1314,7 +1314,9 @@ static pid_t play_start_s2(const Game &g, std::string &log_path, std::string &er
     env.push_back("DM_VK_PRUNE_MS=3");
     // Splatoon Raiders, as Alpine sets it (ci/aw/patch_raiders.py): render target caches held by the picture and not its address, images drawn over let go with a limit on the time
     // that takes, small submissions while the GPU waits, a short wait at a contended lock, and its cheaper descriptor and view bookkeeping. The game's own extra settings win
-    if (g.tid == "0400380020056000") env.insert(env.end(), {"DM_VK_RT_SERIAL=1", "DM_VK_IMG_SUPERSEDE=1", "DM_VK_IMG_SUP_MS=2", "DM_VK_CRUMBS=1", "DM_VK_CHUNK_DRY=48", "DM_OOT_SHORT_YIELD=1", "DM_VK_REPLAY_HOT=1", "DM_VK_TEX_SCOPED=1", "DM_VK_PUSH_DELTA=1", "DM_QOS_MAP=1", "DM_VK_IMG_LIMIT_WS=30"});
+    if (g.tid == "0400380020056000") env.insert(env.end(), {"DM_VK_RT_SERIAL=1", "DM_VK_IMG_SUPERSEDE=1", "DM_VK_IMG_SUP_MS=2", "DM_VK_CRUMBS=1", "DM_VK_CHUNK_DRY=48", "DM_OOT_SHORT_YIELD=1", "DM_VK_REPLAY_HOT=1", "DM_VK_TEX_SCOPED=1", "DM_VK_PUSH_DELTA=1", "DM_QOS_MAP=1", "DM_VK_IMG_LIMIT_WS=30",
+        // a GPU reset is gone past as on Android (ci/aw/pnl_gpureset.c); Mesa picks tiles or memory for each pass by the time both take; one frame in 900 timed by pass for the log
+        "PNL_RESET_GO_ON=4", "TU_AUTOTUNE_ALGO=profiled", "DM_VK_GPUPROF=900"});
     // A game whose speed follows its measured frame rate (Donkey Kong Bananza, Splatoon Raiders), as Asterwake's own launcher starts it: shown on the screen's own tick, up to 60. Without
     // these the game waits out its own longer interval when a frame comes late
     if (("\n" + read_file(g.pack_dir + "/game.tsv")).find("\nfps_decouple\tsead") != std::string::npos) env.insert(env.end(), {"PNL_PACED=1", "DM_PRESENT_INTERVAL=display", "DM_PRESENT_HZ=60", "DM_FPS_TARGET=0", "DM_FPS_LIMIT=60"});
