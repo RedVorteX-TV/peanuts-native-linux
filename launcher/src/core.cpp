@@ -1509,6 +1509,10 @@ pid_t play_start(const Game &g, std::string &log_path, std::string &error, const
     // screen) now and then in the Earth Shrine, with it none in 10 minutes of going in and out. Occlusion queries off (every query reports visible): the HUD
     // flickered with them. "DM_VK_SB_GW=0" / "DM_VK_OCCLUSION=1" in the game's extra environment turn them back
     if (!aw && g.tid == "0100606026F12000") { env.push_back("DM_VK_SB_GW=1"); env.push_back("DM_VK_OCCLUSION=0"); }
+    // Bayonetta 3 on the Thor (Turnip): a grid of light dots on every second pixel over characters, their hair and railings. The engine makes warp shuffles inside a quad quad
+    // operations on Turnip (it cured Luigi's Mansion 3's coloured lines), also in this game's FilterShaderResolveWithHalf, which lays the half-size picture over the scene.
+    // Left as they are here, the grid is gone. "DM_VK_QUAD_SHFL=1" in the game's extra environment turns the rewrite back on
+    if (!aw && g.tid == "01004A4010FEA000") env.push_back("DM_VK_QUAD_SHFL=0");
     // Every game: buffer and image accesses past their end as on the Switch (a read gives 0, a write is dropped: scripts/patch_upstream.py, vka_dev.c). Without them
     // Turnip reads whatever follows (FINAL FANTASY RESONANCE: text and models thrown across the screen), and an access far past the end can stop the GPU: the driver
     // loses the device and the game closes (Yoshi's Crafted World after 4 minutes, "GPU hang ... the device is lost"). "PNL_ROBUST_BUF=0" / "PNL_ROBUST_IMG=0" in
